@@ -522,7 +522,7 @@ class Validator:
 # --------------------------------------------------------------------------- #
 
 @torch.no_grad()
-def generate(model, tokenizer, cfg, prompt="13", length=32,
+def generate(model, tokenizer, cfg, prompt="13", length=32, min_length=0,
             temperature=0.0, top_k=4, top_p=0.9):
     """
     Completes `prompt`'s digits, stopping as soon as <EON> is emitted.
@@ -531,6 +531,12 @@ def generate(model, tokenizer, cfg, prompt="13", length=32,
     it is not, so a run's answer should not change between two invocations of
     the same checkpoint. Sampling (and with it top_k/top_p, which only shape a
     distribution being drawn from) is opt-in via a positive temperature.
+
+    `min_length` counts the digits of the whole number, prompt included, and
+    holds the terminator closed until that many exist — so a model that has
+    learned to answer every prompt with the shortest prime it can reach is
+    still asked for a long one. The mask goes on the logit before temperature
+    and top-k, so greedy and sampled decoding are constrained identically.
     """
     was_training = model.training
     snap = snapshot_state(model)
@@ -543,17 +549,22 @@ def generate(model, tokenizer, cfg, prompt="13", length=32,
     x = torch.tensor([ids], dtype=torch.long, device=cfg.device)
     model(x, steps=len(ids) * gap, return_sequence=False)
 
+    n_digits = len(digits_before_eon(ids))
     last = ids[-1]
     for _ in range(length):
         step_in = torch.tensor([[last]], dtype=torch.long, device=cfg.device)
         logits, _ = model(step_in, steps=gap, return_sequence=True)
         logits = logits[0, -1, :].float()
 
+        if n_digits < min_length:
+            logits[EON_ID] = float("-inf")
+
         if temperature <= 0:
             last = int(torch.argmax(logits).item())
             ids.append(last)
             if last == EON_ID:
                 break
+            n_digits += 1
             continue
 
         logits = logits / temperature
@@ -576,6 +587,7 @@ def generate(model, tokenizer, cfg, prompt="13", length=32,
         ids.append(last)
         if last == EON_ID:
             break
+        n_digits += 1
 
     restore_state(model, snap)
     if was_training:
@@ -1136,6 +1148,9 @@ examples:
   %(prog)s --mode eval --tag base
   %(prog)s --mode gen  --tag base --prompt "13"
 
+  # demand a long completion: <EON> stays closed until 20 digits exist
+  %(prog)s --mode gen  --tag base --prompt "13" --min-length 20
+
   # try longer target numbers
   %(prog)s --mode train --tag long --min-digits 6 --max-digits 10 --minutes 10
 """
@@ -1316,6 +1331,14 @@ def parse_args():
                    help="max digits to generate before giving up on <EON>; the "
                         "default clears --max-digits 24 plus the terminator "
                         "(default: %(default)s)")
+    g.add_argument("--min-length", type=int, default=0, metavar="N",
+                   help="hold <EON> closed until the number has this many "
+                        "digits, counting the prompt's. Use it to ask for a "
+                        "long prime from a model that would otherwise answer "
+                        "with the shortest one it can reach; 0 lets the model "
+                        "stop whenever it likes. Note that above "
+                        f"{MAX_PROVEN_DIGITS} digits the primality verdict "
+                        "becomes probabilistic and says so. (default: %(default)s)")
     g.add_argument("--temperature", type=float, default=0.0, metavar="T",
                    help="0 is greedy and deterministic, so the same checkpoint "
                         "always answers a prompt the same way. A positive value "
@@ -1336,6 +1359,16 @@ def parse_args():
                 f"exceeds --neurons ({a.neurons})")
     if a.min_digits < 1:
         p.error(f"--min-digits must be >= 1, got {a.min_digits}")
+    if a.min_length < 0:
+        p.error(f"--min-length must be >= 0, got {a.min_length}")
+    # --length is the step budget the mask has to fit inside, so asking for
+    # more digits than it allows cannot be satisfied: <EON> would stay closed
+    # until the loop simply ran out, returning a truncated number with no
+    # terminator and nothing saying why.
+    if a.min_length > a.length:
+        p.error(f"--min-length ({a.min_length}) exceeds --length "
+                f"({a.length}), so <EON> could never open before generation "
+                f"stops. Raise --length to at least {a.min_length + 1}.")
     if a.max_digits < a.min_digits:
         p.error(f"--max-digits ({a.max_digits}) must be >= --min-digits "
                 f"({a.min_digits})")
@@ -1454,12 +1487,24 @@ def cfg_from_args(a):
 
 
 def _report_prime(generated):
-    """Checks the digits before <EON> in a decoded sample."""
+    """
+    Checks the digits before <EON> in a decoded sample.
+
+    Past MAX_PROVEN_DIGITS the witness set no longer proves primality, and
+    --min-length can ask for a number that long, so the verdict names which
+    test produced it rather than reading the same either way.
+    """
     digits = digits_before_eon(PrimeTokenizer().encode(generated))
     if not digits:
         return "no digits"
     n = int(digits)
-    return f"{n} is {'prime ✅' if is_probable_prime(n) else 'not prime ❌'}"
+    if not is_probable_prime(n):
+        return f"{n} ({len(digits)} digits) is not prime ❌"
+    if len(digits) > MAX_PROVEN_DIGITS:
+        return (f"{n} ({len(digits)} digits) is probably prime ⚠️ "
+                f"— past {MAX_PROVEN_DIGITS} digits this witness set tests "
+                f"rather than proves")
+    return f"{n} ({len(digits)} digits) is prime ✅"
 
 
 def main():
@@ -1511,7 +1556,8 @@ def main():
                   f"collapsed cold starts {m['val_coldfail']:.1%}")
         else:
             text = generate(model, tokenizer, cfg, prompt=a.prompt,
-                            length=a.length, temperature=a.temperature)
+                            length=a.length, min_length=a.min_length,
+                            temperature=a.temperature)
             print(f"\n{text}")
             print(f"   {_report_prime(text)}")
         return
@@ -1533,7 +1579,7 @@ def main():
           f"({metrics['tok_s']:,.0f} tok/s), {metrics['params']:,} params")
     print(f"{'='*78}")
     text = generate(model, tok, cfg, prompt=a.prompt, length=a.length,
-                    temperature=a.temperature)
+                    min_length=a.min_length, temperature=a.temperature)
     print(f"\n{text}")
     print(f"   {_report_prime(text)}")
 
