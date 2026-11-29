@@ -9,6 +9,13 @@ no tokenizer to train and no corpus file: every batch is a fresh stream of
 randomly generated primes, computed on the fly and never cached, which is
 also why there is no ``--resume``-safe stream position to restore.
 
+Numbers run 1 to 24 digits by default. The upper bound is not arbitrary:
+primality here is proven by deterministic Miller-Rabin over a fixed witness
+set, which is exact below 3.3e24, so a 25-digit label would quietly become
+probabilistic. Generation is greedy (``--temperature 0``) for the same kind
+of reason — a completion either is prime or is not, and that answer should
+not move between two invocations of the same checkpoint.
+
     python -u experiment_prime.py --mode smoke
     python -u experiment_prime.py --mode train --tag base --minutes 10
     python -u experiment_prime.py --mode sweep --sweep attn --minutes 3
@@ -70,12 +77,17 @@ FAIL_NATS = 2.0 * math.log(VOCAB_SIZE)
 class Cfg:
     # --- prime corpus (generated live, never cached) ---
     min_digits: int = 1              # shortest digit-length sampled
-    max_digits: int = 4              # longest digit-length sampled
+    max_digits: int = 24             # longest digit-length sampled. 24 is the
+                                     # ceiling _WITNESSES makes exact: past
+                                     # 3.3e24 Miller-Rabin over that base set
+                                     # stops being deterministic, so a longer
+                                     # number would be labelled prime by a
+                                     # probable-prime test instead of a proof.
     val_seed: int = 999_983          # kept apart from --seed so validation
                                      # never draws the same stream as training
 
     # --- architecture ---
-    neurons: int = 64
+    neurons: int = 256
     n_in: int = 16                   # neurons that receive the digit embedding
     n_out: int = 16                  # neurons the vocab decoder reads
     activation: tuple = ("none", "gelu_tanh", "tanh")
@@ -100,7 +112,12 @@ class Cfg:
     # --- temporal depth ---
     pulse_mode: bool = True
     think_gap: int = 1
-    chunk: int = 16                  # tokens (digits) per optimizer step
+    chunk: int = 32                  # tokens (digits) per optimizer step. A
+                                     # 24-digit number plus <EON> is 25 tokens,
+                                     # so a shorter window could not hold one
+                                     # whole number -- and the write-then-read
+                                     # pair the model has to learn is "digits
+                                     # seen -> terminator".
     cold_start_every: int = 32
 
     # --- optimization ---
@@ -186,6 +203,10 @@ def digits_before_eon(ids):
 # --------------------------------------------------------------------------- #
 
 _WITNESSES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
+
+#: Longest digit-length this witness set still *proves* prime. Miller-Rabin
+#: over _WITNESSES is deterministic below 3.3e24, i.e. every 24-digit number.
+MAX_PROVEN_DIGITS = 24
 
 
 def is_probable_prime(n):
@@ -501,9 +522,16 @@ class Validator:
 # --------------------------------------------------------------------------- #
 
 @torch.no_grad()
-def generate(model, tokenizer, cfg, prompt="13", length=24,
-            temperature=0.8, top_k=4, top_p=0.9):
-    """Completes `prompt`'s digits, stopping as soon as <EON> is emitted."""
+def generate(model, tokenizer, cfg, prompt="13", length=32,
+            temperature=0.0, top_k=4, top_p=0.9):
+    """
+    Completes `prompt`'s digits, stopping as soon as <EON> is emitted.
+
+    `temperature=0` is greedy and the default: a completion is either prime or
+    it is not, so a run's answer should not change between two invocations of
+    the same checkpoint. Sampling (and with it top_k/top_p, which only shape a
+    distribution being drawn from) is opt-in via a positive temperature.
+    """
     was_training = model.training
     snap = snapshot_state(model)
     model.eval()
@@ -521,8 +549,14 @@ def generate(model, tokenizer, cfg, prompt="13", length=24,
         logits, _ = model(step_in, steps=gap, return_sequence=True)
         logits = logits[0, -1, :].float()
 
-        if temperature > 0:
-            logits = logits / temperature
+        if temperature <= 0:
+            last = int(torch.argmax(logits).item())
+            ids.append(last)
+            if last == EON_ID:
+                break
+            continue
+
+        logits = logits / temperature
         if top_k:
             kth = torch.topk(logits, min(top_k, logits.numel())).values[-1]
             logits = logits.masked_fill(logits < kth, float("-inf"))
@@ -818,7 +852,7 @@ def run_session(cfg, tokenizer, budget_sec=0.0, resume=False, resume_best=False,
                 if save:
                     _save(cfg, model, trainer, shards, step, best_val, metrics, latest_path)
                 if sample_every and (step // cfg.eval_every) % sample_every == 0:
-                    sample = generate(model, tokenizer, cfg, length=24)
+                    sample = generate(model, tokenizer, cfg, length=32)
                     digits = digits_before_eon(tokenizer.encode(sample))
                     prime = digits and is_probable_prime(int(digits))
                     print(f"   ── sample ── {sample}"
@@ -923,9 +957,10 @@ SWEEPS = {
     # Is the digit range itself a difficulty knob worth separating from
     # architecture? Longer numbers mean more steps before <EON> can fire.
     "digits": [
-        ("d1_4",  dict(min_digits=1, max_digits=4)),
-        ("d4_8",  dict(min_digits=4, max_digits=8)),
-        ("d8_12", dict(min_digits=8, max_digits=12)),
+        ("d1_4",   dict(min_digits=1, max_digits=4)),
+        ("d1_12",  dict(min_digits=1, max_digits=12)),
+        ("d1_24",  dict(min_digits=1, max_digits=24)),
+        ("d18_24", dict(min_digits=18, max_digits=24)),
     ],
 }
 
@@ -963,7 +998,7 @@ def run_sweep(cfg, tokenizer, name, minutes, arms=None):
               f"p50 {m['val_p50']:.3f} | coldfail {m['val_coldfail']:.1%} | "
               f"{m['tokens']/1e6:.2f}M tok | {m['tok_s']:,.0f} tok/s | "
               f"{m['params']:,} params")
-        print("   " + generate(model, tok, arm_cfg, length=16))
+        print("   " + generate(model, tok, arm_cfg, length=32))
         del model
         _empty_cache(cfg.device)
 
@@ -1138,8 +1173,10 @@ def parse_args():
                    help="shortest digit-length sampled for a target prime "
                         "(default: %(default)s)")
     g.add_argument("--max-digits", type=int, default=d.max_digits, metavar="N",
-                   help="longest digit-length sampled for a target prime "
-                        "(default: %(default)s)")
+                   help=f"longest digit-length sampled for a target prime; "
+                        f"capped at {MAX_PROVEN_DIGITS}, the largest this "
+                        f"script's witness set still proves prime rather than "
+                        f"probably-prime (default: %(default)s)")
     g.add_argument("--val-seed", type=int, default=d.val_seed, metavar="N",
                    help="seeds the held-out validation primes, kept separate "
                         "from --seed so validation never draws the training "
@@ -1275,8 +1312,14 @@ def parse_args():
     g = p.add_argument_group("generation")
     g.add_argument("--prompt", default="13", metavar="DIGITS",
                    help="leading digits to complete in --mode gen (default: %(default)s)")
-    g.add_argument("--length", type=int, default=24, metavar="N",
-                   help="max digits to generate before giving up on <EON> "
+    g.add_argument("--length", type=int, default=32, metavar="N",
+                   help="max digits to generate before giving up on <EON>; the "
+                        "default clears --max-digits 24 plus the terminator "
+                        "(default: %(default)s)")
+    g.add_argument("--temperature", type=float, default=0.0, metavar="T",
+                   help="0 is greedy and deterministic, so the same checkpoint "
+                        "always answers a prompt the same way. A positive value "
+                        "samples instead, and only then do top-k/top-p apply. "
                         "(default: %(default)s)")
 
     a = p.parse_args()
@@ -1296,6 +1339,14 @@ def parse_args():
     if a.max_digits < a.min_digits:
         p.error(f"--max-digits ({a.max_digits}) must be >= --min-digits "
                 f"({a.min_digits})")
+    # Past 24 digits the witness set stops proving primality, so a label would
+    # become probabilistic without anything in the output saying so.
+    if a.max_digits > MAX_PROVEN_DIGITS:
+        p.error(f"--max-digits must be <= {MAX_PROVEN_DIGITS}, got "
+                f"{a.max_digits}: Miller-Rabin over this script's witness set "
+                f"is only deterministic below 3.3e24, so longer numbers would "
+                f"be labelled prime by a probabilistic test. Extend "
+                f"_WITNESSES to raise this.")
     if str(a.lr) not in ("auto", "keep"):
         try:
             if float(a.lr) <= 0:
@@ -1459,7 +1510,8 @@ def main():
                   f"(ppl {math.exp(min(m['val_p50'],30)):.2f}) | "
                   f"collapsed cold starts {m['val_coldfail']:.1%}")
         else:
-            text = generate(model, tokenizer, cfg, prompt=a.prompt, length=a.length)
+            text = generate(model, tokenizer, cfg, prompt=a.prompt,
+                            length=a.length, temperature=a.temperature)
             print(f"\n{text}")
             print(f"   {_report_prime(text)}")
         return
@@ -1480,7 +1532,8 @@ def main():
     print(f"   {metrics['tokens']/1e6:.2f}M tokens in {metrics['minutes']:.1f} min "
           f"({metrics['tok_s']:,.0f} tok/s), {metrics['params']:,} params")
     print(f"{'='*78}")
-    text = generate(model, tok, cfg, prompt=a.prompt, length=a.length)
+    text = generate(model, tok, cfg, prompt=a.prompt, length=a.length,
+                    temperature=a.temperature)
     print(f"\n{text}")
     print(f"   {_report_prime(text)}")
 
