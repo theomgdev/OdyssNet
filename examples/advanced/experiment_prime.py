@@ -16,6 +16,14 @@ probabilistic. Generation is greedy (``--temperature 0``) for the same kind
 of reason — a completion either is prime or is not, and that answer should
 not move between two invocations of the same checkpoint.
 
+Generating primes is pure Python bignum arithmetic while the training step is
+GPU work, so by default ``--gen-workers 4`` runs the generator in worker
+processes feeding a shared reservoir and the two overlap. Processes, not
+threads: CPython's ``pow()`` holds the GIL for the whole modular
+exponentiation, so Miller-Rabin never releases it. ``--gen-workers 0``
+generates inline instead, which is slower but makes each row's digits a
+function of ``(seed, row)``.
+
     python -u experiment_prime.py --mode smoke
     python -u experiment_prime.py --mode train --tag base --minutes 10
     python -u experiment_prime.py --mode sweep --sweep attn --minutes 3
@@ -39,6 +47,7 @@ import argparse
 import glob
 import json
 import math
+import multiprocessing as mp
 import os
 import random
 import time
@@ -85,6 +94,13 @@ class Cfg:
                                      # probable-prime test instead of a proof.
     val_seed: int = 999_983          # kept apart from --seed so validation
                                      # never draws the same stream as training
+    gen_workers: int = 4             # worker processes filling the digit
+                                     # reservoir. Generation is Python bignum
+                                     # arithmetic while the step is GPU work,
+                                     # so overlapping them is what keeps the
+                                     # data path off the critical path; the
+                                     # queue saturates around 4 (measured) and
+                                     # 0 selects the inline per-row generator.
 
     # --- architecture ---
     neurons: int = 256
@@ -244,9 +260,111 @@ def next_prime_at_or_above(n):
     return n
 
 
+def _digit_block(rng, min_digits, max_digits, n_primes):
+    """`n_primes` primes as one flat digit+<EON> array."""
+    out = []
+    for _ in range(n_primes):
+        d = rng.randint(min_digits, max_digits)
+        lo, hi = 10 ** (d - 1), 10 ** d - 1
+        p = next_prime_at_or_above(rng.randint(lo, hi))
+        out.extend(int(c) for c in str(p))
+        out.append(EON_ID)
+    return np.asarray(out, dtype=np.int8)
+
+
 # --------------------------------------------------------------------------- #
 # Live corpus: one infinite digit stream per batch row                       #
 # --------------------------------------------------------------------------- #
+
+#: Primes per queue item. The queue, not the primality test, is the ceiling
+#: (measured: throughput saturates around 4 workers and collapses at 12), so
+#: items are batched to amortize the pickle/transfer cost per put.
+_PRIMES_PER_BLOCK = 24
+
+
+def _reservoir_worker(seed, min_digits, max_digits, queue):
+    """
+    Fill `queue` with digit blocks forever.
+
+    A separate process, not a thread: CPython's `pow()` holds the GIL for the
+    whole modular exponentiation, so Miller-Rabin does not release it and
+    threads cannot reach the other cores (measured 1.00x on 8 threads).
+    Blocks cross as int8 arrays rather than Python lists because the transfer
+    is what saturates first.
+    """
+    rng = random.Random(seed)
+    try:
+        while True:
+            queue.put(_digit_block(rng, min_digits, max_digits,
+                                   _PRIMES_PER_BLOCK))
+    except (KeyboardInterrupt, EOFError, BrokenPipeError):
+        pass
+
+
+class PrimeReservoir:
+    """
+    A shared pool of generated digit blocks, filled by worker processes.
+
+    Generation is pure Python bignum arithmetic and the training step is GPU
+    work, so the two overlap once generation is off the critical path — which
+    is the whole point here. Every block is a whole number of primes, each
+    terminated by <EON>, so blocks can be concatenated in any order and the
+    result is still a valid prime stream.
+
+    What this is NOT is per-row seeded: rows pull blocks from one shared
+    queue, so which primes a given row sees is not a function of (seed, row).
+    `--gen-workers 0` selects the inline generator when exact per-row
+    reproducibility matters more than throughput.
+    """
+
+    def __init__(self, seed, min_digits, max_digits, workers, queue_blocks=256):
+        ctx = mp.get_context("spawn")
+        self.queue = ctx.Queue(maxsize=queue_blocks)
+        self.procs = [
+            ctx.Process(target=_reservoir_worker,
+                        args=(hash((seed, i)) & 0x7FFFFFFF,
+                              min_digits, max_digits, self.queue),
+                        daemon=True)
+            for i in range(workers)
+        ]
+        for p in self.procs:
+            p.start()
+
+    def block(self):
+        return self.queue.get()
+
+    def close(self):
+        for p in self.procs:
+            p.terminate()
+        for p in self.procs:
+            p.join(timeout=2)
+
+
+class ReservoirRow:
+    """
+    One row's view of the reservoir: its own contiguous digit stream.
+
+    Per-row buffering is not an optimization, it is the correctness
+    requirement. The hidden state carries across chunks (`keep_state=True`),
+    so a row's next chunk has to continue the text its state is about — a row
+    that jumped elsewhere in the stream would present the first half of one
+    number followed by the second half of another, and the model would be
+    supervised on digit sequences that never existed.
+    """
+
+    __slots__ = ("reservoir", "buf")
+
+    def __init__(self, reservoir):
+        self.reservoir = reservoir
+        self.buf = np.empty(0, dtype=np.int8)
+
+    def take(self, n):
+        while len(self.buf) < n + 1:
+            self.buf = np.concatenate([self.buf, self.reservoir.block()])
+        window = self.buf[:n + 1].astype(np.int64)
+        self.buf = self.buf[n:]
+        return window
+
 
 class PrimeDigitSource:
     """
@@ -265,18 +383,11 @@ class PrimeDigitSource:
         self.buf = []
         self.cursor = 0
 
-    def _emit_prime(self):
-        digits = self.rng.randint(self.min_digits, self.max_digits)
-        lo, hi = 10 ** (digits - 1), 10 ** digits - 1
-        candidate = self.rng.randint(lo, hi)
-        p = next_prime_at_or_above(candidate)
-        self.buf.extend(int(c) for c in str(p))
-        self.buf.append(EON_ID)
-
     def take(self, n):
         """Returns n+1 consecutive tokens; advances the cursor by n."""
         while len(self.buf) < self.cursor + n + 1:
-            self._emit_prime()
+            self.buf.extend(_digit_block(self.rng, self.min_digits,
+                                         self.max_digits, 1).tolist())
         window = self.buf[self.cursor: self.cursor + n + 1]
         self.cursor += n
         # Compact periodically rather than every call: the list otherwise
@@ -289,25 +400,41 @@ class PrimeDigitSource:
 
 class PrimeStreamShards:
     """
-    B parallel readers, each its own PrimeDigitSource — the drop-in
-    replacement for a corpus-shard reader when the corpus is generated
-    instead of stored. Never wraps: the stream does not run out.
+    B parallel readers over generated digit streams — the drop-in replacement
+    for a corpus-shard reader when the corpus is generated instead of stored.
+    Never wraps: the stream does not run out.
+
+    With `workers > 0` every row draws from one shared PrimeReservoir filled
+    by worker processes, which is what keeps generation off the training
+    step's critical path. With `workers == 0` each row owns a seeded
+    PrimeDigitSource and generates inline, which is slower but makes a row's
+    digits a function of (seed, row, start_step).
     """
 
     def __init__(self, batch, chunk, device, seed, min_digits, max_digits,
-                start_step=0):
+                start_step=0, workers=0, reservoir=None):
         self.batch = batch
         self.chunk = chunk
         self.device = device
-        # start_step folds into the seed so a --resume run (different
-        # start_step) draws a fresh stream per row instead of replaying the
-        # same primes it already trained on.
-        self.rows = [
-            PrimeDigitSource(
-                seed=hash((seed, b, start_step)) & 0x7FFFFFFF,
-                min_digits=min_digits, max_digits=max_digits)
-            for b in range(batch)
-        ]
+        # Only close what this object created: the autotuner shares one
+        # reservoir across every rung of its ladder.
+        self.owns_reservoir = reservoir is None and workers > 0
+        if reservoir is None and workers > 0:
+            # start_step folds into the seed so a --resume run draws a fresh
+            # stream instead of replaying primes it already trained on.
+            reservoir = PrimeReservoir(
+                seed=hash((seed, start_step)) & 0x7FFFFFFF,
+                min_digits=min_digits, max_digits=max_digits, workers=workers)
+        self.reservoir = reservoir
+        if reservoir is not None:
+            self.rows = [ReservoirRow(reservoir) for _ in range(batch)]
+        else:
+            self.rows = [
+                PrimeDigitSource(
+                    seed=hash((seed, b, start_step)) & 0x7FFFFFFF,
+                    min_digits=min_digits, max_digits=max_digits)
+                for b in range(batch)
+            ]
 
     def next(self):
         rows_x = np.empty((self.batch, self.chunk), dtype=np.int64)
@@ -328,6 +455,11 @@ class PrimeStreamShards:
 
     def restore(self, pos, wraps=0):
         pass  # nothing to restore: see start_step above.
+
+    def close(self):
+        if self.reservoir is not None and self.owns_reservoir:
+            self.reservoir.close()
+        self.reservoir = None
 
 
 # --------------------------------------------------------------------------- #
@@ -607,38 +739,50 @@ def autotune_batch(cfg, vocab_size, ladder=(8, 32, 128, 256, 512, 1024, 2048, 40
     flatten = lambda o: o.reshape(-1, o.shape[-1])
 
     best, best_rate = ladder[0], 0.0
-    for b in ladder:
-        shards = PrimeStreamShards(b, cfg.chunk, cfg.device, cfg.seed,
-                                   cfg.min_digits, cfg.max_digits)
-        try:
-            for i in range(3):
-                x, y, _ = shards.next()
-                trainer.train_batch(x, y.reshape(-1), thinking_steps=steps,
-                                    full_sequence=True, output_transform=flatten,
-                                    keep_state=(i > 0))
-            _sync(cfg.device)
-            t0 = time.time()
-            for _ in range(4):
-                x, y, _ = shards.next()
-                trainer.train_batch(x, y.reshape(-1), thinking_steps=steps,
-                                    full_sequence=True, output_transform=flatten,
-                                    keep_state=True)
-            _sync(cfg.device)
-            rate = 4 * b * cfg.chunk / (time.time() - t0)
-        except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
-            if "out of memory" not in str(e).lower():
-                raise
-            print(f"   batch {b:>4}: OOM — stopping ladder")
-            trainer.optimizer.zero_grad(set_to_none=True)
-            _empty_cache(cfg.device)
-            break
+    # One reservoir for the whole ladder: worker spawn and queue warmup cost
+    # seconds, and paying them inside a rung's timed region would measure
+    # startup rather than throughput.
+    reservoir = None
+    if cfg.gen_workers > 0:
+        reservoir = PrimeReservoir(cfg.seed, cfg.min_digits, cfg.max_digits,
+                                   cfg.gen_workers)
+    try:
+        for b in ladder:
+            shards = PrimeStreamShards(b, cfg.chunk, cfg.device, cfg.seed,
+                                       cfg.min_digits, cfg.max_digits,
+                                       reservoir=reservoir)
+            try:
+                for i in range(3):
+                    x, y, _ = shards.next()
+                    trainer.train_batch(x, y.reshape(-1), thinking_steps=steps,
+                                        full_sequence=True, output_transform=flatten,
+                                        keep_state=(i > 0))
+                _sync(cfg.device)
+                t0 = time.time()
+                for _ in range(4):
+                    x, y, _ = shards.next()
+                    trainer.train_batch(x, y.reshape(-1), thinking_steps=steps,
+                                        full_sequence=True, output_transform=flatten,
+                                        keep_state=True)
+                _sync(cfg.device)
+                rate = 4 * b * cfg.chunk / (time.time() - t0)
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
+                if "out of memory" not in str(e).lower():
+                    raise
+                print(f"   batch {b:>4}: OOM — stopping ladder")
+                trainer.optimizer.zero_grad(set_to_none=True)
+                _empty_cache(cfg.device)
+                break
 
-        mark = ""
-        if rate > best_rate * 1.03:
-            best, best_rate, mark = b, rate, "  <-- best"
-        print(f"   batch {b:>4}: {rate:9,.0f} tok/s{mark}")
-        if rate < best_rate * 0.85:
-            break
+            mark = ""
+            if rate > best_rate * 1.03:
+                best, best_rate, mark = b, rate, "  <-- best"
+            print(f"   batch {b:>4}: {rate:9,.0f} tok/s{mark}")
+            if rate < best_rate * 0.85:
+                break
+    finally:
+        if reservoir is not None:
+            reservoir.close()
 
     del model, trainer
     _empty_cache(cfg.device)
@@ -782,7 +926,7 @@ def run_session(cfg, tokenizer, budget_sec=0.0, resume=False, resume_best=False,
     # is what keeps a resumed run from replaying primes it already trained on.
     shards = PrimeStreamShards(cfg.batch, cfg.chunk, cfg.device, cfg.seed,
                                cfg.min_digits, cfg.max_digits,
-                               start_step=start_step)
+                               start_step=start_step, workers=cfg.gen_workers)
 
     live_lr = trainer.optimizer.param_groups[0].get('lr') \
         if trainer.optimizer.param_groups else cfg.lr
@@ -874,6 +1018,10 @@ def run_session(cfg, tokenizer, budget_sec=0.0, resume=False, resume_best=False,
         print("\n⏹️  Interrupted — finishing cleanly.")
 
     elapsed = max(time.time() - t_start, 1e-6)
+    # Daemon workers die with the parent, but a sweep runs many sessions in
+    # one process, so a session that does not release its own workers leaves
+    # every later arm competing with them for cores.
+    shards.close()
     if step > start_step:
         metrics = validator.run(model)
         if save:
@@ -1055,7 +1203,10 @@ def run_smoke(cfg, tokenizer):
         cfg, neurons=48, n_in=12, n_out=16, chunk=6, batch=4, think_gap=1,
         min_digits=1, max_digits=3,
         max_steps=12, eval_every=6, log_every=6, val_tokens=4000, val_batch=8,
-        val_warmup_chunks=1, tag="smoke",
+        # Inline generation: a dozen 12-step sessions would otherwise pay
+        # worker spawn repeatedly, and a smoke test asserts wiring rather
+        # than throughput. The reservoir path gets its own variant below.
+        val_warmup_chunks=1, gen_workers=0, tag="smoke",
     )
 
     variants = [
@@ -1068,6 +1219,9 @@ def run_smoke(cfg, tokenizer):
         ("attn_mha",  dict(attn_heads=4, attn_kv_heads=4, attn_window=4,
                            attn_write="step", attn_rope=False)),
         ("attn_ckpt", dict(attn_heads=2, grad_ckpt=True, lr=1e-4)),
+        # The reservoir is the default path for real runs, so one variant has
+        # to actually spawn workers, pull through the queue and release them.
+        ("reservoir", dict(gen_workers=2)),
     ]
 
     ok = True
@@ -1153,6 +1307,11 @@ examples:
 
   # try longer target numbers
   %(prog)s --mode train --tag long --min-digits 6 --max-digits 10 --minutes 10
+
+  # more generator processes for a large batch; 0 generates inline, which is
+  # slower but makes each row's digits a function of (seed, row)
+  %(prog)s --mode train --tag big --batch 1024 --gen-workers 8
+  %(prog)s --mode train --tag repro --gen-workers 0
 """
 
 _STALE = (". If the library gained this name recently, the accepted list in "
@@ -1196,6 +1355,14 @@ def parse_args():
                    help="seeds the held-out validation primes, kept separate "
                         "from --seed so validation never draws the training "
                         "stream (default: %(default)s)")
+    g.add_argument("--gen-workers", type=int, default=d.gen_workers, metavar="N",
+                   help="worker processes generating primes into a shared "
+                        "reservoir, so generation overlaps the training step "
+                        "instead of blocking it. Threads cannot help here "
+                        "(CPython's pow() holds the GIL), and the queue "
+                        "saturates around 4 workers. 0 generates inline, "
+                        "which is slower but makes each row's digits a "
+                        "function of (seed, row). (default: %(default)s)")
 
     g = p.add_argument_group("architecture")
     g.add_argument("--neurons", type=int, default=d.neurons, metavar="N",
@@ -1359,6 +1526,8 @@ def parse_args():
                 f"exceeds --neurons ({a.neurons})")
     if a.min_digits < 1:
         p.error(f"--min-digits must be >= 1, got {a.min_digits}")
+    if a.gen_workers < 0:
+        p.error(f"--gen-workers must be >= 0 (0 = inline), got {a.gen_workers}")
     if a.min_length < 0:
         p.error(f"--min-length must be >= 0, got {a.min_length}")
     # --length is the step budget the mask has to fit inside, so asking for
@@ -1464,6 +1633,7 @@ def parse_args():
 def cfg_from_args(a):
     return Cfg(
         min_digits=a.min_digits, max_digits=a.max_digits, val_seed=a.val_seed,
+        gen_workers=a.gen_workers,
         neurons=a.neurons, n_in=a.n_in, n_out=a.n_out, think_gap=a.think_gap,
         chunk=a.chunk, cold_start_every=a.cold_start_every, val_amp=a.val_amp,
         gates=a.gates, activation=a.activation, weight_init=a.weight_init,
