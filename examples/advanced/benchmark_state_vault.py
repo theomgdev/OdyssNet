@@ -101,44 +101,6 @@ def measure_recall(vault, rounds, batch, device, dim):
     return rounds * batch / elapsed, elapsed
 
 
-def measure_prefetch(vault, model, rounds, batch, steps, device):
-    """
-    The prefetch as it is actually wired: issued for call N+1 during call N.
-
-    A promote-then-step-then-wait loop measures a different thing — it holds
-    the handle open across one step and joins it immediately, where the real
-    pipeline lets a prefetch live until the *next* recall consumes it. Both
-    arms run identical work through `StatefulOdyssWrapper`; only the flag
-    differs, and the arms are interleaved best-of so clock ramp cannot read as
-    a result.
-    """
-    x = torch.randn(batch, model.num_neurons, device=device)
-
-    def arm(prefetch):
-        wrapped = StatefulOdyssWrapper(model, vault, prefetch=prefetch,
-                                       commit_on=False)
-        with torch.no_grad():
-            model.reset_state(batch)
-            for _ in range(2):
-                wrapped(x, steps=steps)
-        if device.type == 'cuda':
-            torch.cuda.synchronize()
-        start = time.perf_counter()
-        with torch.no_grad():
-            for _ in range(rounds):
-                wrapped(x, steps=steps)
-        if device.type == 'cuda':
-            torch.cuda.synchronize()
-        return time.perf_counter() - start
-
-    arm(False), arm(True)
-    off = on = float('inf')
-    for _ in range(3):
-        off = min(off, arm(False))
-        on = min(on, arm(True))
-    return off, on
-
-
 def measure_interleaved(vault, model, scales, batch, device, dim, rounds=40):
     """
     Commit and recall alternating, at several L3 sizes.
@@ -204,9 +166,10 @@ def measure_windowed_prefetch(vault, model, rounds, batch, steps, device):
     """
     A prefetch with a real compute window: issue, step, then join.
 
-    The wrapper arm measures the pipeline as wired; this one isolates the
-    question the wrapper arm cannot answer — whether the transfer hides at all
-    when there *is* something to hide behind. Both arms do identical work.
+    The query is known before the steps run, which is the only case a prefetch
+    can win: a guess from the state a call starts with is not the key the next
+    recall uses. Both arms do identical work; interleaved best-of so clock ramp
+    cannot read as a result.
     """
     x = torch.randn(batch, model.num_neurons, device=device)
     query = torch.randn(batch, model.num_neurons, device=device)
@@ -228,40 +191,6 @@ def measure_windowed_prefetch(vault, model, rounds, batch, steps, device):
                     vault.prefetch_async(query)
                 model(x, steps=steps)
                 vault.recall(query)
-        if device.type == 'cuda':
-            torch.cuda.synchronize()
-        return time.perf_counter() - start
-
-    arm(False), arm(True)
-    off = on = float('inf')
-    for _ in range(3):
-        off = min(off, arm(False))
-        on = min(on, arm(True))
-    return off, on
-
-
-def measure_strided(vault, model, rounds, batch, steps, stride, device):
-    """
-    The wrapper with `stride`: a prefetch issued per chunk, joined the next.
-
-    Unlike the plain wrapper arm, chunk `t`'s steps run between chunk `t+1`'s
-    issue and its join, so the transfer has somewhere to hide.
-    """
-    x = torch.randn(batch, model.num_neurons, device=device)
-
-    def arm(prefetch):
-        wrapped = StatefulOdyssWrapper(model, vault, prefetch=prefetch,
-                                       stride=stride, commit_on=False)
-        with torch.no_grad():
-            model.reset_state(batch)
-            for _ in range(2):
-                wrapped(x, steps=steps)
-        if device.type == 'cuda':
-            torch.cuda.synchronize()
-        start = time.perf_counter()
-        with torch.no_grad():
-            for _ in range(rounds):
-                wrapped(x, steps=steps)
         if device.type == 'cuda':
             torch.cuda.synchronize()
         return time.perf_counter() - start
@@ -378,25 +307,12 @@ def run_benchmark(args):
           f"L3={summary['hit_rate_l3']:.3f} "
           f"empty={summary['empty_recalls']}/{summary['recalls']}")
 
-    off, on = measure_prefetch(vault, model, args.overlap_rounds, args.batch,
-                               args.steps, device)
-    hits = vault.telemetry.summary()['prefetch_hit_rate']
-    print(f"\nspeculative prefetch over {args.overlap_rounds} rounds of "
-          f"{args.steps}-step compute ({args.top_k * args.batch} rows/recall):")
-    print(f"  wrapper pipeline   off {off * 1e3:>8.1f} ms   "
-          f"on {on * 1e3:>8.1f} ms  ({off / max(1e-9, on):.2f}x, "
-          f"hit rate {hits:.2f})")
     w_off, w_on = measure_windowed_prefetch(vault, model, args.overlap_rounds,
                                             args.batch, args.steps, device)
-    print(f"  explicit window    off {w_off * 1e3:>8.1f} ms   "
+    print(f"\nprefetch with a known query, {args.overlap_rounds} rounds of "
+          f"{args.steps}-step compute ({args.top_k * args.batch} rows/recall):")
+    print(f"  issue-step-recall  off {w_off * 1e3:>8.1f} ms   "
           f"on {w_on * 1e3:>8.1f} ms  ({w_off / max(1e-9, w_on):.2f}x)")
-
-    if args.strided_prefetch:
-        s_off, s_on = measure_strided(vault, model, args.overlap_rounds,
-                                      args.batch, args.steps,
-                                      args.strided_prefetch, device)
-        print(f"  stride={args.strided_prefetch:<9} off {s_off * 1e3:>8.1f} ms"
-              f"   on {s_on * 1e3:>8.1f} ms  ({s_off / max(1e-9, s_on):.2f}x)")
 
     drift = measure_drift(vault, 4096, device, model.num_neurons)
     if drift is not None:
@@ -473,8 +389,6 @@ def parse_args(argv=None):
     p.add_argument('--l2-mib', type=int, default=L2_MIB)
     p.add_argument('--rounds', type=int, default=RECALL_ROUNDS)
     p.add_argument('--overlap-rounds', type=int, default=20)
-    p.add_argument('--strided-prefetch', type=int, default=0, metavar='STRIDE',
-                   help='also measure the wrapper at this stride (0 skips it)')
     p.add_argument('--interleaved', default='1000,10000,100000',
                    help='L3 sizes for the commit+recall scaling arm; '
                         'empty string skips it')

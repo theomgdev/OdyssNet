@@ -509,7 +509,7 @@ class TestStatefulOdyssWrapper:
         model = core(attn=2)
         vault = StateVault(dim=DIM, root=str(tmp_path), attention=model.attn)
         wrapped = StatefulOdyssWrapper(model, vault, recall_on=False,
-                                       commit_on=False, prefetch=False)
+                                       commit_on=False)
         wrapped(torch.randn(2, DIM), steps=3)
         assert vault.stats()['rows_written'] == 0
         assert vault.telemetry.recalls == 0

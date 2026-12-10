@@ -578,19 +578,10 @@ class StatefulOdyssWrapper(nn.Module):
         vault (StateVault): The memory.
         recall_on (bool): Read before each call.
         commit_on (bool): Write after each call.
-        prefetch (bool): Issue a speculative prefetch for the next recall, so
-            it joins a transfer already in flight. **On by default**, after
-            the issue path moved entirely onto the I/O worker: measured over
-            20 rounds of a 32-step forward at 96k states, 1016 ms off against
-            924 on (1.10x), 928 against 826 for an explicit issue-step-join
-            window (1.12x), and 1865 against 1407 with `stride=8` (1.33x).
-            Pays most with a `stride`, which puts a chunk's compute between
-            the issue and the join rather than leaving them adjacent.
         stride (int, optional): Split a call's steps into chunks of this many,
-            recalling before each and prefetching for the next during it. This
-            is the compute window a prefetch hides behind, and it also gives
-            the recall finer addressing than one key per call; `None` runs the
-            call whole.
+            recalling before each, so a long call reads memory with the key
+            it has reached rather than the one it started from; `None` runs
+            the call whole.
         commit_tag (int, optional): Domain label stamped on writes.
     """
 
@@ -601,7 +592,7 @@ class StatefulOdyssWrapper(nn.Module):
                 'regenerate_weak_weights', 'reset_rows', 'W')
 
     def __init__(self, model, vault, recall_on=True, commit_on=True,
-                 prefetch=True, stride=None, commit_tag=None):
+                 stride=None, commit_tag=None):
         super().__init__()
         if vault.dim != model.num_neurons:
             raise ValueError(
@@ -613,7 +604,6 @@ class StatefulOdyssWrapper(nn.Module):
         self.vault = vault
         self.recall_on = bool(recall_on)
         self.commit_on = bool(commit_on)
-        self.prefetch = bool(prefetch)
         self.stride = stride
         self.commit_tag = commit_tag
 
@@ -642,12 +632,10 @@ class StatefulOdyssWrapper(nn.Module):
         state = self.model.state if current_state is None else current_state
 
         if self.stride is None or steps <= self.stride:
-            return self._run(x_input, steps, state, return_sequence, tag,
-                             prefetch=self.prefetch)
+            return self._run(x_input, steps, state, return_sequence, tag)
 
-        # Strided: one recall per chunk, and the next chunk's prefetch is
-        # issued before this chunk's steps run — which is the compute window
-        # the whole mechanism needs.
+        # Strided: one recall per chunk, each with the state that chunk starts
+        # from.
         outputs = []
         h_t = state
         for start in range(0, steps, self.stride):
@@ -656,7 +644,6 @@ class StatefulOdyssWrapper(nn.Module):
             if x_input is not None and x_input.ndim == 3:
                 chunk_in = x_input[:, start:start + take]
             out, h_t = self._run(chunk_in, take, h_t, return_sequence, tag,
-                                 prefetch=self.prefetch,
                                  commit=self.commit_on and
                                  (start + take >= steps))
             if return_sequence:
@@ -665,8 +652,7 @@ class StatefulOdyssWrapper(nn.Module):
             return out, h_t
         return torch.cat(outputs, dim=1), h_t
 
-    def _run(self, x_input, steps, state, return_sequence, tag, prefetch,
-             commit=None):
+    def _run(self, x_input, steps, state, return_sequence, tag, commit=None):
         commit = self.commit_on if commit is None else commit
         recalled = scores = None
         if self.recall_on:
@@ -686,9 +672,6 @@ class StatefulOdyssWrapper(nn.Module):
             state = self.vault.bridge.inject(state, recalled, scores)
 
         try:
-            if prefetch:
-                # Issued before the steps, so the transfer flies during them.
-                self.vault.prefetch_async(state.detach(), tag=tag)
             outputs, h_t = self.model(x_input, steps=steps, current_state=state,
                                       return_sequence=return_sequence)
         finally:

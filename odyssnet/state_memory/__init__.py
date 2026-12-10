@@ -4,8 +4,8 @@ StateVault: hierarchical tiered state memory for OdyssNet.
 Decouples reasoning from knowledge storage. The core stays compact; an
 external, addressable, dynamically evolving store holds state vectors across
 VRAM (L1), pinned host RAM (L2) and memory-mapped NVMe shards (L3), with
-content-addressable retrieval, speculative prefetching and surprise-gated
-consolidation.
+content-addressable retrieval, surprise-gated consolidation and an
+asynchronous prefetch for callers that know their next query.
 
     from odyssnet import OdyssNet
     from odyssnet.state_memory import StateVault, StatefulOdyssWrapper
@@ -16,7 +16,7 @@ consolidation.
                        attention=model.attn, device='cuda')
     stateful = StatefulOdyssWrapper(model, vault)
 
-    out, h = stateful(x, steps=32)     # recall -> step -> commit -> prefetch
+    out, h = stateful(x, steps=32)     # recall -> step -> commit
 
 See `docs/STATE_VAULT.md` for the state contract, the `.ostate` shard layout
 and what the machinery does and does not claim.

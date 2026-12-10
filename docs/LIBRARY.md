@@ -581,11 +581,10 @@ Measured on an RTX 3060 Ti at 256 neurons, 100,000 states, top_k 8, batch 64:
 
 `examples/advanced/benchmark_state_vault.py` reproduces the table and
 `--mode smoke` exercises every path in seconds. `docs/STATE_VAULT.md` carries
-the state contract, the `.ostate` shard layout, and the measured **negative**
-result on speculative prefetching — it hits (99% of prefetches consumed) and
-still costs 0.70-0.89x across every regime scanned, because a side-stream
-recall interleaves with a step loop that issues `T` kernels from Python. The
-flag is kept and defaults to off.
+the state contract, the `.ostate` shard layout, and why prefetching is a
+caller's tool rather than the wrapper's: a prefetch only warms L1, so it can
+never change an answer, and the wrapper's only guess — the state a call starts
+with — is not the key the next recall uses.
 
 ---
 

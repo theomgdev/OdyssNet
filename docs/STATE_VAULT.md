@@ -37,8 +37,8 @@ Granularity is therefore **per call**, not per step: one recall before a chunk o
 hook would need a Python callback inside `_single_step`, and that loop is
 kernel-launch-bound at every size measured here — paying a callback per step to
 buy finer addressing is a trade with evidence on only one side. `stride` lets a
-caller split a call into sub-chunks and measure the other side; the core stays
-untouched either way.
+caller split a call into sub-chunks, each recalling with the state it starts
+from, and measure the other side; the core stays untouched either way.
 
 ## Read path: the vault is another attention segment
 
@@ -107,7 +107,11 @@ pinned staging, side-stream copy with its event recorded — runs on the I/O
 worker, so `wait()` joins a transfer already in flight rather than starting one.
 L2 is searched alongside L1 and L3: a tier that only staged would be a hole in
 the hierarchy, since every state evicted from L1 would be unreachable until it
-reached disk.
+reached disk. **Promotion is exclusive**: an L3 hit is read once per distinct
+record and uploaded straight into L1 from the pinned staging buffer, so a record
+is resident in at most one warm tier. L2 holds what L1 demoted. Two resident
+copies of one record let commit's novelty check merge into the twin that eviction
+later discards.
 
 **L3 — NVMe.** Sharded `.ostate` files, memory-mapped, with a versioned 128-byte
 header and a per-record CRC32. Appends go into a preallocated region and the
@@ -144,64 +148,56 @@ exact search is 6.6 ms on the host against 0.58 on the device at 100k (11x) and
 95.6 against 4.6 at 1M (21x). Worth taking while the matrix fits beside the
 model with room to spare.
 
+On the host the search does not rank whole rows. `torch.topk` over a long CPU
+row is most of a cold search, so the keys are scored in chunks and each chunk is
+prefiltered by 256-wide block maxima: a row's k best entries all lie in blocks
+whose maxima rank among its k best, so ranking the maxima and then the entries of
+the winning blocks is exact and touches a few thousand candidates instead of
+every key. Measured at batch 64, `key_dim` 32, k 8 on 4 CPU cores: 4.7 ms to 2.7
+at 100k keys, 90 to 25 at 1M, 546 to 87 at 4M, results identical. A GPU keeps
+one matmul and one `topk`.
+
 Three properties of the search are load-bearing. **Spills are incremental**: a
 row reaching L3 is appended to the index through amortized capacity doubling,
 never by a rebuild, because a rebuild-on-commit made interleaved `recall +
 commit` re-read every key from disk on every write. **A slab search covers
-the occupied prefix, not the arena**: slots are handed out from the sorted free
-set, so a high-water mark bounds the width exactly. Scoring a 256 MiB L2's
+the occupied prefix, not the arena**: slots are handed out lowest-first from a free
+mask, so a high-water mark bounds the width exactly. Scoring a 256 MiB L2's
 228k slots when a few hundred are live was 20 ms of a 24 ms recall, and the
 mark has to retreat as the top empties or it only ever grows.
 
 And **every mutation of the index is serialized under one `RLock`**, including
-the whole of `search_cold` rather than only the refresh inside it. With prefetch
-on, the cold search runs on the I/O worker while the caller may be refreshing or
+the whole of `search_cold` rather than only the refresh inside it. A prefetch
+runs the cold search on the I/O worker while the caller may be refreshing or
 spilling into the same buffers; a concurrent spill can reallocate the key matrix,
 and the row indices a search returns have to address the matrix they were ranked
 against.
 
-## Prefetching: a negative result, and the fix that reversed it
+## Prefetching: only for a known query
 
-The first pass measured speculative prefetch as a consistent loss (0.70-0.89x)
-and documented it as an architectural limit. That was wrong: it was three
-concrete bugs, and the honest record is the whole arc, not just the endpoint.
+`prefetch_async(states)` runs the projection, the cold search, the disk read and
+the upload on the I/O worker, so the issue is a submit and the transfer overlaps
+whatever the caller does next. The read uses `torch.from_file` plus
+`index_select`, which releases the GIL — a numpy gather off a `memmap` holds it
+and starves the Python loop that launches the core's kernels — and stages into a
+preallocated pinned buffer, because advanced indexing returns pageable memory and
+`copy_(non_blocking=True)` from pageable memory blocks.
 
-**Bug one — the GIL.** The disk read gathered rows with a `numpy` fancy index
-off a `memmap`, which holds the GIL for the whole gather: at 65,536 x 256
-floats the read takes 16.2 ms while the main thread's tick gap stretches to
-120 ms. An OdyssNet step is a Python loop issuing `T` kernels, so a worker
-reading that way starved the launcher it was meant to run behind.
-`torch.from_file` plus `Tensor.index_select` releases the GIL, is ~4x faster,
-and is bit-identical.
+**A prefetch only warms L1; it never answers.** The next `recall()` admits the
+rows that arrived and then searches every tier with its own key, so a wrong guess
+costs L1 slots and bandwidth and nothing else — the answer is the one a recall
+with no prefetch gives, which a test pins for matching, foreign and differently
+shaped guesses.
 
-**Bug two — unpinned staging.** `staged = self.l2.values[target]` used advanced
-indexing, which returns a fresh **pageable** tensor; `copy_(non_blocking=True)`
-from pageable memory silently degrades to a blocking transfer, so the pinned
-arena was defeated and the H2D never overlapped. A dedicated preallocated
-`pin_memory=True` staging buffer gathered into with `out=` fixed it (200 copies:
-8.36 ms from an indexed slab against 2.42 from the pinned buffer).
-
-**Bug three — the search itself ran on the caller.** This was the one that
-mattered. `prefetch_async` ran the key projection and the cold search on the
-main thread before handing the disk read to the worker. That cost 3.2 ms on the
-caller — against a total recall of 3.4 ms and a ceiling (the one recall it can
-save) of 3.4 ms. The saving was spent before any of it was hidden. Moving the
-**entire** search-and-promote onto the I/O worker, under the store lock and with
-the CUDA device set for the worker thread, dropped the issue cost to 0.01 ms.
-
-With all three fixed, prefetch wins, and the wrapper now defaults it **on**:
-
-| arm (20 rounds, 32-step forward, 96k states) | off | on | ratio |
-|---|---|---|---|
-| wrapper pipeline | 1016.4 ms | 924.2 ms | 1.10x |
-| explicit issue-step-join window | 927.6 ms | 825.7 ms | 1.12x |
-| `stride=8` sub-chunked | 1864.7 ms | 1407.3 ms | 1.33x |
-
-`stride` pays most because it puts a chunk's compute between the issue and the
-join instead of leaving them adjacent. The general lesson is the one worth
-keeping: a side stream hides latency only when the thing you moved off-thread
-was the cost. Moving the slow part (disk) while keeping the search on the
-caller, and paying for the search twice, hid nothing and cost everything.
+That is why `StatefulOdyssWrapper` does not prefetch. The only guess it has is
+the state a call starts with, and the next recall uses the state the call ends
+with: after 32 steps the two keys share few neighbours, so the warmed rows go
+unused. Prefetch is worth its cost when the caller knows the next query before
+the steps run — a replayed trajectory, a fixed probe, a planner that has chosen
+its next state. On the 4-core CPU this was measured on, even that loses (0.87x,
+20 rounds of a 32-step forward at 96k states), because the worker competes with
+the core for the same cores; the overlap it exists for needs a separate copy
+engine, and the GPU figure has to be re-measured with this code.
 
 ## What this is and is not
 
