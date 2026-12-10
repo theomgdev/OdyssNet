@@ -43,9 +43,11 @@ class TestL2IsReachable:
         vault.commit(states(6, seed=2))
         assert vault.store.l2.fill > 0, "nothing reached L2; widen the push"
 
-        before = vault.store.stats['l2_hits']
+        # Read the counter through `stats()`: the per-tier counts accumulate
+        # on device and are only drained when a summary is asked for.
+        before = vault.stats()['l2_hits']
         recalled, scores = vault.recall(first)
-        assert vault.store.stats['l2_hits'] > before, \
+        assert vault.stats()['l2_hits'] > before, \
             "L2 answered nothing — the tier is a hole, not a cache"
         # The state itself comes back, not merely a hit count.
         best = recalled[:, 0]
@@ -57,7 +59,7 @@ class TestL2IsReachable:
         vault.commit(states(4, seed=1))
         vault.commit(states(6, seed=2))
         vault.recall(states(4, seed=1))
-        assert vault.telemetry.hits_l2 > 0
+        assert vault.telemetry.summary()['l2_hits'] > 0
         assert 'L2' in vault.telemetry.report()
         vault.close()
 
@@ -125,11 +127,92 @@ class TestPromotionCarriesMetadata:
         vault.commit(stored)
         vault.flush()
         vault.recall(stored)                     # cold: comes from L3
-        before = vault.store.stats['l3_hits']
+        before = vault.stats()['cold_rows']
         vault.recall(stored)                     # warm: should not touch L3
-        assert vault.store.stats['l1_hits'] > 0
-        assert vault.store.stats['l3_hits'] == before, \
+        after = vault.stats()
+        assert after['l1_hits'] > 0
+        assert after['cold_rows'] == before, \
             "the admitted rows did not satisfy the repeat query"
+        vault.close()
+
+
+class TestIndexIsThreadSafe:
+    """
+    A prefetch searches the cold index on the I/O worker while the caller may
+    be refreshing or spilling into it. Both mutate the same buffers, so an
+    unserialized index reallocates under a write in progress.
+    """
+
+    def test_a_prefetch_racing_a_refresh_does_not_corrupt_the_index(self, tmp_path):
+        vault = tiny_vault(tmp_path, write_threshold=0.0, merge_threshold=0.0)
+        # Many attempts: the race needs the worker's search to land inside the
+        # caller's rebuild, which only happens on some interleavings.
+        for attempt in range(40):
+            batch = states(6, seed=100 + attempt)
+            vault.commit(batch)
+            vault.flush()                    # marks the index dirty
+            vault.prefetch_async(batch[:2])  # worker searches -> refresh
+            vault.commit(states(6, seed=200 + attempt))   # caller spills
+            vault.recall(batch[:2])          # caller searches -> refresh
+        assert len(vault.index.backend) > 0
+        vault.close()
+
+    def test_concurrent_searches_agree_with_a_serial_one(self, tmp_path):
+        import concurrent.futures as cf
+        vault = tiny_vault(tmp_path, write_threshold=0.0, merge_threshold=0.0)
+        stored = states(8, seed=31)
+        vault.commit(stored)
+        vault.flush()
+        query = stored[:3]
+        expected = vault.index.search_cold(vault.query_keys(query), 2)[0]
+
+        with cf.ThreadPoolExecutor(max_workers=4) as pool:
+            got = [f.result() for f in [
+                pool.submit(vault.index.search_cold, vault.query_keys(query), 2)
+                for _ in range(16)]]
+        for scores, *_ in got:
+            assert torch.allclose(scores, expected),                 "a concurrent search ranked against a different matrix"
+        vault.close()
+
+
+class TestCountersDeferWithoutSyncing:
+    """
+    The per-tier hit counts accumulate on device and drain on `summary()`.
+
+    That is only correct if the drain is exact and idempotent: a counter read
+    twice must not double, and a counter never read must not be lost.
+    """
+
+    def test_a_drained_count_is_not_counted_twice(self, tmp_path):
+        vault = tiny_vault(tmp_path, write_threshold=0.0, merge_threshold=0.0)
+        stored = states(4, seed=11)
+        vault.commit(stored)
+        vault.recall(stored)
+        first = vault.stats()['l1_hits']
+        assert first > 0, "L1 answered nothing, so there is no drain to test"
+        assert vault.stats()['l1_hits'] == first,             "the device accumulator was added to the total twice"
+        vault.close()
+
+    def test_counts_survive_many_recalls_without_a_read(self, tmp_path):
+        vault = tiny_vault(tmp_path, write_threshold=0.0, merge_threshold=0.0)
+        stored = states(4, seed=12)
+        vault.commit(stored)
+        for _ in range(7):
+            vault.recall(stored)
+        # Never read until now; every recall must still be in the total.
+        assert vault.stats()['l1_hits'] >= 7,             "recalls were dropped while the accumulator went unread"
+        vault.close()
+
+    def test_a_recall_does_not_sync_for_its_counters(self, tmp_path):
+        # The point of deferring is that no counter reduction is read back, so
+        # assert the absence of the read rather than a timing.
+        vault = tiny_vault(tmp_path, write_threshold=0.0, merge_threshold=0.0)
+        stored = states(4, seed=13)
+        vault.commit(stored)
+        vault.recall(stored)
+        acc = vault.telemetry._hit_acc
+        assert any(v is not None for v in acc.values()),             "no counter was left on device; the recall read it back instead"
+        assert all(torch.is_tensor(v) for v in acc.values() if v is not None)
         vault.close()
 
 

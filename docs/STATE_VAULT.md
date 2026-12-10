@@ -144,14 +144,21 @@ exact search is 6.6 ms on the host against 0.58 on the device at 100k (11x) and
 95.6 against 4.6 at 1M (21x). Worth taking while the matrix fits beside the
 model with room to spare.
 
-Two properties of the search are load-bearing. **Spills are incremental**: a
+Three properties of the search are load-bearing. **Spills are incremental**: a
 row reaching L3 is appended to the index through amortized capacity doubling,
 never by a rebuild, because a rebuild-on-commit made interleaved `recall +
-commit` re-read every key from disk on every write. And **a slab search covers
+commit` re-read every key from disk on every write. **A slab search covers
 the occupied prefix, not the arena**: slots are handed out from the sorted free
 set, so a high-water mark bounds the width exactly. Scoring a 256 MiB L2's
 228k slots when a few hundred are live was 20 ms of a 24 ms recall, and the
 mark has to retreat as the top empties or it only ever grows.
+
+And **every mutation of the index is serialized under one `RLock`**, including
+the whole of `search_cold` rather than only the refresh inside it. With prefetch
+on, the cold search runs on the I/O worker while the caller may be refreshing or
+spilling into the same buffers; a concurrent spill can reallocate the key matrix,
+and the row indices a search returns have to address the matrix they were ranked
+against.
 
 ## Prefetching: a negative result, and the fix that reversed it
 

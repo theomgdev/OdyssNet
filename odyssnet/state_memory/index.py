@@ -11,6 +11,7 @@ inner product between unrelated signatures at `K^-1/2` — separation enough for
 routing without ever rebuilding the store.
 """
 
+import threading
 from typing import Protocol, runtime_checkable
 
 import numpy as np
@@ -218,6 +219,12 @@ class StateIndex:
 
     def __init__(self, store, router=None, backend=None, seed=1337,
                  index_device='cpu'):
+        # A prefetch runs the cold search on the I/O worker while the caller
+        # may be searching or spilling, so every mutation of the backend is
+        # serialized. Without it a `rebuild` zeroes the buffers under an `add`
+        # that is mid-write, which surfaces as a shape error from a resize
+        # that looked correct in isolation.
+        self._lock = threading.RLock()
         self.store = store
         self.router = router or StateRouter(store.dim, store.key_dim, seed=seed,
                                            device=store.device)
@@ -232,10 +239,11 @@ class StateIndex:
         store._spill_hooks.append(self._on_spill)
 
     def _on_spill(self, keys, locations, tags):
-        if self._dirty:
-            # Nothing to add onto yet; the next refresh reads the whole store.
-            return
-        self.backend.add(keys, locations, tags)
+        with self._lock:
+            if self._dirty:
+                # Nothing to add onto yet; the next refresh reads the store.
+                return
+            self.backend.add(keys, locations, tags)
 
     def key_of(self, states):
         return self.router(states)
@@ -245,14 +253,15 @@ class StateIndex:
 
     def refresh(self, force=False):
         """Rebuild the cold index from the shards. Cheap when nothing changed."""
-        if not (self._dirty or force) or self.store.l3 is None:
+        with self._lock:
+            if not (self._dirty or force) or self.store.l3 is None:
+                return len(self.backend)
+            keys, locations = self.store.l3.keys_matrix()
+            meta = self.store.l3.meta_matrix()
+            tags = meta['tag'].astype(np.int64) if meta.size else None
+            self.backend.rebuild(keys, locations, tags)
+            self._dirty = False
             return len(self.backend)
-        keys, locations = self.store.l3.keys_matrix()
-        meta = self.store.l3.meta_matrix()
-        tags = meta['tag'].astype(np.int64) if meta.size else None
-        self.backend.rebuild(keys, locations, tags)
-        self._dirty = False
-        return len(self.backend)
 
     # -- queries ------------------------------------------------------------ #
 
@@ -296,8 +305,16 @@ class StateIndex:
         return self.search_slab(self.store.l2, queries, k, tag=tag)
 
     def search_cold(self, queries, k, tag=None):
-        """Top-k over L3. Returns `(scores, rows, locations, filled_mask)`."""
-        self.refresh()
-        scores, rows = self.backend.search(queries, k, tag=tag)
-        locations, filled = self.backend.locations(rows)
-        return scores, rows, locations, filled
+        """
+        Top-k over L3. Returns `(scores, rows, locations, filled_mask)`.
+
+        Held under the index lock for the whole read, not just the refresh: a
+        concurrent spill appends rows and can reallocate the key matrix, and
+        the row indices this returns have to address the matrix they were
+        ranked against.
+        """
+        with self._lock:
+            self.refresh()
+            scores, rows = self.backend.search(queries, k, tag=tag)
+            locations, filled = self.backend.locations(rows)
+            return scores, rows, locations, filled

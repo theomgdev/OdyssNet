@@ -30,10 +30,13 @@ class VaultTelemetry:
         self.written = 0
         self.merged = 0
         self.novelty_sum = 0.0
-        # Device-side accumulator, drained lazily by `summary()`.
+        # Device-side accumulators, drained lazily by `summary()`.
         self._novelty_acc = None
+        self._hit_acc = {'hits_l1': None, 'hits_l2': None, 'hits_l3': None}
+        self._empty_acc = None
         self.prefetch_issued = 0
         self.prefetch_hits = 0
+        self.cold_rows = 0
         self.transfer_seconds = 0.0
         self.compute_seconds = 0.0
         self.drift_samples = 0
@@ -43,12 +46,32 @@ class VaultTelemetry:
     # -- recording ---------------------------------------------------------- #
 
     def record_recall(self, rows, l1, l2, l3):
+        """
+        Per-tier hit counts, each a tensor or an int.
+
+        A tensor is accumulated on device and drained by `summary()`, for the
+        same reason the novelty mean is: a hit count is a reduction over the
+        score matrix, and reading it per recall spends a kernel launch and a
+        sync on a figure nobody has asked for yet. `empty_recalls` follows the
+        counts, so it is only exact once a summary has drained them.
+        """
         self.recalls += 1
         self.recall_rows += rows
-        self.hits_l1 += l1
-        self.hits_l2 += l2
-        self.hits_l3 += l3
-        if l1 + l2 + l3 == 0:
+        total = 0
+        for name, value in (('hits_l1', l1), ('hits_l2', l2), ('hits_l3', l3)):
+            total = total + value
+            if torch.is_tensor(value):
+                acc = self._hit_acc[name]
+                self._hit_acc[name] = value if acc is None else acc + value
+            else:
+                setattr(self, name, getattr(self, name) + value)
+        # Whether a recall came back empty follows the counts: a device-side
+        # total makes it a device-side question too.
+        if torch.is_tensor(total):
+            empty = (total == 0).to(torch.int64)
+            self._empty_acc = (empty if self._empty_acc is None
+                               else self._empty_acc + empty)
+        elif total == 0:
             self.empty_recalls += 1
 
     def record_commit(self, written, merged, novelty):
@@ -75,6 +98,10 @@ class VaultTelemetry:
     def record_prefetch_hit(self):
         self.prefetch_hits += 1
 
+    def record_cold_rows(self, rows):
+        """Rows a cold promotion brought back, known from shapes without a sync."""
+        self.cold_rows += int(rows)
+
     def record_overlap(self, transfer_seconds, compute_seconds):
         self.transfer_seconds += float(transfer_seconds)
         self.compute_seconds += float(compute_seconds)
@@ -95,11 +122,21 @@ class VaultTelemetry:
         if self._novelty_acc is not None:
             self.novelty_sum += float(self._novelty_acc)
             self._novelty_acc = None
+        for field, acc in self._hit_acc.items():
+            if acc is not None:
+                setattr(self, field, getattr(self, field) + int(acc))
+                self._hit_acc[field] = None
+        if self._empty_acc is not None:
+            self.empty_recalls += int(self._empty_acc)
+            self._empty_acc = None
         recalled = max(1, self.hits_l1 + self.hits_l2 + self.hits_l3)
         return {
             'recalls': self.recalls,
             'recall_rows': self.recall_rows,
             'empty_recalls': self.empty_recalls,
+            'l1_hits': self.hits_l1,
+            'l2_hits': self.hits_l2,
+            'l3_hits': self.hits_l3,
             'hit_rate_l1': self.hits_l1 / recalled,
             'hit_rate_l2': self.hits_l2 / recalled,
             'hit_rate_l3': self.hits_l3 / recalled,
@@ -111,6 +148,7 @@ class VaultTelemetry:
             # what unbounded L3 growth looks like before it shows up as bytes.
             'merge_ratio': self.merged / max(1, self.written + self.merged),
             'mean_novelty': self.novelty_sum / max(1, self.commits),
+            'cold_rows': self.cold_rows,
             'prefetch_issued': self.prefetch_issued,
             'prefetch_hit_rate': self.prefetch_hits / max(1, self.prefetch_issued),
             'overlap_ratio': (self.transfer_seconds

@@ -137,6 +137,9 @@ class StateVault(nn.Module):
         warm = (states.detach().reshape(rows, -1).abs().amax(dim=1) > 0).bool()
 
         parts, score_parts = [], []
+        # Hit counts stay as device tensors: each is a reduction over a score
+        # matrix, and telemetry accumulates them without reading, so a recall
+        # pays neither the sync nor a second host-side copy of the figure.
         hot = warm_l2 = cold_n = 0
 
         hot_scores, hot_slots = self.index.search_l1(keys, k, tag=tag)
@@ -144,8 +147,7 @@ class StateVault(nn.Module):
             parts.append(self.store.l1.values[hot_slots].to(torch.float32))
             score_parts.append(hot_scores)
             self.store.l1.touch(hot_slots.reshape(-1), self.store.tick())
-            hot = int(torch.isfinite(hot_scores).sum())
-            self.store.stats['l1_hits'] += hot
+            hot = torch.isfinite(hot_scores).sum()
 
         if self.store.l2.fill:
             l2_scores, l2_slots = self.index.search_l2(keys, k, tag=tag)
@@ -155,8 +157,10 @@ class StateVault(nn.Module):
                 parts.append(picked.view(rows, -1, self.dim))
                 score_parts.append(l2_scores.to(device))
                 self.store.l2.touch(l2_slots.reshape(-1).cpu(), self.store.tick())
+                # L2's scores are already on the host, where reading a
+                # reduction costs nothing — deferring would only add a
+                # host-to-device copy for a number we can have for free.
                 warm_l2 = int(torch.isfinite(l2_scores).sum())
-                self.store.stats['l2_hits'] += warm_l2
 
         if self.store.l3 is not None and self.store.l3.count:
             cold = self._recall_cold(keys, k, tag, rows)
@@ -164,7 +168,7 @@ class StateVault(nn.Module):
                 cold_values, cold_scores = cold
                 parts.append(cold_values)
                 score_parts.append(cold_scores)
-                cold_n = int(torch.isfinite(cold_scores).sum())
+                cold_n = torch.isfinite(cold_scores).sum()
 
         self.telemetry.record_recall(rows, hot, warm_l2, cold_n)
 
@@ -225,7 +229,7 @@ class StateVault(nn.Module):
                 return None
             values, scores, filled, locations = found
             self.telemetry.record_prefetch_hit()
-            self.store.stats['l3_hits'] += int(values.shape[0])
+            self.telemetry.record_cold_rows(values.shape[0])
             vals, scs = self._shape_cold(values, scores, filled, rows,
                                          pending['k'], locations)
             if pending['k'] > k:
@@ -246,7 +250,7 @@ class StateVault(nn.Module):
         scores, index_rows, locations, filled = got
         handle = self.store.promote(locations, async_=False)
         values = handle.wait()
-        self.store.stats['l3_hits'] += int(locations.shape[0])
+        self.telemetry.record_cold_rows(locations.shape[0])
         return self._shape_cold(values, scores, filled, rows, k, locations)
 
     def _drop_resident(self, scores, index_rows, locations, filled, resident):
@@ -470,16 +474,16 @@ class StateVault(nn.Module):
         # value does not, and the slot stays clean.
         touch_only = resonant & ~merge
 
-        merged = int(merge.sum())
-        if merged:
-            self._merge_rows(states, keys, merge, best_slot, best_tier)
-            self.store.stats['merges'] += merged
-        if bool(touch_only.any()):
-            self._touch_rows(touch_only, best_slot, best_tier)
+        # One `nonzero` per band rather than a `sum` for the count and a
+        # `nonzero` for the indices: both are data-dependent, so the second
+        # call pays a second sync for a number the first one already knows.
+        picked = torch.nonzero(fresh, as_tuple=False).flatten()
+        written = picked.numel()
+        merged = self._merge_rows(states, keys, merge, best_slot, best_tier)
+        self.store.stats['merges'] += merged
+        self._touch_rows(touch_only, best_slot, best_tier)
 
-        written = int(fresh.sum())
         if written:
-            picked = torch.nonzero(fresh, as_tuple=False).flatten()
             tags = (None if tag is None else
                     torch.full((written,), int(tag), dtype=torch.int32))
             self.store.insert(states[picked], keys[picked], tags=tags)
@@ -491,14 +495,20 @@ class StateVault(nn.Module):
         clock = self.store.tick()
         for tier, slab in ((0, self.store.l1), (1, self.store.l2)):
             here = mask & (tiers == tier)
-            if not bool(here.any()):
-                continue
+            # No `here.any()` guard: `nonzero` is data-dependent and syncs
+            # whatever we do, so the guard only buys a second sync to decide
+            # whether to pay the first. An empty index set scatters nothing.
             rows = torch.nonzero(here, as_tuple=False).flatten()
+            if not rows.numel():
+                continue
             slab.touch(slots[rows].to(slab.values.device), clock)
 
     def _merge_rows(self, states, keys, mask, slots, tiers):
         """
         EMA-merge the masked rows into the slots they resonated with.
+
+        Returns how many rows were merged, so the caller does not reduce the
+        mask a second time for a count this walk already has.
 
         Scattered per tier rather than looped per row, and the merged key is
         re-normalized so the slab's unit-norm invariant holds — a search is one
@@ -506,11 +516,12 @@ class StateVault(nn.Module):
         which is what carries the merge to disk on eviction.
         """
         alpha = self.merge_alpha
+        merged = 0
         for tier, slab in ((0, self.store.l1), (1, self.store.l2)):
             here = mask & (tiers == tier)
-            if not bool(here.any()):
-                continue
             rows = torch.nonzero(here, as_tuple=False).flatten()
+            if not rows.numel():
+                continue
             target = slots[rows].to(slab.values.device)
             src_v = states[rows].to(slab.values.device, slab.dtype)
             src_k = keys[rows].to(slab.keys.device, slab.dtype)
@@ -520,6 +531,8 @@ class StateVault(nn.Module):
                 blended, dim=-1, eps=1e-12)
             slab.hits[target] += 1
             slab.dirty[target] = True
+            merged += rows.numel()
+        return merged
 
     # -- maintenance -------------------------------------------------------- #
 

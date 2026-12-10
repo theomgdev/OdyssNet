@@ -341,8 +341,12 @@ class TieredStateStore:
         self._owns_io = self._io is not None
         self.async_max_rows = int(async_max_rows)
         self.clock = 0
+        # Tier hit counts are not here: they are reductions over a score
+        # matrix, so `VaultTelemetry` owns them and accumulates them on device.
+        # A second copy kept here would be either a stale zero or the sync it
+        # exists to avoid.
         self.stats = {
-            'l1_hits': 0, 'l2_hits': 0, 'l3_hits': 0, 'misses': 0,
+            'misses': 0,
             'promotions': 0, 'evictions_l1': 0, 'evictions_l2': 0,
             'writes': 0, 'merges': 0, 'transfer_rows': 0,
             'spilled': 0, 'write_backs': 0,
