@@ -61,3 +61,9 @@ graphify-out/
 *PLAN*.md
 
 uv.lock
+
+# StateVault shards and their manifest sidecar. The manifest alone, without
+# the .ostate files it lists, reads as a usable store and then fails at open.
+*.ostate
+vault/
+manifest.json

@@ -4,10 +4,11 @@ OdyssNet is a PyTorch-based library that implements **Zero-Hidden Layer** neural
 
 ## Core Modules
 
-The library is organized into three primary modules:
+The library is organized into four primary modules:
 1.  **`odyssnet.core.network`**: The recurrent core architecture and update dynamics.
 2.  **`odyssnet.training.trainer`**: Optimization engine built around **ChaosGrad** with bio-inspired regularization.
 3.  **`odyssnet.utils`**: Data utilities, model persistence (`odyssstore`), and dynamic expansion (`neurogenesis`).
+4.  **`odyssnet.state_memory`**: Optional tiered state memory (**StateVault**) — content-addressable recall across VRAM, pinned host RAM and memory-mapped NVMe shards.
 
 ---
 
@@ -527,6 +528,64 @@ The two questions have opposite answers, and both are worth knowing. 1024 neuron
 | 4 heads, multi-head | 21.40 ppl | 27.38 ppl on 3.06M tokens |
 
 **Attention learns more per token — 16% better perplexity at the default heads — and costs more per second.** Which fact decides a run depends on whether it is token-limited or time-limited. On a 2.6M-parameter core on a consumer GPU, the clock binds and the no-attention arm still wins the wall-clock comparison; the per-token advantage is the half that scales with hardware and with core width, since the throughput cost is launch overhead rather than arithmetic. `0.0%` collapsed cold starts in every arm, attention on or off.
+
+---
+
+## State Vault (`odyssnet.state_memory`)
+
+Optional, opt-in tiered state memory. The core stays compact; an external
+addressable store holds state vectors across VRAM (L1), pinned host RAM (L2)
+and memory-mapped NVMe shards (L3), with content-addressable recall and
+surprise-gated consolidation.
+
+```python
+from odyssnet import OdyssNet
+from odyssnet.state_memory import StateVault, StatefulOdyssWrapper, TierBudget
+
+model = OdyssNet(num_neurons=256, input_ids=list(range(32)),
+                 output_ids=list(range(32)), attn_heads=4, device='cuda')
+vault = StateVault(
+    dim=model.num_neurons,
+    root='vault/',                  # None keeps it entirely in memory
+    budget=TierBudget(dim=256, l1_bytes=32 << 20, l2_bytes=256 << 20),
+    top_k=8,
+    write_threshold=0.25,           # cosine distance a new entry must clear
+    attention=model.attn,           # parameter-free bridge when available
+    codec='int8',                   # fp32 / fp16 / bf16 / int8
+    device='cuda',
+)
+stateful = StatefulOdyssWrapper(model, vault)
+out, h = stateful(x, steps=32)      # recall -> step -> commit
+```
+
+The bridge is where it attaches without touching the core. `TemporalAttention`
+already joins cache segments at the *scores* under one exact softmax, so
+recalled states enter as one more segment and add **no parameters**; for a core
+with `attn_heads=None` the `gated` strategy carries the read through a
+zero-initialized gate instead. Both leave `W` bit-identical at construction, so
+`vault=None` is a one-variable ablation.
+
+A commit is not an append: novelty below `write_threshold` merges into the
+resonant entry by EMA rather than storing a near-duplicate, which is what keeps
+L3 bounded. `compact()` prunes what nothing ever recalled.
+
+Measured on an RTX 3060 Ti at 256 neurons, 100,000 states, top_k 8, batch 64:
+
+| | |
+|---|---|
+| write throughput | 31,089 states/s (98,226 admitted, 1,774 merged) |
+| recall throughput | 17,831 queries/s over 98,226 indexed keys |
+| on-disk density (fp32) | 1,185 B/state — 111 MiB for 98k states |
+| int8 reconstruction | cosine 0.999987, MSE 2.8e-05, at a quarter the bytes |
+| byte ceilings | L1 31 of 32 MiB, L2 255 of 256 MiB — both held |
+
+`examples/advanced/benchmark_state_vault.py` reproduces the table and
+`--mode smoke` exercises every path in seconds. `docs/STATE_VAULT.md` carries
+the state contract, the `.ostate` shard layout, and the measured **negative**
+result on speculative prefetching — it hits (99% of prefetches consumed) and
+still costs 0.70-0.89x across every regime scanned, because a side-stream
+recall interleaves with a step loop that issues `T` kernels from Python. The
+flag is kept and defaults to off.
 
 ---
 

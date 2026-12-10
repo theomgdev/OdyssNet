@@ -4,6 +4,26 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.1.0] — 2026-12-10
+
+### Added
+- **`odyssnet.state_memory` — StateVault, a three-tier addressable state memory.** Decouples knowledge storage from the reasoning core: state vectors live in a preallocated VRAM slab (L1), a page-locked host arena (L2) and memory-mapped `.ostate` shards on disk (L3), addressed by content rather than by position. Recall merges both resident tiers under one ranking, so the core never learns which tier answered. Measured on an RTX 3060 Ti at 256 neurons: 31,089 states/s admitted, 17,831 recall queries/s over 98,226 indexed keys, 1,185 B/state on disk, and both configured byte ceilings held (L1 31 of 32 MiB, L2 255 of 256 MiB).
+
+  The bridge is why nothing in `odyssnet/core/network.py` changed. `TemporalAttention.attend` already joins cache segments at the *scores* under one exact softmax with keys never copied and order carrying no information, so a recall enters as one more segment and costs **no parameters**; recalled entries deliberately skip RoPE, since an absolute position is meaningless once content addressing has replaced positional addressing. A core built with `attn_heads=None` takes the `gated` strategy instead — resonance-weighted read, low-rank projection, zero-initialized per-neuron gate. Both leave `W` bit-identical at construction (the router and the bridge draw no net RNG), so `vault=None` is a one-variable ablation.
+
+  A commit is not an append. Novelty under `write_threshold` merges into the resonant entry by EMA, so revisiting a familiar region sharpens one record instead of accumulating near-duplicates: 128 commits over 16 distinct regions produced exactly 16 writes and 112 merges. Eviction is hybrid LRU + utility with no free weight — `argmin (hits+1)/(age+1)` is hit rate since last use, so a stale never-hit slot sinks on its own. `compact()` prunes what nothing recalled.
+
+  Crash safety is in the shard layout rather than in a lock: regions are preallocated, the header's `count` is written last, so a process killed mid-append leaves a shard whose count names the last complete record. Per-record CRC32 over the payload, manifest written tmp-then-`os.replace`, basenames only so a store is portable across machines and operating systems. Payload codecs are swappable: fp32/fp16/bf16 passthrough or per-state affine int8 at a quarter the bytes (cosine 0.999987, MSE 2.8e-05).
+
+- **`TemporalAttention.seed_segment()`** — attend one externally supplied `(K, V)` pair alongside the cache for the current call. The seeded pair joins at the scores like any other segment and is never folded into the ring or the carry; every path that persists the cache reads a new private `_own_segments()` instead of `cache_view()`, so a recall cannot become a cache entry and then be recalled again next call. `detach_cache()` and `reset()` clear it.
+
+- **`examples/advanced/benchmark_state_vault.py`** — the 100,000-state stress benchmark, plus `--mode smoke` which exercises every path (write, flush, recall, gradient flow through a vault-backed step, ceiling compliance, read-only invariance) in seconds.
+
+### Notes
+- **Speculative prefetching was built, measured, and defaults to off — a negative result.** Wired as intended (issued for call `N+1` during call `N`) it hits: 99% of prefetches were consumed. It still loses in every regime scanned — 0.83x at 512 rows/32 steps, 0.86x at 4,096, 0.78x at 16,384, 0.70x at 16,384 rows/8 steps, 0.86x at 65,536/8 — while `promote` in isolation is neutral (2.43 ms sync against 2.49 async). The mechanism is that a side-stream recall interleaves with a step loop issuing `T` kernels from Python, and the cost scales with the recall rather than being hidden by it. The API is kept for a core whose step is not a Python kernel loop.
+- One real bug found on the way and fixed: the shard read originally used a `numpy` fancy index, which **holds the GIL for the whole gather** — 16.2 ms of read against a 120 ms main-thread tick gap at 65,536 x 256 floats, enough to starve the kernel launcher it was meant to run behind (32.1 ms inline against 36.8 ms with a worker). `torch.from_file` plus `Tensor.index_select` releases the GIL, is ~4x faster, and is bit-identical; a test pins it so the regression cannot come back.
+- Reads no longer inflate the state count: a promoted row is a copy of an L3 record, and summing per-tier residency double-counted it, so a read-only workload appeared to grow the store by a quarter. `TieredStateStore.distinct` is the state count; `resident` stays per-tier.
+
 ## [4.0.0] — 2026-10-12
 
 ### Removed

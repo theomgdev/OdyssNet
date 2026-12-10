@@ -176,6 +176,10 @@ class TemporalAttention(nn.Module):
         self._ring_v = None
         self._ring_fill = 0
         self._ring_cursor = 0
+        # An externally supplied segment, attended alongside the cache and
+        # never written into it. Order carries no information here, so a
+        # recalled segment needs no position and no mask.
+        self._extern = None
         # Absolute write index, shared by both representations. Keys are
         # rotated against it; the query uses the count itself, so a query is
         # always one position ahead of the newest key.
@@ -233,24 +237,55 @@ class TemporalAttention(nn.Module):
     # miscompiles their autocast-disabled region. Removing either decorator
     # breaks every compiled run with attention on.
 
+    def seed_segment(self, segment):
+        """
+        Attend an external `(K, V)` pair alongside the cache for this call.
+
+        The pair joins the cache's own segments at the scores, like any other,
+        and is never written into the ring or the carry — so it influences the
+        steps of this call and leaves nothing behind. `None` clears it.
+        """
+        if segment is None:
+            self._extern = None
+            return
+        keys, values = segment
+        if keys.shape[1] != self.kv_heads or keys.shape[-1] != self.head_dim:
+            raise ValueError(
+                f"seeded segment must be (B, {self.kv_heads}, L, {self.head_dim}), "
+                f"got {tuple(keys.shape)}")
+        self._extern = (keys, values)
+
     def cache_view(self):
         """
         The attendable cache as `(segments, position)`.
 
-        `segments` is a tuple of `(K, V)` pairs — zero, one or two of them —
-        handed to `attend()` as explicit arguments rather than read from `self`
-        so that gradient checkpointing recomputes a step against the same cache
-        it originally saw.
+        `segments` is a tuple of `(K, V)` pairs — handed to `attend()` as
+        explicit arguments rather than read from `self` so that gradient
+        checkpointing recomputes a step against the same cache it originally
+        saw. A seeded external segment is included and comes first; `window`
+        bounds the cache's own entries and not the seeded ones, which are the
+        caller's budget to set.
+        """
+        extern = () if self._extern is None else (self._extern,)
+        return extern + self._own_segments(), self._writes
+
+    def _own_segments(self):
+        """
+        Just this module's own cache, with no seeded segment.
+
+        Every path that *persists* the cache — ring flattening, detaching,
+        row dropping, snapshots — reads this rather than `cache_view`: a
+        seeded segment influences the steps of one call and must never be
+        folded into the history, or a recall would become a cache entry and
+        then be recalled again next call.
         """
         if self._ring_k is not None:
             if self._ring_fill == 0:
-                return (), self._writes
+                return ()
             if self._ring_fill < self.window:
-                seg = (self._ring_k[:, :, :self._ring_fill],
-                       self._ring_v[:, :, :self._ring_fill])
-            else:
-                seg = (self._ring_k, self._ring_v)
-            return (seg,), self._writes
+                return ((self._ring_k[:, :, :self._ring_fill],
+                         self._ring_v[:, :, :self._ring_fill]),)
+            return ((self._ring_k, self._ring_v),)
 
         pending = None
         if self._pend_k:
@@ -276,7 +311,7 @@ class TemporalAttention(nn.Module):
                 segments.append((self._mem_k, self._mem_v))
         if pending is not None:
             segments.append(pending)
-        return tuple(segments), self._writes
+        return tuple(segments)
 
     @torch._dynamo.disable
     def attend(self, h, segments, pos):
@@ -370,7 +405,7 @@ class TemporalAttention(nn.Module):
         if self._mem_k is not None or self._pend_k:
             # Leaving training: flatten the segmented cache into a ring so the
             # generation loop that follows is allocation-free.
-            segments, _ = self.cache_view()
+            segments = self._own_segments()
             keys = torch.cat([s[0] for s in segments], dim=2).detach()
             values = torch.cat([s[1] for s in segments], dim=2).detach()
             self._mem_k = self._mem_v = None
@@ -411,6 +446,7 @@ class TemporalAttention(nn.Module):
         self._pend_k, self._pend_v, self._pend_cat = [], [], None
         self._ring_k = self._ring_v = None
         self._ring_fill = self._ring_cursor = 0
+        self._extern = None
 
     # ------------------------------------------------------------------ #
     # Between forward passes                                              #
@@ -424,12 +460,17 @@ class TemporalAttention(nn.Module):
         call is differentiable, everything carried in from earlier calls is a
         constant. Truncation happens here too — `window` bounds what survives
         into the next call.
+
+        A seeded external segment is dropped here rather than carried: it was
+        supplied for one call, and leaving it attached would let the next call
+        attend a recall nobody asked for.
         """
+        self._extern = None
         if self._ring_k is not None:
             return                    # inference path is already graph-free
         if not self._pend_k and self._mem_k is None:
             return
-        segments, _ = self.cache_view()
+        segments = self._own_segments()
         if not segments:
             return
         keys = torch.cat([s[0] for s in segments], dim=2).detach()
