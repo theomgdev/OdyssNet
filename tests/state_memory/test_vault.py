@@ -411,6 +411,18 @@ class TestStateVault:
         assert vault.telemetry.prefetch_hits == 1
         vault.close()
 
+    def test_a_zero_state_is_never_stored(self, tmp_path):
+        # After reset_state() the core's h is all zeros. Committing it must not
+        # write, merge or touch anything, or the vault fills with zero vectors.
+        vault = StateVault(dim=DIM, root=str(tmp_path), top_k=4,
+                           budget=TierBudget(dim=DIM, l1_slots=8, l2_slots=8))
+        vault.commit(states(4, seed=3))
+        before = vault.stats()['rows_written']
+        assert vault.commit(torch.zeros(5, DIM)) == (0, 0)
+        assert vault.stats()['rows_written'] == before
+        assert vault.commit(torch.cat((torch.zeros(3, DIM), states(1, seed=21))))[0] == 1
+        vault.close()
+
     def test_a_stale_prefetch_does_not_change_the_answer(self, tmp_path):
         # A prefetch is issued for a guessed query. Whatever it guessed, the
         # recall that follows must rank with its own key and return what a

@@ -339,6 +339,10 @@ class TieredStateStore:
         self._staging = torch.zeros(max(1, rows), self.dim,
                                     dtype=torch.float32, pin_memory=pin)
         self._staging_event = None
+        # The foreground L2 read has its own pinned pair, so a recall never
+        # waits on, or overwrites, a promotion's buffer in flight.
+        self._l2_out = None
+        self._l2_event = None
 
         self._stream = (torch.cuda.Stream(device=self.device)
                         if stream and self.device.type == 'cuda' else None)
@@ -594,6 +598,34 @@ class TieredStateStore:
         out = staged.to(self.device)
         return (out.clone() if out.data_ptr() == staged.data_ptr() else out,
                 None, staged)
+
+    def gather_l2(self, slots, scores):
+        """
+        L2 rows `slots` (host long tensor) and their `scores`, on the device.
+
+        On CUDA both go through a pinned buffer and a non-blocking copy on the
+        current stream, so the host does not stall on the transfer: the arena
+        is pinned, but `index_select` returns a fresh pageable tensor, and a
+        copy from pageable memory blocks. The buffer is reused, so the previous
+        read's event is waited on before it is overwritten.
+        """
+        if self.device.type != 'cuda':
+            return self.l2.values.index_select(0, slots), scores
+        rows = slots.shape[0]
+        width = self.dim + 1
+        if self._l2_out is None or self._l2_out.shape[0] < rows:
+            self._l2_out = torch.empty(max(rows, 64), width,
+                                       dtype=torch.float32, pin_memory=True)
+            self._l2_event = None
+        if self._l2_event is not None:
+            self._l2_event.synchronize()
+        staged = self._l2_out[:rows]
+        torch.index_select(self.l2.values, 0, slots, out=staged[:, :self.dim])
+        staged[:, self.dim] = scores.reshape(-1)
+        out = staged.to(self.device, non_blocking=True)
+        self._l2_event = torch.cuda.Event()
+        self._l2_event.record()
+        return out[:, :self.dim], out[:, self.dim].view_as(scores)
 
     def promote(self, locations, async_=False):
         """

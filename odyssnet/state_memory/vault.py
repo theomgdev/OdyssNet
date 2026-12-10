@@ -154,10 +154,10 @@ class StateVault(nn.Module):
         if self.store.l2.fill:
             l2_scores, l2_slots = self.index.search_l2(keys, k, tag=tag)
             if l2_slots.numel():
-                picked = self.store.l2.values.index_select(
-                    0, l2_slots.reshape(-1).cpu()).to(device)
+                picked, l2_on_device = self.store.gather_l2(
+                    l2_slots.reshape(-1).cpu(), l2_scores)
                 parts.append(picked.view(rows, -1, self.dim))
-                score_parts.append(l2_scores.to(device))
+                score_parts.append(l2_on_device)
                 self.store.l2.touch(l2_slots.reshape(-1).cpu(), self.store.tick())
                 # L2's scores are already on the host, where reading a
                 # reduction costs nothing — deferring would only add a
@@ -444,8 +444,13 @@ class StateVault(nn.Module):
         novelty = torch.where(torch.isinf(best), torch.ones_like(novelty),
                               novelty)
 
-        fresh = novelty >= self.write_threshold
-        resonant = (best_slot >= 0) & ~fresh
+        # A zero state is the core's cold start, not an experience: its key is
+        # zero, so it scores 0 against everything and would always pass as
+        # novel, filling slots with zero vectors that later recalls rank and
+        # return. Excluded from all three bands, as recall excludes it.
+        warm = (states.reshape(rows, -1).abs().amax(dim=1) > 0).to(device)
+        fresh = (novelty >= self.write_threshold) & warm
+        resonant = (best_slot >= 0) & ~fresh & warm
         merge = resonant & (novelty >= self.merge_threshold)
         # Band three: a state indistinguishable from one already stored. It is
         # evidence the entry is being used, so the counters move — but the
