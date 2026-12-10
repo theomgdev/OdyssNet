@@ -352,18 +352,22 @@ class TemporalAttention(nn.Module):
         # No key repetition for grouped-query: the query's `group` axis takes
         # the place of a query-length axis and broadcasts over the shared head.
         blocks = []
+        masked = False
         for seg in segments:
             k = seg[0]
             block = torch.matmul(q, k.transpose(-1, -2))
             mask = seg[2] if len(seg) == 3 else None
             if mask is not None:
                 block = block.masked_fill(~mask.to(block.device), float('-inf'))
+                masked = True
             blocks.append(block)
         scores = blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=-1)
-        # A row every one of whose keys is masked softmaxes to NaN; it has
-        # nothing to attend and must contribute exactly zero.
         weights = torch.softmax(scores, dim=-1)
-        weights = torch.nan_to_num(weights, nan=0.0)
+        if masked:
+            # A row every one of whose keys is masked softmaxes to NaN; it has
+            # nothing to attend and must contribute exactly zero. Only a mask
+            # can produce one, so an unmasked step skips the extra kernel.
+            weights = torch.nan_to_num(weights, nan=0.0)
         weights = self.attn_drop(weights)
 
         out = None

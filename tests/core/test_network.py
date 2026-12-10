@@ -346,6 +346,34 @@ class TestForward:
         assert model.W.grad is not None
 
 
+class TestIndexInput:
+    """Integer input in direct mode: -1 is silence, else an index or a neuron ID."""
+
+    def _model(self):
+        torch.manual_seed(0)
+        return _make(n=12, in_ids=[2, 5, 9], out_ids=[11])
+
+    def test_local_indices_equal_the_dense_one_hot(self):
+        model = self._model()
+        tokens = torch.tensor([[0, 2], [-1, 1]])
+        # Dense input is scaled by the forward pass itself.
+        dense = torch.zeros(2, 2, 12)
+        dense[0, 0, 2] = dense[0, 1, 9] = dense[1, 1, 5] = 1.0
+        h0 = torch.zeros(2, 12)
+        _, h_i = model(tokens, steps=2, current_state=h0)
+        _, h_d = model(dense, steps=2, current_state=h0)
+        assert torch.allclose(h_i, h_d, atol=1e-6)
+
+    def test_neuron_ids_are_mapped_and_unknown_ids_dropped(self):
+        model = self._model()
+        # 9 is outside the local range [0, 3), so this step reads neuron IDs;
+        # 4 is not an input neuron and injects nothing.
+        h0 = torch.zeros(2, 12)
+        _, h_id = model(torch.tensor([[9], [4]]), steps=3, current_state=h0)
+        _, h_local = model(torch.tensor([[2], [-1]]), steps=3, current_state=h0)
+        assert torch.equal(h_id, h_local)
+
+
 # ===========================================================================
 # Vocab / Projection Mode
 # ===========================================================================

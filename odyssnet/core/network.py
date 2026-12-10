@@ -323,6 +323,29 @@ class OdyssNet(nn.Module):
             input_scale = input_scale * self.enc_dec_gate_act(self.input_gate.to(dtype))
         return input_scale
 
+    def _index_input(self, tokens, input_pos, dtype):
+        """
+        Dense `(B, len(input_ids))` injection for one step of index input.
+
+        `-1` is no input. Tokens are local indices into `input_ids` when every
+        valid token is one, and explicit neuron IDs otherwise, with IDs outside
+        `input_ids` dropped — decided per step on the device, so a step costs
+        no host sync where the earlier boolean-mask form paid up to three.
+        """
+        width = input_pos.numel()
+        lut = torch.full((self.num_neurons,), -1, dtype=torch.long,
+                         device=tokens.device)
+        lut[input_pos] = torch.arange(width, device=tokens.device)
+        tokens = tokens.long()
+        valid = tokens != -1
+        local_mode = (((tokens >= 0) & (tokens < width)) | ~valid).all()
+        is_id = (tokens >= 0) & (tokens < self.num_neurons)
+        by_id = torch.where(is_id, lut[tokens.clamp(0, self.num_neurons - 1)], -1)
+        local = torch.where(local_mode, tokens, by_id)
+        keep = valid & (local >= 0) & (local < width)
+        hot = F.one_hot(local.clamp(0, width - 1), width).to(dtype)
+        return hot * keep.unsqueeze(1).to(dtype) * self._get_input_scale(dtype)
+
     def _get_output_scale(self, dtype):
         output_scale = self.output_scale.to(dtype)
         if self.enc_dec_gate_act is not None and self.output_gate is not None:
@@ -537,13 +560,6 @@ class OdyssNet(nn.Module):
                         # Out-of-place sparse injection for graph compiler compatibility
                         sparse_vec = cast(torch.Tensor, x_input_info[1])
                         signal = signal.index_add(1, input_pos, sparse_vec.to(signal.dtype))
-                    elif len(x_input_info) == 3:
-                        # Index-based Sparse Injection (Legacy)
-                        v_mask = cast(torch.Tensor, x_input_info[0])
-                        v_neurons = cast(torch.Tensor, x_input_info[1])
-                        s_idx = cast(torch.Tensor, x_input_info[2])
-                        if v_mask.any():
-                            signal[v_mask, v_neurons] += input_scale[s_idx]
                 else:
                     # Legacy Dense Injection
                     signal = signal + x_input_info
@@ -720,39 +736,8 @@ class OdyssNet(nn.Module):
                     if x_input.dtype in [torch.long, torch.int64, torch.int32]:
                         if x_input.ndim == 2:
                             if t % ratio == 0 and (t // ratio) < x_input.shape[1]:
-                                token_indices = x_input[:, t // ratio]
-                                valid_mask = token_indices != -1
-
-                                if valid_mask.any():
-                                    token_values = token_indices[valid_mask].long()
-                                    input_dim = input_pos.numel()
-
-                                    # Fast path: token values are local indices into input_ids.
-                                    in_local_range = (token_values >= 0) & (token_values < input_dim)
-                                    if in_local_range.all():
-                                        scale_indices = token_values
-                                        valid_neurons = input_pos[scale_indices]
-                                        x_step_info = (valid_mask, valid_neurons, scale_indices)
-                                    else:
-                                        # Fallback: token values are explicit neuron IDs.
-                                        if not hasattr(self, '_input_id_to_local'):
-                                            self._input_id_to_local = {int(neuron_id): idx for idx, neuron_id in enumerate(self.input_ids)}
-
-                                        active_batch_indices = torch.nonzero(valid_mask, as_tuple=False).view(-1)
-                                        mapped_batch = []
-                                        mapped_local = []
-                                        for b_idx, neuron_id in zip(active_batch_indices.tolist(), token_values.tolist()):
-                                            local_idx = self._input_id_to_local.get(int(neuron_id))
-                                            if local_idx is not None:
-                                                mapped_batch.append(b_idx)
-                                                mapped_local.append(local_idx)
-
-                                        if mapped_local:
-                                            sparse_mask = torch.zeros_like(valid_mask)
-                                            sparse_mask[torch.tensor(mapped_batch, device=valid_mask.device)] = True
-                                            scale_indices = torch.tensor(mapped_local, dtype=torch.long, device=token_values.device)
-                                            valid_neurons = input_pos[scale_indices]
-                                            x_step_info = (sparse_mask, valid_neurons, scale_indices)
+                                x_step_info = (True, self._index_input(
+                                    x_input[:, t // ratio], input_pos, h_t.dtype))
 
                     elif x_input.ndim == 3:
                         # Sequential Input: (Batch, MultiSteps, Neurons)
