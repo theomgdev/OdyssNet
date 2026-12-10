@@ -127,6 +127,8 @@ class StateVault(nn.Module):
         key — so the recall would hand back arbitrary entries ranked by nothing.
         """
         k = self.top_k if k is None else int(k)
+        if self._prefetch is not None:
+            self._join_prefetch()
         keys = self.query_keys(states)
         rows = states.shape[0]
         device = self.store.device
@@ -204,41 +206,16 @@ class StateVault(nn.Module):
 
     def _recall_cold(self, keys, k, tag, rows):
         """
-        L3 rows for a query, through a pending prefetch when one matches.
+        L3 rows for a query, searched with this query's own key.
+
+        A pending prefetch is joined first and its rows admitted into L1, so
+        the warm search has already ranked them and the cold search below skips
+        them as resident: a good guess saves the disk read and the upload, a bad
+        one costs an L1 slot, and neither changes what this recall returns.
 
         A candidate whose record is already resident is skipped: the warm
-        search has answered for it in this same recall, so promoting it is a
-        disk read and a PCIe copy for a row that is already in hand — which is
-        what made an admitted query keep hitting L3 on every repeat.
-
-        The prefetch guard checks batch width as well as `k` and `tag`: a
-        prefetch issued at one batch size and consumed at another would
-        reshape a flat block against the wrong row count.
+        search has answered for it in this same recall.
         """
-        pending = self._prefetch
-        if (pending is not None and pending['rows'] == rows
-                and pending['k'] >= k and pending['tag'] == tag):
-            self._prefetch = None
-            found = pending['done']
-            if found is None:
-                found = pending['future'].result()
-            if found is None:
-                # The issue searched and found nothing worth promoting, which
-                # is an answer: this recall has no cold tier to consult.
-                self.telemetry.record_prefetch_hit()
-                return None
-            values, scores, filled, locations = found
-            self.telemetry.record_prefetch_hit()
-            self.telemetry.record_cold_rows(values.shape[0])
-            vals, scs = self._shape_cold(values, scores, filled, rows,
-                                         pending['k'], locations)
-            if pending['k'] > k:
-                # Issued wider than this query wants; take the best k of it.
-                scs, order = torch.topk(scs, k, dim=-1)
-                vals = torch.gather(vals, 1,
-                                    order.unsqueeze(-1).expand(-1, -1, self.dim))
-            return vals, scs
-
         scores, index_rows, locations, filled = self.index.search_cold(
             keys, k, tag=tag)
         if locations.shape[0] == 0:
@@ -248,20 +225,66 @@ class StateVault(nn.Module):
         if got is None:
             return None
         scores, index_rows, locations, filled = got
-        handle = self.store.promote(locations, async_=False)
+        values, unique, inverse, handle = self._promote_unique(locations)
+        self.telemetry.record_cold_rows(unique.shape[0])
+        self._admit_promoted(values, unique, handle)
+        return self._shape_cold(values[inverse], scores, filled, rows, k)
+
+    def _promote_unique(self, locations):
+        """
+        Promote each distinct record once.
+
+        A top-k over a small store hands the same record to several query rows;
+        reading it once and scattering by `inverse` saves the repeat disk reads
+        and gives the record a single L1 slot — two slots claiming one disk
+        record would let the stale twin overwrite a merge on write-back.
+        """
+        unique, first, inverse = np.unique(locations, axis=0, return_index=True,
+                                           return_inverse=True)
+        # First-seen order, so the promotion reads in the order it was ranked.
+        order = np.argsort(first, kind='stable')
+        rank = np.empty_like(order)
+        rank[order] = np.arange(order.size)
+        unique = unique[order]
+        handle = self.store.promote(unique, async_=False)
         values = handle.wait()
-        self.telemetry.record_cold_rows(locations.shape[0])
-        return self._shape_cold(values, scores, filled, rows, k, locations)
+        inverse = torch.from_numpy(rank[inverse.reshape(-1)]).to(values.device)
+        return values, unique, inverse, handle
+
+    def _join_prefetch(self):
+        """Admit a finished or in-flight prefetch into L1; drop it otherwise."""
+        pending, self._prefetch = self._prefetch, None
+        if pending is None:
+            return
+        found = pending['done']
+        if found is None:
+            found = pending['future'].result()
+        if found is None:
+            return
+        values, unique, handle = found
+        # Rows that became resident since the issue (this thread recalled or
+        # committed them) are skipped, or they would take a second L1 slot.
+        resident = self._resident_homes()
+        stride = self.store.l3.shard_capacity
+        keep = ~np.isin(unique[:, 0] * stride + unique[:, 1], resident)
+        if not keep.any():
+            return
+        if not keep.all():
+            pick = torch.from_numpy(np.flatnonzero(keep)).to(values.device)
+            values = values.index_select(0, pick)
+            handle.keys = handle.keys[torch.from_numpy(keep)]
+            handle.meta = {f: v[torch.from_numpy(keep)]
+                           for f, v in handle.meta.items()}
+            unique = unique[keep]
+        self.telemetry.record_prefetch_hit()
+        self._admit_promoted(values, unique, handle)
 
     def _drop_resident(self, scores, index_rows, locations, filled, resident):
         """
         Remove candidates a warm tier already holds. None if none are left.
 
-        The warm search has answered for a resident record in this same
-        recall, so promoting it is a disk read and a PCIe copy for a row
-        already in hand — which is what made an admitted query keep hitting L3
-        on every repeat. One vectorized membership test, not a per-candidate
-        loop: homes are folded to a single integer so `isin` does the work.
+        One vectorized membership test, not a per-candidate loop: homes are
+        folded to a single integer so `isin` does the work.
         """
         if not resident.size:
             return scores, index_rows, locations, filled
@@ -272,16 +295,10 @@ class StateVault(nn.Module):
             return None
         if wanted.all():
             return scores, index_rows, locations, filled
-        # Marked unfilled at the source so the index re-derives the locations,
-        # rather than re-deriving mask-to-location by hand.
-        flat = index_rows.reshape(-1).clone()
-        live = torch.from_numpy(np.flatnonzero(filled)).to(flat.device)
-        flat[live[torch.from_numpy(~wanted).to(flat.device)]] = -1
-        index_rows = flat.view_as(index_rows)
-        locations, filled = self.index.backend.locations(index_rows)
-        if locations.shape[0] == 0:
-            return None
-        return scores, index_rows, locations, filled
+        live = np.flatnonzero(filled)
+        filled = filled.copy()
+        filled[live[~wanted]] = False
+        return scores, index_rows, locations[wanted], filled
 
     def _resident_homes(self):
         """
@@ -295,20 +312,14 @@ class StateVault(nn.Module):
         for slab in (self.store.l1, self.store.l2):
             if slab.fill == 0:
                 continue
-            live = slab.home[slab.home[:, 0] >= 0]
+            home = slab.home[:slab.high]
+            live = home[home[:, 0] >= 0]
             if live.size:
                 parts.append(live[:, 0] * stride + live[:, 1])
         return np.concatenate(parts) if parts else np.zeros(0, dtype=np.int64)
 
-    def _shape_cold(self, values, scores, filled, rows, k, locations):
-        """
-        Scatter a flat promoted block back into `(B, k, N)` by query row.
-
-        The promoted rows are also admitted into L1, carrying their real
-        `uid`, `hits` and `tag`: without that every L3 hit re-reads from disk
-        on the next identical query, which is what held `hit_rate_l1` at 0.000
-        through a whole benchmark.
-        """
+    def _shape_cold(self, values, scores, filled, rows, k):
+        """Scatter a flat block of promoted rows back into `(B, k, N)`."""
         device = self.store.device
         out = torch.zeros(rows, k, self.dim, device=device)
         out_scores = torch.full((rows, k), float('-inf'), device=device)
@@ -317,57 +328,31 @@ class StateVault(nn.Module):
             out.view(rows * k, self.dim)[slots] = values.to(device)
             flat_scores = scores.reshape(-1).to(device)
             out_scores.view(rows * k)[slots] = flat_scores[slots]
-            self._admit_promoted(values, locations)
         return out, out_scores
 
-    def _admit_promoted(self, values, locations):
+    def _admit_promoted(self, values, locations, handle):
         """
-        Install a promoted block in L1 so a repeat query stays hot.
-
-        Deduplicated by home first. A top-k recall over a small store returns
-        the same record for several query rows, and admitting each copy into
-        its own slot means two slots claiming one disk record: merge into one,
-        and the other — still holding the pre-merge value — overwrites it on
-        write-back. One slot per record, so a merge has one owner.
+        Install promoted records in L1 so a repeat query stays hot, carrying
+        the `uid`, `hits` and `tag` read with them: without that every L3 hit
+        re-reads from disk on the next identical query.
         """
-        locations = np.asarray(locations, dtype=np.int64).reshape(-1, 2)
         if locations.shape[0] == 0:
             return
-        _unique, first = np.unique(locations, axis=0, return_index=True)
-        first = np.sort(first)
-        locations = locations[first]
-        values = values[torch.from_numpy(first).to(values.device)]
-
-        keys = torch.zeros(locations.shape[0], self.router.key_dim)
-        meta = {f: torch.zeros(locations.shape[0], dtype=torch.int64)
-                for f in ('uid', 'hits', 'tag')}
-        for shard_idx in np.unique(locations[:, 0]):
-            here = np.flatnonzero(locations[:, 0] == shard_idx)
-            shard = self.store.l3.shards[int(shard_idx)]
-            keys[here] = shard.read_keys(locations[here, 1])
-            got = shard.read_meta(locations[here, 1])
-            for field in meta:
-                meta[field][here] = got[field]
-        self.store.admit(values, keys.to(self.store.device), locations, meta=meta)
+        self.store.admit(values, handle.keys.to(self.store.device), locations,
+                         meta=handle.meta)
 
     def prefetch_async(self, states, tag=None, k=None):
         """
-        Start an L3 -> L2 -> L1 recall for `states` and return at once.
+        Start bringing L3 rows resonant with `states` up to the device.
 
-        **The search goes to the worker too**, not just the disk read. The
-        issue path used to run the key projection and the cold search on the
-        calling thread, which cost 3.2 ms of a 3.4 ms ceiling — a 32-step
-        forward is 35.6 ms and a cold recall 3.4, so that is the entire
-        saving spent before any of it was hidden. With the search off-thread
-        the issue is a submit and everything behind it overlaps the steps.
-
-        The next `recall()` with a matching batch width, `k` and `tag` joins
-        the result; a prefetch nobody consumes is dropped.
+        A prefetch is a guess, so it only warms the cache: the next `recall()`
+        admits what arrived into L1 and then ranks every tier with its own key.
+        Search, disk read and upload all run on the I/O worker, so the issue is
+        a submit and everything behind it overlaps whatever the caller does next.
         """
         if self.store.l3 is None or self.store.l3.count == 0:
             return None
         k = self.top_k if k is None else int(k)
-        rows = states.shape[0]
         detached = states.detach()
 
         def search_and_promote():
@@ -380,22 +365,16 @@ class StateVault(nn.Module):
                                       self._resident_homes())
             if got is None:
                 return None
-            scores, index_rows, locations, filled = got
-            handle = self.store.promote(locations, async_=False)
-            return handle.wait(), scores, filled, locations
+            unique = np.unique(got[2], axis=0)
+            handle = self.store.promote(unique, async_=False)
+            return handle.wait(), unique, handle
 
         io = self.store._io
         if io is None:
-            found = search_and_promote()
-            if found is None:
-                return None
-            self._prefetch = {'done': found, 'future': None, 'k': k, 'tag': tag,
-                              'rows': rows}
+            self._prefetch = {'done': search_and_promote(), 'future': None}
         else:
-            # A fresh worker thread has no current CUDA context, and the first
-            # cuBLAS call on it warns while it borrows the primary one. Setting
-            # the device explicitly is what makes the thread's work land on the
-            # same device as the caller's.
+            # A fresh worker thread has no current CUDA context; setting the
+            # device makes its work land where the caller's does.
             device = self.store.device
 
             def on_worker():
@@ -404,8 +383,7 @@ class StateVault(nn.Module):
                         return search_and_promote()
                 return search_and_promote()
 
-            self._prefetch = {'done': None, 'future': io.submit(on_worker),
-                              'k': k, 'tag': tag, 'rows': rows}
+            self._prefetch = {'done': None, 'future': io.submit(on_worker)}
         self.telemetry.record_prefetch_issued()
         return self._prefetch
 

@@ -103,6 +103,27 @@ class TestDirtyMergesReachDisk:
         reopened.close()
 
 
+class TestOneResidentCopyPerRecord:
+    def test_a_promoted_record_is_resident_once_and_recalled_once(self, tmp_path):
+        vault = tiny_vault(tmp_path, write_threshold=0.0, merge_threshold=0.0)
+        stored = states(2, seed=5)
+        vault.commit(stored)
+        vault.flush()
+        # Two queries, top_k=4, two records: every record is a candidate for
+        # both rows.
+        recalled, scores = vault.recall(stored)
+        homes = np.concatenate([
+            slab.home[slab.live().cpu().numpy()]
+            for slab in (vault.store.l1, vault.store.l2)])
+        assert len({tuple(h) for h in homes}) == len(homes) == 2
+        recalled, scores = vault.recall(stored)
+        for row in range(2):
+            live = recalled[row][torch.isfinite(scores[row])]
+            assert torch.cdist(live, live).fill_diagonal_(1.0).min() > 1e-4, \
+                "one record filled two of a row's top-k slots"
+        vault.close()
+
+
 class TestPromotionCarriesMetadata:
     def test_an_l3_hit_is_admitted_into_l1_with_its_metadata(self, tmp_path):
         vault = tiny_vault(tmp_path, write_threshold=0.0, merge_threshold=0.0)

@@ -411,16 +411,26 @@ class TestStateVault:
         assert vault.telemetry.prefetch_hits == 1
         vault.close()
 
-    def test_a_mismatched_prefetch_is_not_consumed(self, tmp_path):
-        vault = StateVault(dim=DIM, root=str(tmp_path), top_k=4,
-                           budget=TierBudget(dim=DIM, l1_slots=4, l2_slots=64))
-        vault.commit(states(32, seed=8))
-        vault.flush()
-        query = states(2, seed=8)
-        vault.prefetch_async(query, tag=None)
-        vault.recall(query, tag=5)          # different filter
-        assert vault.telemetry.prefetch_hits == 0
-        vault.close()
+    def test_a_stale_prefetch_does_not_change_the_answer(self, tmp_path):
+        # A prefetch is issued for a guessed query. Whatever it guessed, the
+        # recall that follows must rank with its own key and return what a
+        # recall without any prefetch would.
+        def answer(prefetch_query, root):
+            vault = StateVault(dim=DIM, root=str(root), top_k=4,
+                               budget=TierBudget(dim=DIM, l1_slots=4, l2_slots=64))
+            vault.commit(states(64, seed=8))
+            vault.flush()
+            if prefetch_query is not None:
+                vault.prefetch_async(prefetch_query)
+            got = vault.recall(states(2, seed=11))
+            vault.close()
+            return got
+
+        plain_v, plain_s = answer(None, tmp_path / "plain")
+        for guess in (states(2, seed=11), states(2, seed=12), states(3, seed=13)):
+            v, s = answer(guess, tmp_path / f"guess{guess.shape[0]}{float(guess[0, 0]):.3f}")
+            assert torch.allclose(s, plain_s, atol=1e-6)
+            assert torch.allclose(v, plain_v, atol=1e-6)
 
     def test_compaction_prunes_what_nothing_recalled(self, tmp_path):
         vault = StateVault(dim=DIM, root=str(tmp_path),

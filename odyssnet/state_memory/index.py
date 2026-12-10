@@ -19,6 +19,67 @@ import torch
 import torch.nn as nn
 
 
+_BLOCK = 256
+# Scores materialised per chunk, in elements: big enough to amortise the
+# matmul, small enough that a million-key search never holds a (Q, M) matrix.
+_CHUNK_ELEMS = 1 << 22
+
+
+def _blocked_topk(scores, k):
+    """
+    Exact row-wise top-k of `(Q, M)` scores through a block-max prefilter.
+
+    Every one of a row's k best entries lies in a block whose max ranks among
+    the row's k best block maxima, so ranking `M / 256` maxima and then the
+    `k * 256` entries of the winning blocks gives the same answer as ranking
+    all `M` — at a fraction of the cost, since CPU `topk` over a long row is
+    the slow part of a search.
+    """
+    q, m = scores.shape
+    blocks = -(-m // _BLOCK)
+    pad = blocks * _BLOCK - m
+    if pad:
+        scores = torch.nn.functional.pad(scores, (0, pad), value=float('-inf'))
+    winners = torch.topk(scores.view(q, blocks, _BLOCK).amax(-1),
+                         min(k, blocks), dim=-1).indices
+    cols = (winners.unsqueeze(-1) * _BLOCK
+            + torch.arange(_BLOCK, device=scores.device)).reshape(q, -1)
+    top, at = torch.topk(torch.gather(scores, 1, cols), min(k, cols.shape[1]),
+                         dim=-1)
+    return top, torch.gather(cols, 1, at)
+
+
+def topk_cosine(queries, keys, k, mask=None):
+    """
+    Top-k of `queries @ keys.T` per row, with `~mask` columns at -inf.
+
+    On a GPU one matmul and one `topk` is the fast form. On the host the
+    search walks the keys in chunks and prefilters each by block maxima, so
+    memory stays bounded and the long-row `topk` that dominates a CPU search
+    runs over a few thousand candidates instead of every key.
+    """
+    k = min(k, keys.shape[0])
+    if keys.device.type != 'cpu' or keys.shape[0] <= 4 * _BLOCK:
+        scores = queries @ keys.T
+        if mask is not None:
+            scores = scores.masked_fill(~mask.unsqueeze(0), float('-inf'))
+        return torch.topk(scores, k, dim=-1)
+    chunk = max(4 * _BLOCK, _CHUNK_ELEMS // max(1, queries.shape[0]))
+    tops, cols = [], []
+    for start in range(0, keys.shape[0], chunk):
+        scores = queries @ keys[start:start + chunk].T
+        if mask is not None:
+            scores = scores.masked_fill(~mask[start:start + chunk].unsqueeze(0),
+                                        float('-inf'))
+        top, col = _blocked_topk(scores, k)
+        tops.append(top)
+        cols.append(col + start)
+    if len(tops) == 1:
+        return tops[0], cols[0]
+    top, at = torch.topk(torch.cat(tops, 1), k, dim=-1)
+    return top, torch.gather(torch.cat(cols, 1), 1, at)
+
+
 class StateRouter(nn.Module):
     """
     `(B, N)` state -> `(B, K)` unit-norm routing key.
@@ -167,12 +228,9 @@ class ExactCosineIndex:
                                device=self.device)
             return torch.zeros(q.shape[0], k, device=self.device), empty
 
-        scores = q @ self.keys.T
-        if tag is not None:
-            allowed = self.tags == int(tag)
-            scores = scores.masked_fill(~allowed.unsqueeze(0), float('-inf'))
-        take = min(k, scores.shape[1])
-        top, rows = torch.topk(scores, take, dim=-1)
+        allowed = None if tag is None else self.tags == int(tag)
+        top, rows = topk_cosine(q, self.keys, k, allowed)
+        take = top.shape[1]
         if take < k:
             pad = k - take
             top = torch.cat((top, torch.zeros(q.shape[0], pad, device=self.device)), -1)
@@ -285,14 +343,10 @@ class StateIndex:
             empty_s = torch.zeros(queries.shape[0], 0, device=queries.device)
             return empty_s, empty_s.to(torch.long)
         keys = slab.keys[:width].to(queries.dtype)
-        scores = queries.to(keys.device) @ keys.T
         mask = slab.valid[:width]
         if tag is not None:
             mask = mask & (slab.tag[:width] == int(tag))
-        scores = scores.masked_fill(~mask.unsqueeze(0), float('-inf'))
-        take = min(k, width)
-        top, slots = torch.topk(scores, take, dim=-1)
-        return top, slots
+        return topk_cosine(queries.to(keys.device), keys, k, mask)
 
     def search_l1(self, queries, k, tag=None):
         return self.search_slab(self.store.l1, queries, k, tag=tag)
