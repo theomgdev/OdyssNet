@@ -29,6 +29,8 @@ class VaultTelemetry:
         self.written = 0
         self.merged = 0
         self.novelty_sum = 0.0
+        # Device-side accumulator, drained lazily by `summary()`.
+        self._novelty_acc = None
         self.prefetch_issued = 0
         self.prefetch_hits = 0
         self.transfer_seconds = 0.0
@@ -48,11 +50,23 @@ class VaultTelemetry:
         if l1 + l2 + l3 == 0:
             self.empty_recalls += 1
 
-    def record_commit(self, written, merged, mean_novelty):
+    def record_commit(self, written, merged, novelty):
+        """
+        `novelty` may be a per-row tensor or a scalar.
+
+        A tensor is accumulated on device and only read when a summary is
+        asked for, so a commit does not pay a GPU->CPU sync just to keep a
+        running mean nobody has looked at yet.
+        """
         self.commits += 1
         self.written += written
         self.merged += merged
-        self.novelty_sum += float(mean_novelty)
+        if torch.is_tensor(novelty):
+            mean = novelty.detach().float().mean()
+            self._novelty_acc = (mean if self._novelty_acc is None
+                                 else self._novelty_acc + mean)
+        else:
+            self.novelty_sum += float(novelty)
 
     def record_prefetch_issued(self):
         self.prefetch_issued += 1
@@ -77,6 +91,9 @@ class VaultTelemetry:
     # -- reporting ---------------------------------------------------------- #
 
     def summary(self):
+        if self._novelty_acc is not None:
+            self.novelty_sum += float(self._novelty_acc)
+            self._novelty_acc = None
         recalled = max(1, self.hits_l1 + self.hits_l2 + self.hits_l3)
         return {
             'recalls': self.recalls,
@@ -108,7 +125,8 @@ class VaultTelemetry:
         drift = ('n/a' if s['drift_cosine'] is None
                  else f"cos {s['drift_cosine']:.6f} / mse {s['drift_mse']:.2e}")
         return (f"recalls={s['recalls']} (empty {s['empty_recalls']}) "
-                f"hits L1/L3={s['hit_rate_l1']:.2f}/{s['hit_rate_l3']:.2f} | "
+                f"hits L1/L2/L3={s['hit_rate_l1']:.2f}/"
+                f"{s['hit_rate_l2']:.2f}/{s['hit_rate_l3']:.2f} | "
                 f"commits={s['commits']} write/merge="
                 f"{s['rows_written']}/{s['rows_merged']} "
                 f"novelty={s['mean_novelty']:.3f} | "

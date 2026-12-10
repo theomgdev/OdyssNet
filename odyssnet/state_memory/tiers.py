@@ -12,9 +12,11 @@ the compute stream keeps stepping. `prefetch` returns a handle the caller can
 hold across intervening work; `handle.wait()` is where the overlap is spent.
 """
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import torch
-from concurrent.futures import ThreadPoolExecutor
 
 from .shard import ShardedStateStore
 
@@ -32,51 +34,61 @@ class TierBudget:
     the payload.
     """
 
-    #: uid (8) + hits (4) + seen (4) + tag (4) + valid (1), per slot.
-    META_BYTES_PER_SLOT = 21
+    #: uid (8) + hits (4) + seen (4) + tag (4) + valid (1) + dirty (1).
+    META_BYTES_PER_SLOT = 22
 
     def __init__(self, dim=None, key_dim=None, l1_bytes=64 << 20,
-                 l2_bytes=512 << 20, l1_slots=None, l2_slots=None):
+                 l2_bytes=512 << 20, l1_slots=None, l2_slots=None,
+                 l1_dtype=torch.float32):
         if dim is None:
             raise ValueError("TierBudget needs the state width `dim`")
         self.dim = int(dim)
         # Defaults to the projection the vault uses, so a budget built from
         # `dim` alone is still a real ceiling rather than an optimistic one.
         self.key_dim = int(key_dim) if key_dim is not None else max(8, self.dim // 8)
+        self.l1_dtype = l1_dtype
         self.l1_bytes = int(l1_bytes)
         self.l2_bytes = int(l2_bytes)
-        self.row_bytes = (self.dim + self.key_dim) * 4 + self.META_BYTES_PER_SLOT
+        # L1's element width decides its own row cost: a bf16 slab buys twice
+        # the slots from the same VRAM, and assuming fp32 would throw that
+        # away. L2 is always fp32, since a pinned staging arena has no reason
+        # to lose precision.
+        elem = torch.empty(0, dtype=l1_dtype).element_size()
+        self.row_bytes = ((self.dim + self.key_dim) * elem
+                          + self.META_BYTES_PER_SLOT)
+        self.l2_row_bytes = (self.dim + self.key_dim) * 4 + self.META_BYTES_PER_SLOT
         self._explicit = (l1_slots is not None, l2_slots is not None)
         self.l1_slots = int(l1_slots) if l1_slots is not None else max(
             1, self.l1_bytes // self.row_bytes)
         self.l2_slots = int(l2_slots) if l2_slots is not None else max(
-            1, self.l2_bytes // self.row_bytes)
+            1, self.l2_bytes // self.l2_row_bytes)
         # An explicit slot count defines the ceiling rather than violating it,
         # so "allocation fits the budget" holds however a budget was expressed.
         if self._explicit[0]:
             self.l1_bytes = self.l1_slots * self.row_bytes
         if self._explicit[1]:
-            self.l2_bytes = self.l2_slots * self.row_bytes
+            self.l2_bytes = self.l2_slots * self.l2_row_bytes
 
     def __repr__(self):
         return (f"TierBudget(dim={self.dim}, key_dim={self.key_dim}, "
-                f"row={self.row_bytes} B, l1={self.l1_slots} slots/"
-                f"{self.l1_bytes >> 20} MiB, l2={self.l2_slots} slots/"
-                f"{self.l2_bytes >> 20} MiB)")
+                f"l1_dtype={self.l1_dtype}, row={self.row_bytes} B, "
+                f"l1={self.l1_slots} slots/{self.l1_bytes >> 20} MiB, "
+                f"l2={self.l2_slots} slots/{self.l2_bytes >> 20} MiB)")
 
-    def for_key_dim(self, key_dim):
+    def for_key_dim(self, key_dim, l1_dtype=None):
         """
-        The same ceilings re-derived for the store's real key width.
+        The same ceilings re-derived for the store's real key width and dtype.
 
         A budget is usually written from `dim` alone, before the caller knows
         what the router projects to, so a byte ceiling is re-derived to stay a
         real ceiling. A slot count given explicitly *is* the ceiling and
         survives unchanged — a caller who asked for 8 slots gets 8.
         """
-        if int(key_dim) == self.key_dim:
+        l1_dtype = self.l1_dtype if l1_dtype is None else l1_dtype
+        if int(key_dim) == self.key_dim and l1_dtype == self.l1_dtype:
             return self
         return TierBudget(
-            dim=self.dim, key_dim=key_dim,
+            dim=self.dim, key_dim=key_dim, l1_dtype=l1_dtype,
             l1_bytes=self.l1_bytes, l2_bytes=self.l2_bytes,
             l1_slots=self.l1_slots if self._explicit[0] else None,
             l2_slots=self.l2_slots if self._explicit[1] else None,
@@ -97,36 +109,77 @@ class _Slab:
         self.seen = torch.zeros(slots, dtype=torch.int32, device=device)
         self.tag = torch.zeros(slots, dtype=torch.int32, device=device)
         self.valid = torch.zeros(slots, dtype=torch.bool, device=device)
+        # A slot whose stored value has moved on from what L3 holds. Persisted
+        # on eviction rather than dropped, or an EMA merge against a record
+        # that already has a home is silently lost.
+        self.dirty = torch.zeros(slots, dtype=torch.bool, device=device)
         # `(shard, slot)` for every resident row, so an eviction knows whether
         # the row is already on disk or still has to be written there.
         self.home = np.full((slots, 2), -1, dtype=np.int64)
-        self.fill = 0
+        # Free slots tracked on the host. The device-side alternative
+        # (`torch.nonzero(~valid)` for space, `valid.sum()` for the count)
+        # costs a GPU->CPU sync on every write and every drop, which is the
+        # one path that runs per call. A set rather than a stack because a
+        # victim slot is dropped (freed) and then written in the same
+        # operation, so membership has to be idempotent in both directions.
+        self._free = set(range(slots))
+        # One past the highest slot ever written. A search scores the fixed
+        # slab in one matmul, and a 256 MiB L2 is 228k slots while a live
+        # promotion occupies a few hundred — so scoring the whole arena costs
+        # 20 ms of a 24 ms recall to rank rows that are all invalid. Allocation
+        # comes from the sorted free set, so the occupied region is a prefix
+        # and a high-water mark is exact rather than an estimate.
+        self._high = 0
+
+    @property
+    def high(self):
+        """One past the highest slot ever written — the search's width."""
+        return self._high
+
+    @property
+    def fill(self):
+        return self.slots - len(self._free)
 
     @property
     def bytes(self):
         return sum(t.numel() * t.element_size()
                    for t in (self.values, self.keys, self.uid, self.hits,
-                             self.seen, self.valid))
+                             self.seen, self.tag, self.valid, self.dirty))
 
     def free_slots(self, want, clock):
-        """`want` writable slot indices, evicting the least useful if needed."""
+        """
+        `want` writable slot indices, evicting the least useful if needed.
+
+        Returns `(slots, victims)`; `victims` are the slots whose current
+        contents have to be demoted before being overwritten.
+        """
         if want > self.slots:
             raise ValueError(f"{want} rows into a {self.slots}-slot tier")
-        empty = torch.nonzero(~self.valid, as_tuple=False).flatten()
-        if empty.numel() >= want:
-            return empty[:want], torch.zeros(0, dtype=torch.long, device=self.device)
-        take = want - empty.numel()
+        # Sorted so allocation order is deterministic rather than following
+        # set iteration, which is not stable across processes.
+        chosen = sorted(self._free)[:want]
+        short = want - len(chosen)
+        if short == 0:
+            return (torch.tensor(chosen, dtype=torch.long, device=self.device),
+                    torch.zeros(0, dtype=torch.long, device=self.device))
         # Hit rate since last use: one expression, no tunable mixing weight.
         # A never-hit stale row sinks on its own, a hot row survives age.
         age = (clock - self.seen).clamp(min=0).to(torch.float32)
         utility = (self.hits.to(torch.float32) + 1.0) / (age + 1.0)
         utility = utility.masked_fill(~self.valid, float('inf'))
-        victims = torch.topk(utility, take, largest=False).indices
-        return torch.cat((empty, victims)), victims
+        victims = torch.topk(utility, short, largest=False).indices
+        slots = torch.cat((torch.tensor(chosen, dtype=torch.long,
+                                        device=self.device), victims))
+        return slots, victims
 
-    def write(self, slots, values, keys, uid, clock, hits=None, tag=None):
+    def write(self, slots, values, keys, uid, clock, hits=None, tag=None,
+              dirty=False, home=None):
         self.values[slots] = values.to(self.device, self.dtype)
-        self.keys[slots] = keys.to(self.device, self.dtype)
+        # Stored unit-norm, so a search is one matmul with no per-query
+        # normalize: the router already emits unit keys and a merge
+        # re-normalizes, so this only matters for a hand-supplied key.
+        key = keys.to(self.device, self.dtype)
+        self.keys[slots] = torch.nn.functional.normalize(key, dim=-1, eps=1e-12)
         self.uid[slots] = uid.to(self.device)
         self.hits[slots] = (torch.zeros_like(slots, dtype=torch.int32)
                             if hits is None else hits.to(self.device, torch.int32))
@@ -134,11 +187,15 @@ class _Slab:
                            if tag is None else tag.to(self.device, torch.int32))
         self.seen[slots] = clock
         self.valid[slots] = True
-        # A fresh write has no home on disk until something says otherwise;
-        # a slot reused from an evicted row would otherwise inherit its home
-        # and be treated as already persisted.
-        self.home[slots.detach().cpu().numpy()] = -1
-        self.fill = int(self.valid.sum())
+        self.dirty[slots] = bool(dirty)
+        # A fresh write has no home on disk unless one is handed over; a slot
+        # reused from an evicted row would otherwise inherit its home and be
+        # treated as already persisted.
+        rows = slots.detach().cpu().numpy()
+        self.home[rows] = -1 if home is None else home
+        self._free.difference_update(int(r) for r in rows)
+        if rows.size:
+            self._high = max(self._high, int(rows.max()) + 1)
 
     def touch(self, slots, clock):
         self.hits[slots] += 1
@@ -146,8 +203,16 @@ class _Slab:
 
     def drop(self, slots):
         self.valid[slots] = False
-        self.home[slots.detach().cpu().numpy()] = -1
-        self.fill = int(self.valid.sum())
+        self.dirty[slots] = False
+        rows = slots.detach().cpu().numpy()
+        self.home[rows] = -1
+        self._free.update(int(r) for r in rows)
+        # The mark retreats when the top of the occupied region empties. Left
+        # to only grow, a slab that cycled rows through a wide arena searches
+        # every slot it ever touched forever — a 32 MiB L1 holding 503 live
+        # rows was scoring 20,480.
+        while self._high and (self._high - 1) in self._free:
+            self._high -= 1
 
     def live(self):
         return torch.nonzero(self.valid, as_tuple=False).flatten()
@@ -157,32 +222,26 @@ class TransferHandle:
     """
     An in-flight recall. `wait()` is where the caller joins it.
 
-    Three stages can be outstanding: the disk read (a worker thread), the
-    staging copy into the pinned arena, and the H2D copy on the side stream.
-    `wait()` resolves whichever of them are still pending, in that order.
+    With a worker the whole chain — disk read, pinned staging, side-stream
+    H2D with its event recorded — runs off-thread, so `wait()` collects a
+    result that is already on its way rather than starting the transfer.
 
     Holding the staging tensor alive is not optional: the H2D copy reads
     pinned host memory asynchronously, so a source freed before the event
     fires is a read of released memory rather than an error.
     """
 
-    __slots__ = ('tensor', 'event', '_src', 'rows', 'locations', '_future',
-                 '_finish')
+    __slots__ = ('tensor', 'event', '_src', 'rows', 'locations', '_future')
 
-    def __init__(self, tensor, event, src, rows, locations, future=None,
-                 finish=None):
+    def __init__(self, tensor, event, src, rows, locations, future=None):
         self.tensor, self.event, self._src = tensor, event, src
         self.rows, self.locations = rows, locations
-        self._future, self._finish = future, finish
+        self._future = future
 
     def wait(self):
         if self._future is not None:
-            # The disk read was still running; its result finishes the staging
-            # and the H2D copy, both of which the issuing call deferred.
-            values, keys = self._future.result()
+            self.tensor, self.event, self._src = self._future.result()
             self._future = None
-            self.tensor, self.event, self._src = self._finish(values, keys)
-            self._finish = None
         if self.event is not None:
             torch.cuda.current_stream().wait_event(self.event)
             self.event = None
@@ -226,23 +285,33 @@ class TieredStateStore:
         async_max_rows (int): Above this row count an `async_=True` promotion
             runs inline even when a worker exists — a cap on how much work a
             single handoff may carry.
+        l1_dtype: Element type of the L1 slab. Defaults to fp32; bf16 or fp16
+            doubles the slots a VRAM budget buys, and `TierBudget.row_bytes`
+            is computed from it rather than assuming four bytes.
+        staging_rows (int, optional): Rows in the preallocated pinned staging
+            buffer, which bounds one promotion. Defaults to L2's slot count,
+            capped so the buffer cannot dwarf the arena it stages for.
     """
 
     def __init__(self, dim, key_dim, root=None, budget=None, device='cpu',
                  codec='fp32', shard_capacity=4096, stream=True,
-                 verify_reads=False, io_workers=1, async_max_rows=131072):
+                 verify_reads=False, io_workers=1, async_max_rows=131072,
+                 l1_dtype=torch.float32, staging_rows=None):
         self.dim, self.key_dim = int(dim), int(key_dim)
         self.device = torch.device(device)
-        self.budget = (budget or TierBudget(dim=self.dim, key_dim=self.key_dim))
+        self.l1_dtype = l1_dtype
+        self.budget = (budget or TierBudget(dim=self.dim, key_dim=self.key_dim,
+                                            l1_dtype=l1_dtype))
         if self.budget.dim != self.dim:
             raise ValueError(
                 f"budget was sized for dim {self.budget.dim}, store is dim {self.dim}")
         # The byte ceiling is the authority, so a budget written against a
-        # different key width is re-derived rather than silently exceeded.
-        self.budget = self.budget.for_key_dim(self.key_dim)
+        # different key width or element type is re-derived rather than
+        # silently exceeded.
+        self.budget = self.budget.for_key_dim(self.key_dim, l1_dtype=l1_dtype)
 
         self.l1 = _Slab(self.budget.l1_slots, self.dim, self.key_dim,
-                        self.device, torch.float32)
+                        self.device, l1_dtype)
         # Pinning is a CUDA allocation; on a CPU-only host the arena is plain.
         pin = self.device.type == 'cuda'
         self.l2 = _Slab(self.budget.l2_slots, self.dim, self.key_dim,
@@ -254,11 +323,18 @@ class TieredStateStore:
                                         shard_capacity=shard_capacity,
                                         codec=codec, verify_reads=verify_reads)
 
+        # A dedicated pinned buffer one promotion is gathered into. Indexing
+        # the arena directly returns pageable memory, which makes
+        # `copy_(non_blocking=True)` synchronous without saying so.
+        rows = int(staging_rows) if staging_rows else min(self.l2.slots, 65536)
+        self._staging = torch.zeros(max(1, rows), self.dim,
+                                    dtype=torch.float32, pin_memory=pin)
+
         self._stream = (torch.cuda.Stream(device=self.device)
                         if stream and self.device.type == 'cuda' else None)
-        # A single I/O worker, because the shards are mmap'd and the reads are
-        # ordered against writes on the same files; mmap reads release the GIL,
-        # so one thread is enough to take the latency off the main thread.
+        # One lock over the shared L2 arena and L3 metadata, so a worker
+        # promotion and a foreground insert cannot interleave on them.
+        self._lock = threading.RLock()
         self._io = (ThreadPoolExecutor(max_workers=io_workers,
                                        thread_name_prefix='statevault-io')
                     if self.l3 is not None and io_workers > 0 else None)
@@ -269,7 +345,11 @@ class TieredStateStore:
             'l1_hits': 0, 'l2_hits': 0, 'l3_hits': 0, 'misses': 0,
             'promotions': 0, 'evictions_l1': 0, 'evictions_l2': 0,
             'writes': 0, 'merges': 0, 'transfer_rows': 0,
+            'spilled': 0, 'write_backs': 0,
         }
+        # Called with the rows a spill just appended to L3, so the cold index
+        # can grow by `O(batch)` instead of re-reading every key on disk.
+        self._spill_hooks = []
         self._next_uid = 1 if self.l3 is None else self.l3._next_uid
 
     # -- bookkeeping -------------------------------------------------------- #
@@ -356,32 +436,41 @@ class TieredStateStore:
         return uids
 
     def _demote_from_l1(self, victims):
-        """L1 -> L2, carrying rows that are not yet on disk."""
-        # L2 may be the narrower tier, so a wide demotion goes down in runs;
-        # each run displaces the previous one onward to L3.
+        """L1 -> L2, carrying homes and dirty flags so nothing is lost."""
         if victims.numel() > self.l2.slots:
             for start in range(0, victims.numel(), self.l2.slots):
                 self._demote_from_l1(victims[start:start + self.l2.slots])
             return
         self.stats['evictions_l1'] += int(victims.numel())
         clock = self.clock
-        values = self.l1.values[victims].to('cpu')
-        keys = self.l1.keys[victims].to('cpu')
+        values = self.l1.values[victims].to('cpu', torch.float32)
+        keys = self.l1.keys[victims].to('cpu', torch.float32)
         uid = self.l1.uid[victims].to('cpu')
         hits = self.l1.hits[victims].to('cpu')
         tag = self.l1.tag[victims].to('cpu')
-        homes = self.l1.home[victims.detach().cpu().numpy()]
+        rows = victims.detach().cpu().numpy()
+        homes = self.l1.home[rows]
+        # A dirty row carries its flag down: its value has moved on from what
+        # L3 holds, and dropping the flag here is how an EMA merge quietly
+        # failed to reach disk.
+        was_dirty = bool(self.l1.dirty[victims].any())
 
         slots, l2_victims = self.l2.free_slots(int(victims.numel()), clock)
         if l2_victims.numel():
             self._demote_from_l2(l2_victims)
         target = slots[:victims.numel()]
-        self.l2.write(target, values, keys, uid, clock, hits=hits, tag=tag)
-        self.l2.home[target.detach().cpu().numpy()] = homes
+        self.l2.write(target, values, keys, uid, clock, hits=hits, tag=tag,
+                      dirty=was_dirty, home=homes)
         self.l1.drop(victims)
 
     def _demote_from_l2(self, victims):
-        """L2 -> L3; without a cold tier the rows are simply dropped."""
+        """
+        L2 -> L3. Fresh rows are appended; dirty rows rewrite their record.
+
+        Without the dirty path a state that already has an L3 home and was
+        then EMA-merged in L1 or L2 loses the merge on eviction — the write
+        looks like a no-op because the row "is already on disk".
+        """
         self.stats['evictions_l2'] += int(victims.numel())
         if self.l3 is None:
             self.l2.drop(victims)
@@ -400,8 +489,27 @@ class TieredStateStore:
                             .cpu().numpy().astype(np.float32),
                 'tag': self.l2.tag[take].cpu().numpy().astype(np.uint32),
             }
-            self.l3.append(self.l2.values[take], self.l2.keys[take], meta)
+            written = self.l3.append(self.l2.values[take],
+                                     self.l2.keys[take], meta)
+            self.stats['spilled'] += rows
+            self._on_spill(self.l2.keys[take].clone(), written,
+                           self.l2.tag[take].cpu().numpy().astype(np.int64))
+
+        resident = np.flatnonzero(homes[:, 0] >= 0)
+        if resident.size:
+            dirty_mask = self.l2.dirty[victims[torch.from_numpy(resident)]]
+            dirty_rows = resident[dirty_mask.cpu().numpy()]
+            for row in dirty_rows:
+                slot = int(victims[int(row)])
+                self.l3.overwrite(homes[int(row)], self.l2.values[slot],
+                                  self.l2.keys[slot])
+                self.stats['write_backs'] += 1
         self.l2.drop(victims)
+
+    def _on_spill(self, keys, locations, tags):
+        """Hook: rows just appended to L3. The index adds them incrementally."""
+        for callback in self._spill_hooks:
+            callback(keys, locations, tags)
 
     # -- retrieval ---------------------------------------------------------- #
 
@@ -409,34 +517,56 @@ class TieredStateStore:
         return self.l1.values[slots]
 
     def _read_from_disk(self, locations):
-        """The blocking half of a promotion: payload and keys off the shards."""
+        """
+        The blocking half of a promotion: payload, keys and metadata.
+
+        Keys and metadata are *gathered* per shard. The naive form calls
+        `shard.keys()`, which materialises the whole 8,192-row key matrix of
+        every touched shard to pick out a handful of slots.
+        """
         values = self.l3.read(locations)
-        # Keys, gathered per shard so each one is read once, then put back in
-        # the caller's row order.
         keys = torch.zeros(locations.shape[0], self.key_dim)
+        meta = {k: torch.zeros(locations.shape[0], dtype=torch.int64)
+                for k in ('uid', 'hits', 'tag')}
         for shard_idx in np.unique(locations[:, 0]):
             rows_here = np.flatnonzero(locations[:, 0] == shard_idx)
-            shard_keys = self.l3.shards[int(shard_idx)].keys()
-            keys[rows_here] = shard_keys[locations[rows_here, 1]]
-        return values, keys
+            shard = self.l3.shards[int(shard_idx)]
+            slots = locations[rows_here, 1]
+            keys[rows_here] = shard.read_keys(slots)
+            got = shard.read_meta(slots)
+            for field in meta:
+                meta[field][rows_here] = got[field]
+        return values, keys, meta
 
-    def _stage_and_upload(self, values, keys, locations, async_):
-        """Pinned-arena staging plus the H2D copy; returns a handle's parts."""
+    def _stage_and_upload(self, values, keys, locations, meta, async_):
+        """
+        Pinned-arena staging plus the H2D copy; returns a handle's parts.
+
+        The staging buffer is a *preallocated pinned* tensor gathered into with
+        `out=`. Advanced indexing on a pinned slab (`self.l2.values[target]`)
+        returns a fresh **pageable** tensor — `is_pinned()` is False — and
+        `copy_(non_blocking=True)` from pageable memory silently degrades to a
+        blocking transfer, which defeats the pinned arena entirely. Measured:
+        issuing 200 copies took 8.36 ms from an indexed slab against a 8.39 ms
+        total (fully serial), and 2.42 against 4.29 from the pinned buffer.
+        """
         rows = values.shape[0]
         clock = self.tick()
         self.stats['promotions'] += rows
         self.stats['transfer_rows'] += rows
         self.l3.touch(locations, clock)
 
-        # Staged through L2 so the bytes the GPU reads are page-locked.
         slots, victims = self.l2.free_slots(rows, clock)
         if victims.numel():
             self._demote_from_l2(victims)
         target = slots[:rows]
         self.l2.write(target, values, keys,
-                      torch.zeros(rows, dtype=torch.int64), clock)
-        self.l2.home[target.detach().cpu().numpy()] = locations
-        staged = self.l2.values[target]
+                      meta['uid'], clock, hits=meta['hits'], tag=meta['tag'],
+                      home=locations)
+
+        # Gathered into the pinned staging buffer, not indexed out of the slab.
+        staged = self._staging[:rows]
+        torch.index_select(self.l2.values, 0, target.cpu(), out=staged)
 
         if self._stream is not None and async_:
             with torch.cuda.stream(self._stream):
@@ -445,46 +575,91 @@ class TieredStateStore:
                 event = torch.cuda.Event()
                 event.record(self._stream)
             return out, event, staged
-        return staged.to(self.device), None, staged
+        # `.to()` is a no-op when the devices match, so on a CPU store it
+        # would hand back a view of the shared staging buffer — and the next
+        # run of a chunked promotion overwrites it. The copy is what makes a
+        # returned block the caller's own.
+        out = staged.to(self.device)
+        return (out.clone() if out.data_ptr() == staged.data_ptr() else out,
+                None, staged)
 
     def promote(self, locations, async_=False):
         """
         Bring L3 rows up through L2's pinned arena into VRAM.
 
-        With `async_=True` the disk read is handed to the I/O pool and the
-        handle returns at once; `wait()` then stages the rows into the pinned
-        arena and joins the side-stream H2D copy. So both halves of the latency
-        — NVMe and PCIe — sit behind whatever steps the caller runs in between,
-        which is the point: the read never stalls the Python or CUDA thread.
+        With `async_=True` the *whole* chain runs on the worker — disk read,
+        pinned staging, and the side-stream `copy_(non_blocking=True)` with its
+        event recorded — so by the time the caller reaches `wait()` there is an
+        already-in-flight CUDA event to join rather than work still to start.
+        Deferring the staging and the upload to `wait()` was the bug that made
+        the prefetch pay its overhead while hiding behind nothing.
+
+        A request wider than L2 or than the staging buffer runs in runs rather
+        than being refused: `B * k` rows is the natural width of one recall,
+        and a batch big enough to exceed a small L2 is a reason to cascade,
+        not an error — the same rule `insert` and the demotions already follow.
+
+        The shared L2 arena and L3 metadata are mutated under `self._lock`,
+        which is also what `compact()` and `close()` drain against.
         """
         locations = np.asarray(locations, dtype=np.int64).reshape(-1, 2)
         if locations.shape[0] == 0 or self.l3 is None:
             empty = torch.zeros(0, self.dim, device=self.device)
             return TransferHandle(empty, None, None, 0, _EMPTY_LOC)
-        if locations.shape[0] > self.l2.slots:
-            raise ValueError(
-                f"promote asked for {locations.shape[0]} rows through a "
-                f"{self.l2.slots}-slot L2; raise l2_bytes or query fewer rows")
 
-        if async_ and self._io is not None and 0 < locations.shape[0] <= self.async_max_rows:
-            # Only the mmap read goes to the worker — staging mutates the
-            # shared arena and has to stay on the calling thread. Past
-            # `async_max_rows` even the read stays here: a gather that large
-            # holds the GIL long enough to starve the kernel launcher, which
-            # costs more than the latency it was meant to hide.
-            future = self._io.submit(self._read_from_disk, locations)
-            finish = lambda v, k: self._stage_and_upload(v, k, locations, True)
+        run = min(self.l2.slots, self._staging.shape[0])
+
+        def whole_chain():
+            with self._lock:
+                return self._promote_runs(locations, run, True)
+
+        if async_ and self._io is not None and \
+                0 < locations.shape[0] <= self.async_max_rows:
+            future = self._io.submit(whole_chain)
             return TransferHandle(None, None, None, locations.shape[0],
-                                  locations, future=future, finish=finish)
+                                  locations, future=future)
 
-        # Inline, but still on the side stream when asked: the H2D copy is
-        # free to overlap even when the read was not handed off.
-        values, keys = self._read_from_disk(locations)
-        out, event, staged = self._stage_and_upload(values, keys, locations, async_)
-        return TransferHandle(out, event, staged, values.shape[0], locations)
+        with self._lock:
+            out, event, staged = self._promote_runs(locations, run, async_)
+        return TransferHandle(out, event, staged, out.shape[0], locations)
 
-    def admit(self, values, keys, locations):
-        """Install promoted rows in L1 so the next recall finds them hot."""
+    def _promote_runs(self, locations, run, async_):
+        """
+        One promotion, in staging-buffer-sized runs.
+
+        The staging buffer is shared, so a second run gathering into it would
+        overwrite the first run's source while that copy is still in flight.
+        The side stream is therefore synchronized between runs — a cost paid
+        only by a promotion too wide for one pass, which is already the slow
+        path.
+        """
+        rows = locations.shape[0]
+        if rows <= run:
+            values, keys, meta = self._read_from_disk(locations)
+            return self._stage_and_upload(values, keys, locations, meta, async_)
+
+        parts, event = [], None
+        for start in range(0, rows, run):
+            chunk = locations[start:start + run]
+            values, keys, meta = self._read_from_disk(chunk)
+            out, event, _staged = self._stage_and_upload(
+                values, keys, chunk, meta, async_)
+            if event is not None:
+                self._stream.synchronize()
+                event = None
+            parts.append(out)
+        # Already on the device and ordered as `locations` is, so the caller
+        # sees one block and never learns it arrived in pieces.
+        return torch.cat(parts, dim=0), event, None
+
+    def admit(self, values, keys, locations, meta=None):
+        """
+        Install promoted rows in L1 so the next recall finds them hot.
+
+        Real `uid`, `hits` and `tag` come along: hardcoding zeros destroys the
+        eviction utility `(hits+1)/(age+1)` a promoted row has earned, and
+        makes it invisible to a tag-filtered query.
+        """
         rows = values.shape[0]
         if rows == 0:
             return
@@ -494,16 +669,21 @@ class TieredStateStore:
             keep = slice(rows - self.l1.slots, rows)
             values, keys = values[keep], keys[keep]
             locations = np.asarray(locations, dtype=np.int64).reshape(-1, 2)[keep]
+            if meta is not None:
+                meta = {k: v[keep] for k, v in meta.items()}
             rows = values.shape[0]
         clock = self.tick()
         slots, victims = self.l1.free_slots(rows, clock)
         if victims.numel():
             self._demote_from_l1(victims)
         target = slots[:rows]
-        self.l1.write(target, values, keys, torch.zeros(rows, dtype=torch.int64,
-                                                        device=self.device), clock)
-        self.l1.home[target.detach().cpu().numpy()] = \
-            np.asarray(locations, dtype=np.int64).reshape(-1, 2)
+        if meta is None:
+            uid = torch.zeros(rows, dtype=torch.int64, device=self.device)
+            hits = tag = None
+        else:
+            uid, hits, tag = meta['uid'], meta['hits'], meta['tag']
+        self.l1.write(target, values, keys, uid, clock, hits=hits, tag=tag,
+                      home=np.asarray(locations, dtype=np.int64).reshape(-1, 2))
 
     def flush(self):
         """Push every resident row down to disk, so a restart finds them."""
@@ -524,11 +704,14 @@ class TieredStateStore:
     def close(self):
         """Release the I/O pool and the shard handles. Idempotent."""
         if self._owns_io and self._io is not None:
+            # Drain: a worker mid-promotion holds the lock and a mapping, and
+            # dropping the shards under it is how a Windows unlink fails.
             self._io.shutdown(wait=True)
             self._io = None
             self._owns_io = False
-        if self.l3 is not None:
-            self.l3.close()
+        with self._lock:
+            if self.l3 is not None:
+                self.l3.close()
 
     def __repr__(self):
         r = self.resident

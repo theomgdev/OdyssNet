@@ -244,16 +244,24 @@ class TemporalAttention(nn.Module):
         The pair joins the cache's own segments at the scores, like any other,
         and is never written into the ring or the carry — so it influences the
         steps of this call and leaves nothing behind. `None` clears it.
+
+        A third element may carry a boolean validity mask broadcastable to the
+        pair's score block, `(B, 1, 1, L)`. A padded entry is usually a zero
+        vector, and a zero key scores exactly 0 whose `exp` is 1.0 — so
+        without a mask every padded slot steals softmax mass from the real
+        entries (measured: five padded slots took 27% of it from three real
+        ones). Masked logits go to -inf instead.
         """
         if segment is None:
             self._extern = None
             return
-        keys, values = segment
+        keys, values, mask = (segment if len(segment) == 3
+                              else (segment[0], segment[1], None))
         if keys.shape[1] != self.kv_heads or keys.shape[-1] != self.head_dim:
             raise ValueError(
                 f"seeded segment must be (B, {self.kv_heads}, L, {self.head_dim}), "
                 f"got {tuple(keys.shape)}")
-        self._extern = (keys, values)
+        self._extern = (keys, values, mask)
 
     def cache_view(self):
         """
@@ -343,15 +351,26 @@ class TemporalAttention(nn.Module):
 
         # No key repetition for grouped-query: the query's `group` axis takes
         # the place of a query-length axis and broadcasts over the shared head.
-        blocks = [torch.matmul(q, k.transpose(-1, -2)) for k, _ in segments]
+        blocks = []
+        for seg in segments:
+            k = seg[0]
+            block = torch.matmul(q, k.transpose(-1, -2))
+            mask = seg[2] if len(seg) == 3 else None
+            if mask is not None:
+                block = block.masked_fill(~mask.to(block.device), float('-inf'))
+            blocks.append(block)
         scores = blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=-1)
-        weights = self.attn_drop(torch.softmax(scores, dim=-1))
+        # A row every one of whose keys is masked softmaxes to NaN; it has
+        # nothing to attend and must contribute exactly zero.
+        weights = torch.softmax(scores, dim=-1)
+        weights = torch.nan_to_num(weights, nan=0.0)
+        weights = self.attn_drop(weights)
 
         out = None
         start = 0
-        for block, (_, v) in zip(blocks, segments):
+        for block, seg in zip(blocks, segments):
             width = block.shape[-1]
-            part = torch.matmul(weights.narrow(-1, start, width), v)
+            part = torch.matmul(weights.narrow(-1, start, width), seg[1])
             out = part if out is None else out + part
             start += width
 

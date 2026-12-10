@@ -397,15 +397,23 @@ class TestTieredStateStore:
         assert torch.allclose(values.cpu(), store.l3.read(locations[:8]), atol=1e-5)
         store.close()
 
-    def test_promote_past_l2_capacity_raises(self, tmp_path):
+    def test_promote_past_l2_capacity_cascades(self, tmp_path):
+        # `B * k` rows is the natural width of one recall, so a request wider
+        # than a small L2 runs in runs rather than being refused — the rule
+        # `insert` and the demotions already follow.
         store = TieredStateStore(DIM, KEY, root=str(tmp_path),
                                  budget=TierBudget(dim=DIM, key_dim=KEY,
                                                    l1_slots=4, l2_slots=4))
-        store.insert(*make_rows(20))
+        values, keys = make_rows(20)
+        store.insert(values, keys)
         store.flush()
         _, locations = store.l3.keys_matrix()
-        with pytest.raises(ValueError, match='slot L2'):
-            store.promote(locations)
+        got = store.promote(locations).wait()
+        assert got.shape == (20, DIM)
+        # Row order follows `locations`, so the caller never learns it arrived
+        # in pieces.
+        expected = store.l3.read(locations)
+        assert torch.allclose(got.cpu(), expected, atol=1e-5)
         store.close()
 
     def test_async_promote_resolves_through_the_handle(self, tmp_path):

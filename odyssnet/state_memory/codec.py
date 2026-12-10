@@ -60,7 +60,10 @@ class FloatCodec:
     def encode(self, states: torch.Tensor) -> np.ndarray:
         # bfloat16 has no numpy dtype, so it travels as its raw 2-byte pattern.
         packed = states.detach().to(torch.float32).to(self.torch_dtype).contiguous().cpu()
-        return packed.view(torch.uint8).numpy().reshape(states.shape[0], -1)
+        # Explicit width rather than -1: an empty `(0, dim)` input leaves
+        # nothing for reshape to infer a row size from.
+        width = self.payload_bytes(states.shape[1]) if states.ndim == 2 else 0
+        return packed.view(torch.uint8).numpy().reshape(states.shape[0], width)
 
     def decode(self, raw: np.ndarray, dim: int) -> torch.Tensor:
         flat = torch.from_numpy(np.ascontiguousarray(raw).reshape(-1))

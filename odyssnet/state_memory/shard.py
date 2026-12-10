@@ -131,7 +131,7 @@ class StateShard:
 
     def _map_torch(self):
         """
-        A torch view of the payload region, used for gathers.
+        Torch views of the payload, key and metadata regions, used for gathers.
 
         `numpy`'s fancy-index gather holds the GIL for its whole duration,
         which starves a Python-driven kernel loop running beside it;
@@ -139,14 +139,25 @@ class StateShard:
         several times faster besides (measured 16.21 ms against 3.76 ms for
         65,536 x 256 floats, with the main thread's tick gap flat at ~0.35 ms
         instead of tracking the read). The two are bit-identical.
+
+        One `uint8` mapping covers all three regions: every region start is
+        4- and 8-byte aligned by construction (a 128-byte header and fp32
+        keys), so a `view` into the typed dtype is legal at each offset.
         """
         row = self.codec.payload_bytes(self.dim)
-        # from_file maps whole elements, so the offset has to be expressed in
-        # them: a region start that is not element-aligned cannot be viewed.
-        total = self.payload_off + self.capacity * row
+        total = self.meta_off + self.capacity * META_BYTES
         storage = torch.from_file(self.path, shared=True, size=total,
                                   dtype=torch.uint8)
-        self._payload_t = storage[self.payload_off:total].view(self.capacity, row)
+        self._bytes_t = storage
+        at = self.payload_off
+        self._payload_t = storage[at:at + self.capacity * row].view(
+            self.capacity, row)
+        at = self.keys_off
+        self._keys_t = storage[at:at + self.keys_bytes].view(
+            torch.float32).view(self.capacity, self.key_dim)
+        at = self.meta_off
+        self._meta_t = storage[at:at + self.capacity * META_BYTES].view(
+            self.capacity, META_BYTES)
 
     # -- access ------------------------------------------------------------- #
 
@@ -206,6 +217,40 @@ class StateShard:
     def keys(self):
         return torch.from_numpy(np.ascontiguousarray(self._keys[:self.count]))
 
+    def read_keys(self, slots):
+        """
+        Keys for selected slots, gathered rather than copied wholesale.
+
+        The naive form is `keys()[slots]`, which materialises the shard's
+        entire key matrix — 8,192 rows — to pick out a handful. Gathering
+        through the file-backed view touches only the rows asked for.
+        """
+        slots = np.asarray(slots, dtype=np.int64)
+        return self._keys_t.index_select(0, torch.from_numpy(slots)).clone()
+
+    def read_meta(self, slots):
+        """
+        `uid`, `hits` and `tag` for selected slots, as int64 tensors.
+
+        Promotion carries real metadata rather than zeros, so the eviction
+        utility `(hits+1)/(age+1)` and tag filtering survive a round trip
+        through disk. Byte offsets come from `META_DTYPE` rather than from
+        literals, so reordering a field cannot silently decode the wrong one.
+        """
+        slots = np.asarray(slots, dtype=np.int64)
+        rows = self._meta_t.index_select(0, torch.from_numpy(slots))
+
+        def field(name, torch_dtype, width):
+            at = META_DTYPE.fields[name][1]
+            return (rows[:, at:at + width].contiguous().view(torch_dtype)
+                    .flatten().to(torch.int64))
+
+        return {
+            'uid': field('uid', torch.int64, 8),
+            'hits': field('hits', torch.int32, 4),
+            'tag': field('tag', torch.int32, 4),
+        }
+
     def meta(self):
         return self._meta[:self.count]
 
@@ -227,12 +272,27 @@ class StateShard:
         self._meta.flush()
 
     def close(self):
+        """
+        Release every mapping. Idempotent.
+
+        On Windows an open mapping is a file lock, so a shard left mapped makes
+        `unlink` during compaction raise `PermissionError`; `np.memmap` only
+        releases on garbage collection, which is not a schedule to rely on.
+        Closing the underlying `mmap` explicitly is what makes compaction work
+        on this platform.
+        """
         for name in ('_keys', '_payload', '_meta'):
             buf = getattr(self, name, None)
             if buf is not None:
                 buf.flush()
+                handle = getattr(buf, '_mmap', None)
+                if handle is not None:
+                    handle.close()
                 setattr(self, name, None)
-        self._payload_t = None
+        # The typed views alias one storage; all of them have to go before the
+        # file handle behind it is released.
+        self._payload_t = self._keys_t = self._meta_t = None
+        self._bytes_t = None
 
     def __repr__(self):
         return (f"StateShard({os.path.basename(self.path)}, dim={self.dim}, "
@@ -263,6 +323,9 @@ class ShardedStateStore:
             self.key_dim = manifest['key_dim']
             self.shard_capacity = manifest['shard_capacity']
             self.codec_name = manifest['codec']
+            # Predates the generation field: a store written before compaction
+            # was generation-prefixed starts at 0, which its filenames match.
+            self.generation = int(manifest.get('generation', 0))
             if dim is not None and dim != self.dim:
                 raise ValueError(
                     f"{self.root} holds dim {self.dim}, caller asked for {dim}")
@@ -279,6 +342,7 @@ class ShardedStateStore:
             self.dim, self.key_dim = int(dim), int(key_dim)
             self.shard_capacity = int(shard_capacity)
             self.codec_name = codec if isinstance(codec, str) else codec.name
+            self.generation = 0
             self.shards = []
             self._write_manifest()
 
@@ -297,6 +361,7 @@ class ShardedStateStore:
             'key_dim': self.key_dim,
             'shard_capacity': self.shard_capacity,
             'codec': self.codec_name,
+            'generation': self.generation,
             # Basenames only: an absolute path makes the store unmovable and
             # unreadable on another OS.
             'shards': [os.path.basename(s.path) for s in self.shards],
@@ -314,11 +379,22 @@ class ShardedStateStore:
                 os.remove(tmp)
             raise
 
+    def _shard_name(self, index, generation=0):
+        """
+        `states_g{gen}_{idx}.ostate`.
+
+        The generation is what lets a compaction write beside the files it
+        replaces instead of over them, so the manifest flip is the only moment
+        that decides which set is the store.
+        """
+        return f"states_g{generation:03d}_{index:05d}.ostate"
+
     def _fresh_shard(self):
-        name = f"states_{len(self.shards):05d}.ostate"
-        shard = StateShard(os.path.join(self.root, name), dim=self.dim,
-                           key_dim=self.key_dim, capacity=self.shard_capacity,
-                           codec=self.codec_name)
+        shard = StateShard(
+            os.path.join(self.root, self._shard_name(len(self.shards),
+                                                     self.generation)),
+            dim=self.dim, key_dim=self.key_dim, capacity=self.shard_capacity,
+            codec=self.codec_name)
         self.shards.append(shard)
         self._write_manifest()
         return shard
@@ -407,13 +483,31 @@ class ShardedStateStore:
         shard._meta['hits'][slot] += 1
         return blended
 
+    def overwrite(self, location, state, key):
+        """
+        Rewrite one record in place — the dirty write-back path.
+
+        A state that already has a home and was then merged in a warmer tier
+        updates its record rather than being appended again, which is what
+        keeps a revisited region one entry instead of two.
+        """
+        shard = self.shards[int(location[0])]
+        shard.overwrite(int(location[1]),
+                        state.detach().to(torch.float32).cpu().reshape(1, -1)[0],
+                        key.detach().to(torch.float32).cpu())
+
     def compact(self, keep_mask):
         """
         Rewrite the store keeping only `keep_mask` rows, in `keys_matrix` order.
 
-        Returns the number of records dropped. Shards are rebuilt under
-        temporary names and swapped in by manifest replacement, so an
-        interrupted compaction leaves the original store intact.
+        Crash-safe by ordering rather than by locking. Compacted shards are
+        written under a fresh generation prefix beside the old ones, fsynced,
+        and only then does the manifest flip to naming them — so the window
+        where a kill is survivable covers the whole rewrite: before the
+        manifest replace the old generation is still the store, after it the
+        new one is, and there is no moment where neither is. Old files are
+        unlinked last, and a leftover file is wasted space rather than lost
+        data.
         """
         keys, locations = self.keys_matrix()
         keep_mask = np.asarray(keep_mask, dtype=bool).reshape(-1)
@@ -428,34 +522,54 @@ class ShardedStateStore:
         states = self.read(locations[kept])
         meta = self.meta_matrix()[kept]
         old_paths = [s.path for s in self.shards]
+
+        generation = self.generation + 1
+        fresh = []
+        try:
+            written = 0
+            while written < kept.size or not fresh:
+                shard = StateShard(
+                    os.path.join(self.root, self._shard_name(len(fresh), generation)),
+                    dim=self.dim, key_dim=self.key_dim,
+                    capacity=self.shard_capacity, codec=self.codec_name)
+                fresh.append(shard)
+                take = min(shard.capacity, kept.size - written)
+                if take > 0:
+                    sl = slice(written, written + take)
+                    shard.append(states[sl], keys[kept][sl],
+                                 {f: meta[f][sl] for f in
+                                  ('uid', 'hits', 'last_access', 'energy', 'tag')})
+                    written += take
+            for shard in fresh:
+                shard.flush()
+        except BaseException:
+            for shard in fresh:
+                shard.close()
+                if os.path.exists(shard.path):
+                    os.remove(shard.path)
+            raise
+
+        # Mappings must go before the manifest names them, or Windows holds a
+        # lock on files the next open will want.
         for shard in self.shards:
             shard.close()
-
-        staging = os.path.join(self.root, '_compact')
-        if os.path.exists(staging):
-            for name in os.listdir(staging):
-                os.remove(os.path.join(staging, name))
-        os.makedirs(staging, exist_ok=True)
-        fresh = ShardedStateStore(staging, dim=self.dim, key_dim=self.key_dim,
-                                  shard_capacity=self.shard_capacity,
-                                  codec=self.codec_name)
-        if kept.size:
-            fresh.append(states, keys[kept],
-                         {f: meta[f] for f in ('uid', 'hits', 'last_access', 'energy', 'tag')})
-        names = [os.path.basename(s.path) for s in fresh.shards]
-        for shard in fresh.shards:
+        for shard in fresh:
             shard.close()
+
+        self.shards = fresh
+        self.generation = generation
+        self._write_manifest()                 # durable: the flip happens here
 
         for path in old_paths:
             if os.path.exists(path):
-                os.remove(path)
-        for name in names:
-            os.replace(os.path.join(staging, name), os.path.join(self.root, name))
-        os.remove(os.path.join(staging, self.MANIFEST))
-        os.rmdir(staging)
+                try:
+                    os.remove(path)
+                except OSError:
+                    # The manifest no longer names it, so a file that refuses
+                    # to go is wasted space and not a correctness problem.
+                    pass
 
-        self.shards = [StateShard(os.path.join(self.root, name)) for name in names]
-        self._write_manifest()
+        self.shards = [StateShard(s.path) for s in fresh]
         return dropped
 
     def flush(self):

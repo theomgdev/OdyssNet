@@ -68,49 +68,107 @@ class ExactCosineIndex:
     Exact rather than approximate, because at the scale a single consumer rig
     holds this *is* the fast option — a `(Q, K) @ (K, M)` matmul over a million
     keys is one kernel, and an ANN structure only starts winning once the key
-    matrix no longer fits beside the model. `hnswlib`/`faiss` plug in behind
-    the same `search` signature when it does.
+    matrix no longer fits. `hnswlib`/`faiss` plug in behind the same `search`
+    signature when it does.
+
+    Capacity grows by doubling, so appending a spilled batch is `O(batch)`
+    amortized rather than a full reallocation — and the cold index therefore
+    never has to be rebuilt from disk during a run.
     """
 
     def __init__(self, key_dim, device='cpu'):
         self.key_dim = int(key_dim)
         self.device = torch.device(device)
-        self.keys = torch.zeros(0, self.key_dim, device=self.device)
-        self.payload = np.zeros((0, 2), dtype=np.int64)
-        self.tags = np.zeros(0, dtype=np.int64)
+        self._keys = torch.zeros(0, self.key_dim, device=self.device)
+        self._payload = torch.zeros(0, 2, dtype=torch.int64, device=self.device)
+        self._tags = torch.zeros(0, dtype=torch.int64, device=self.device)
+        self._count = 0
 
     def __len__(self):
-        return self.keys.shape[0]
+        return self._count
+
+    # Views over the filled prefix: the backing tensors are overallocated.
+    @property
+    def keys(self):
+        return self._keys[:self._count]
+
+    @property
+    def payload(self):
+        return self._payload[:self._count]
+
+    @property
+    def tags(self):
+        return self._tags[:self._count]
+
+    def _reserve(self, rows):
+        want = self._count + rows
+        if want <= self._keys.shape[0]:
+            return
+        capacity = max(1024, self._keys.shape[0])
+        while capacity < want:
+            capacity *= 2
+        opts = dict(device=self.device)
+        keys = torch.zeros(capacity, self.key_dim, **opts)
+        payload = torch.zeros(capacity, 2, dtype=torch.int64, **opts)
+        tags = torch.zeros(capacity, dtype=torch.int64, **opts)
+        keys[:self._count] = self._keys[:self._count]
+        payload[:self._count] = self._payload[:self._count]
+        tags[:self._count] = self._tags[:self._count]
+        self._keys, self._payload, self._tags = keys, payload, tags
 
     def rebuild(self, keys, payload, tags=None):
-        """Replace the index contents. `payload` is one row per key."""
-        self.keys = keys.detach().to(self.device, torch.float32)
-        rows = self.keys.shape[0]
-        # An emptied store is a valid state (compaction can drop everything),
-        # and reshape(0, -1) cannot infer a width from no elements.
-        self.payload = (np.zeros((0, 2), dtype=np.int64) if rows == 0
-                        else np.asarray(payload, dtype=np.int64).reshape(rows, -1))
-        self.tags = (np.zeros(rows, dtype=np.int64) if tags is None
-                     else np.asarray(tags, dtype=np.int64).reshape(-1))
+        """Replace the index contents."""
+        rows = keys.shape[0]
+        self._count = 0
+        self._keys = torch.zeros(0, self.key_dim, device=self.device)
+        self._payload = torch.zeros(0, 2, dtype=torch.int64, device=self.device)
+        self._tags = torch.zeros(0, dtype=torch.int64, device=self.device)
+        if rows:
+            self.add(keys, payload, tags)
+
+    def add(self, keys, payload, tags=None):
+        """
+        Append rows. Amortized `O(batch)`.
+
+        This is what makes an L2 -> L3 spill cheap: the alternative — marking
+        the index dirty and re-reading every key on disk at the next query —
+        is `O(N_L3)` on a path that runs whenever a commit displaces a row.
+        """
+        rows = keys.shape[0]
+        if rows == 0:
+            return
+        self._reserve(rows)
+        at = self._count
+        self._keys[at:at + rows] = keys.detach().to(self.device, torch.float32)
+        self._payload[at:at + rows] = torch.as_tensor(
+            np.asarray(payload, dtype=np.int64).reshape(rows, 2),
+            device=self.device)
+        if tags is not None:
+            self._tags[at:at + rows] = torch.as_tensor(
+                np.asarray(tags, dtype=np.int64).reshape(rows), device=self.device)
+        else:
+            self._tags[at:at + rows] = 0
+        self._count = at + rows
 
     def search(self, queries, k, tag=None):
         """
         Top-k by cosine. Returns `(scores, rows)`, both `(Q, k)`.
 
         `rows` indexes the index's own key order; -1 marks a slot the index
-        could not fill, which happens when it holds fewer than `k` keys.
-        `tag` restricts the search to one label by scoring the rest at -inf,
-        which keeps the filter inside the same single matmul.
+        could not fill. `tag` restricts the search to one label by scoring the
+        rest at -inf, which keeps the filter inside the same single matmul —
+        and compares against a resident tag tensor rather than rebuilding a
+        mask from numpy on every query.
         """
         q = queries.detach().to(self.device, torch.float32)
-        if self.keys.shape[0] == 0:
+        if self._count == 0:
             empty = torch.full((q.shape[0], k), -1, dtype=torch.long,
                                device=self.device)
             return torch.zeros(q.shape[0], k, device=self.device), empty
 
         scores = q @ self.keys.T
         if tag is not None:
-            allowed = torch.from_numpy(self.tags == int(tag)).to(self.device)
+            allowed = self.tags == int(tag)
             scores = scores.masked_fill(~allowed.unsqueeze(0), float('-inf'))
         take = min(k, scores.shape[1])
         top, rows = torch.topk(scores, take, dim=-1)
@@ -129,19 +187,37 @@ class ExactCosineIndex:
         """The `(shard, slot)` payload for index rows, dropping unfilled ones."""
         flat = rows.reshape(-1).detach().cpu().numpy()
         keep = flat >= 0
-        return self.payload[flat[keep]], keep
+        if not keep.any():
+            return np.zeros((0, 2), dtype=np.int64), keep
+        picked = torch.from_numpy(flat[keep]).to(self.device)
+        return self.payload.index_select(0, picked).cpu().numpy(), keep
 
 
 class StateIndex:
     """
     The router plus a backend, kept in sync with a `TieredStateStore`.
 
-    The index covers the cold tier: L1 is searched directly off its own slab
-    (it is a few thousand rows and already in VRAM), so only L3 needs a
-    structure. `refresh()` is what rebuilds it after writes.
+    The index covers the cold tier; the resident slabs are searched directly,
+    since they are a fixed-size matrix already where the compute is.
+
+    The cold key matrix lives in **host RAM** by default. On CUDA it would sit
+    in VRAM outside `TierBudget` entirely — 13.2 MiB at 100k states, 488 MiB
+    at 4M, and linear in the store, so it is an OOM waiting on an 8 GB GPU.
+
+    `index_device='cuda'` is the other side of that trade and it is a large
+    one: measured at `key_dim=32`, batch 64, top-k 8, an exact search takes
+    6.6 ms on the host against 0.58 ms on the device at 100k states (11x), and
+    95.6 against 4.6 ms at 1M (21x). Worth taking when the vault is small
+    enough that the matrix fits beside the model with room left.
+
+    Either way an exact search is `O(N)` — one matmul plus one top-k over
+    every key. That is the fast option while the matrix fits in cache-friendly
+    memory, and it is why `ExactCosineIndex` is swappable: an ANN backend
+    behind the same `search` signature is what breaks the linear term.
     """
 
-    def __init__(self, store, router=None, backend=None, seed=1337):
+    def __init__(self, store, router=None, backend=None, seed=1337,
+                 index_device='cpu'):
         self.store = store
         self.router = router or StateRouter(store.dim, store.key_dim, seed=seed,
                                            device=store.device)
@@ -149,8 +225,17 @@ class StateIndex:
             raise ValueError(
                 f"router emits {self.router.key_dim}-wide keys, store holds "
                 f"{store.key_dim}")
-        self.backend = backend or ExactCosineIndex(store.key_dim, store.device)
+        self.backend = backend or ExactCosineIndex(store.key_dim, index_device)
         self._dirty = True
+        # Grown incrementally as rows spill, so a commit never makes the next
+        # recall pay a full rebuild from disk.
+        store._spill_hooks.append(self._on_spill)
+
+    def _on_spill(self, keys, locations, tags):
+        if self._dirty:
+            # Nothing to add onto yet; the next refresh reads the whole store.
+            return
+        self.backend.add(keys, locations, tags)
 
     def key_of(self, states):
         return self.router(states)
@@ -171,25 +256,44 @@ class StateIndex:
 
     # -- queries ------------------------------------------------------------ #
 
-    def search_l1(self, queries, k, tag=None):
-        """Top-k among resident L1 rows. Returns `(scores, slots)`."""
-        slab = self.store.l1
-        live = slab.live()
-        if live.numel() == 0:
-            return (torch.zeros(queries.shape[0], 0, device=self.store.device),
-                    torch.zeros(queries.shape[0], 0, dtype=torch.long,
-                                device=self.store.device))
+    def search_slab(self, slab, queries, k, tag=None):
+        """
+        Top-k among a resident slab's valid rows. Returns `(scores, slots)`.
+
+        Scored in one matmul with invalid and tag-mismatched slots masked to
+        -inf, rather than gathering the live rows first: `torch.nonzero` is a
+        GPU->CPU sync, and this runs on every recall. Keys are stored
+        unit-norm, so no per-query normalize either.
+
+        The matmul covers the slab's occupied prefix rather than all of it.
+        Slots are handed out from the sorted free set, so everything ever
+        written lies below `slab.high` — and scoring a 256 MiB L2's 228k slots
+        when a few hundred are live cost 20 ms of a 24 ms recall to rank rows
+        that were all invalid anyway.
+        """
+        width = min(slab.slots, slab.high)
+        if width == 0:
+            empty_s = torch.zeros(queries.shape[0], 0, device=queries.device)
+            return empty_s, empty_s.to(torch.long)
+        keys = slab.keys[:width].to(queries.dtype)
+        scores = queries.to(keys.device) @ keys.T
+        mask = slab.valid[:width]
         if tag is not None:
-            live = live[slab.tag[live] == int(tag)]
-            if live.numel() == 0:
-                return (torch.zeros(queries.shape[0], 0, device=self.store.device),
-                        torch.zeros(queries.shape[0], 0, dtype=torch.long,
-                                    device=self.store.device))
-        keys = torch.nn.functional.normalize(slab.keys[live], dim=-1, eps=1e-12)
-        scores = queries.to(keys.dtype) @ keys.T
-        take = min(k, live.numel())
-        top, cols = torch.topk(scores, take, dim=-1)
-        return top, live[cols]
+            mask = mask & (slab.tag[:width] == int(tag))
+        scores = scores.masked_fill(~mask.unsqueeze(0), float('-inf'))
+        take = min(k, width)
+        top, slots = torch.topk(scores, take, dim=-1)
+        return top, slots
+
+    def search_l1(self, queries, k, tag=None):
+        return self.search_slab(self.store.l1, queries, k, tag=tag)
+
+    def search_l2(self, queries, k, tag=None):
+        """
+        Top-k among L2. Without this every state evicted from L1 is
+        unreachable until it reaches disk — a 256 MiB tier answering nothing.
+        """
+        return self.search_slab(self.store.l2, queries, k, tag=tag)
 
     def search_cold(self, queries, k, tag=None):
         """Top-k over L3. Returns `(scores, rows, locations, filled_mask)`."""

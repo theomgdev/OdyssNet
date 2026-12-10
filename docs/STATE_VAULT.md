@@ -67,11 +67,20 @@ already carry, and it is load-bearing for the same reason.
 
 ## Write path: surprise, then merge
 
-A commit is not an append. Novelty is `1 - max_i cos(k_new, k_i)` over the
-index's top hit:
+A commit is not an append. Novelty is `1 - max cos(k_new, k_i)`, and the
+nearest neighbour is looked for in **every** tier at once — an L1-only check
+re-writes a state that has already spilled to L2 or L3 each time it is
+revisited. Three bands:
 
-* above `write_threshold` — a new entry,
-* below it — an EMA merge into the resonant slot (`v ← (1-α)v + α·h`, `hits += 1`).
+* `novelty >= write_threshold` — a new entry,
+* `merge_threshold <= novelty < write_threshold` — an EMA merge into the
+  resonant slot (`v <- (1-a)v + a*h`, the key re-normalised, `hits += 1`, the
+  slot marked dirty so the merge reaches disk),
+* `novelty < merge_threshold` — touch `hits` and the clock only.
+
+The third band is what keeps the store sharp: a state indistinguishable from
+one already stored has nothing to add, and merging it anyway blurs the stored
+value and marks the slot dirty, buying a disk write-back for no information.
 
 So a core that revisits a familiar region sharpens one entry instead of
 accumulating near-duplicates, and L3 stays bounded without a cap that throws
@@ -85,17 +94,20 @@ expressed the way the hardware is. Both ceilings are asserted at allocation and
 tested.
 
 **L1 — VRAM.** One preallocated contiguous `(slots, dim)` slab plus its key and
-metadata tensors; no per-step allocation and no fragmentation. Eviction is
+metadata tensors; no per-step allocation and no fragmentation. `l1_dtype` is
+configurable, and the byte ceiling is computed from it, so a bf16 slab buys
+twice the slots from the same VRAM rather than being underfilled. Eviction is
 hybrid LRU + utility with **no free weights**: evict `argmin (hits+1)/(age+1)`,
 which is hit rate since last use, so a stale never-hit slot sorts to the bottom
 on its own.
 
 **L2 — pinned host RAM.** A page-locked arena, so H2D runs at full PCIe width,
-on a dedicated non-default `torch.cuda.Stream`. `prefetch_async` returns a handle
-carrying a `cuda.Event`; the compute stream only waits when `recall` actually
-needs the rows, which is what hides the transfer behind the intervening steps.
-L2 is both the staging buffer for L3 promotion and the write-back buffer before
-a flush.
+on a dedicated non-default `torch.cuda.Stream`. The whole chain — disk read,
+pinned staging, side-stream copy with its event recorded — runs on the I/O
+worker, so `wait()` joins a transfer already in flight rather than starting one.
+L2 is searched alongside L1 and L3: a tier that only staged would be a hole in
+the hierarchy, since every state evicted from L1 would be unreachable until it
+reached disk.
 
 **L3 — NVMe.** Sharded `.ostate` files, memory-mapped, with a versioned 128-byte
 header and a per-record CRC32. Appends go into a preallocated region and the
@@ -124,51 +136,65 @@ protocol; the default is vectorized exact cosine (one matmul over the key
 matrix, which is genuinely fast well past 10⁶ keys), with `hnswlib`/`faiss`
 pluggable and neither required.
 
-## Prefetching: built, measured, and a negative result
+The cold matrix lives in **host RAM** by default. On CUDA it would sit in VRAM
+outside `TierBudget` — 13 MiB at 100k states, 488 MiB at 4M, linear in the
+store, an OOM waiting on an 8 GB GPU. `index_device='cuda'` is the other side
+of that trade and it is a large one: at `key_dim` 32, batch 64, top-k 8, an
+exact search is 6.6 ms on the host against 0.58 on the device at 100k (11x) and
+95.6 against 4.6 at 1M (21x). Worth taking while the matrix fits beside the
+model with room to spare.
 
-The design intent was that an L3 read flies behind the core's intervening
-steps. It does not, on this architecture, and the honest version of that is
-worth more than the feature.
+Two properties of the search are load-bearing. **Spills are incremental**: a
+row reaching L3 is appended to the index through amortized capacity doubling,
+never by a rebuild, because a rebuild-on-commit made interleaved `recall +
+commit` re-read every key from disk on every write. And **a slab search covers
+the occupied prefix, not the arena**: slots are handed out from the sorted free
+set, so a high-water mark bounds the width exactly. Scoring a 256 MiB L2's
+228k slots when a few hundred are live was 20 ms of a 24 ms recall, and the
+mark has to retreat as the top empties or it only ever grows.
 
-Two things were fixed on the way, and both are real. The disk read originally
-gathered rows with a `numpy` fancy index off a `memmap`, which **holds the GIL
-for the whole gather** — at 65,536 x 256 floats the read takes 16.2 ms while
-the main thread's tick gap stretches to 120 ms. An OdyssNet step is a Python
-loop issuing `T` kernels, so a worker reading that way starved the very
-launcher it was meant to run behind: 32.1 ms inline against 36.8 ms with a
-worker. `torch.from_file` plus `Tensor.index_select` releases the GIL, is ~4x
-faster (3.76 ms against 16.21), and is bit-identical; that regression is gone.
+## Prefetching: a negative result, and the fix that reversed it
 
-What remains is the mechanism rather than a bug. A recall at top_k 8 / batch
-64 is ~3.4 ms, of which only the H2D copy can live on a side stream:
+The first pass measured speculative prefetch as a consistent loss (0.70-0.89x)
+and documented it as an architectural limit. That was wrong: it was three
+concrete bugs, and the honest record is the whole arc, not just the endpoint.
 
-| stage | cost |
-|---|---|
-| router projection | 0.075 ms |
-| index search (one matmul) | 0.577 ms |
-| disk read (`index_select`, GIL-releasing) | ~1.4 ms |
-| stage to pinned + H2D | ~0.54 ms |
-| **full recall** | **~3.4 ms** |
+**Bug one — the GIL.** The disk read gathered rows with a `numpy` fancy index
+off a `memmap`, which holds the GIL for the whole gather: at 65,536 x 256
+floats the read takes 16.2 ms while the main thread's tick gap stretches to
+120 ms. An OdyssNet step is a Python loop issuing `T` kernels, so a worker
+reading that way starved the launcher it was meant to run behind.
+`torch.from_file` plus `Tensor.index_select` releases the GIL, is ~4x faster,
+and is bit-identical.
 
-With the pipeline wired exactly as intended — prefetch for call `N+1` issued
-during call `N`, 99% of prefetches consumed — it still loses, and it loses in
-every regime scanned:
+**Bug two — unpinned staging.** `staged = self.l2.values[target]` used advanced
+indexing, which returns a fresh **pageable** tensor; `copy_(non_blocking=True)`
+from pageable memory silently degrades to a blocking transfer, so the pinned
+arena was defeated and the H2D never overlapped. A dedicated preallocated
+`pin_memory=True` staging buffer gathered into with `out=` fixed it (200 copies:
+8.36 ms from an indexed slab against 2.42 from the pinned buffer).
 
-| rows per recall | steps | prefetch off | on | ratio |
-|---|---|---|---|---|
-| 512 | 32 | 553.6 ms | 666.9 ms | 0.83x |
-| 4,096 | 32 | 588.9 ms | 683.6 ms | 0.86x |
-| 16,384 | 32 | 671.6 ms | 860.9 ms | 0.78x |
-| 16,384 | 8 | 315.9 ms | 450.8 ms | 0.70x |
-| 65,536 | 8 | 740.9 ms | 865.1 ms | 0.86x |
+**Bug three — the search itself ran on the caller.** This was the one that
+mattered. `prefetch_async` ran the key projection and the cold search on the
+main thread before handing the disk read to the worker. That cost 3.2 ms on the
+caller — against a total recall of 3.4 ms and a ceiling (the one recall it can
+save) of 3.4 ms. The saving was spent before any of it was hidden. Moving the
+**entire** search-and-promote onto the I/O worker, under the store lock and with
+the CUDA device set for the worker thread, dropped the issue cost to 0.01 ms.
 
-`promote` in isolation is neutral (2.43 ms sync against 2.49 async), so the
-cost is not in the transfer: it is the side stream's synchronisation
-interleaving with a step that issues kernels from Python, and it scales with
-the recall rather than being hidden by it. `prefetch` therefore defaults to
-**False** on `StatefulOdyssWrapper`, and the API is kept for a core whose step
-is not a Python kernel loop. Hiding this latency properly needs the recall off
-the interpreter entirely — a reader process, or a step loop that is one graph.
+With all three fixed, prefetch wins, and the wrapper now defaults it **on**:
+
+| arm (20 rounds, 32-step forward, 96k states) | off | on | ratio |
+|---|---|---|---|
+| wrapper pipeline | 1016.4 ms | 924.2 ms | 1.10x |
+| explicit issue-step-join window | 927.6 ms | 825.7 ms | 1.12x |
+| `stride=8` sub-chunked | 1864.7 ms | 1407.3 ms | 1.33x |
+
+`stride` pays most because it puts a chunk's compute between the issue and the
+join instead of leaving them adjacent. The general lesson is the one worth
+keeping: a side stream hides latency only when the thing you moved off-thread
+was the cost. Moving the slow part (disk) while keeping the search on the
+caller, and paying for the search twice, hid nothing and cost everything.
 
 ## What this is and is not
 

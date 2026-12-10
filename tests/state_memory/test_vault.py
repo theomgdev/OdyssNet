@@ -200,9 +200,21 @@ class TestAttentionSegmentBridge:
         model = core(attn=2)
         bridge = AttentionSegmentBridge(model.attn)
         recalled = states(8, seed=4).reshape(2, 4, DIM)
-        keys, values = bridge.segment(recalled)
+        keys, values, mask = bridge.segment(recalled)
         assert keys.shape == (2, model.attn.kv_heads, 4, model.attn.head_dim)
         assert values.shape == keys.shape
+        assert mask is None
+
+    def test_segment_masks_the_slots_a_recall_could_not_fill(self):
+        model = core(attn=2)
+        bridge = AttentionSegmentBridge(model.attn)
+        recalled = states(8, seed=4).reshape(2, 4, DIM)
+        scores = torch.zeros(2, 4)
+        scores[:, 2:] = float('-inf')
+        _k, _v, mask = bridge.segment(recalled, scores)
+        # (B, 1, 1, L): broadcast over heads and the query's group axis.
+        assert mask.shape == (2, 1, 1, 4)
+        assert mask[:, 0, 0].tolist() == [[True, True, False, False]] * 2
 
     def test_empty_recall_yields_no_segment(self):
         model = core(attn=2)
@@ -299,12 +311,55 @@ class TestStateVault:
         anchors = states(4, seed=2)
         written, merged = vault.commit(anchors)
         assert (written, merged) == (4, 0)
-        # Same region again: nothing new to store.
+        # A near-identical revisit is band three: counted as neither a write
+        # nor a merge, because blurring the entry with a copy of itself buys
+        # a dirty write-back for no information.
         written, merged = vault.commit(anchors + 0.01 * torch.randn(4, DIM))
-        assert (written, merged) == (0, 4)
+        assert (written, merged) == (0, 0)
         # A different region does get stored.
         written, merged = vault.commit(states(4, seed=77))
         assert written > 0
+        vault.close()
+
+    def test_a_related_but_distinct_state_merges(self, tmp_path):
+        vault = StateVault(dim=DIM, root=str(tmp_path), write_threshold=0.3,
+                           merge_threshold=0.02,
+                           budget=TierBudget(dim=DIM, l1_slots=64, l2_slots=64))
+        anchors = states(4, seed=2)
+        vault.commit(anchors)
+        # The band between merge_threshold and write_threshold is where a
+        # merge lives, so the nudge is measured and the thresholds are set
+        # around it — picking a perturbation scale and hoping every row lands
+        # in the band makes the test a coin flip on the generator.
+        nudged = anchors + 0.4 * states(4, seed=91)
+        novelty = 1.0 - (vault.query_keys(anchors)
+                         * vault.query_keys(nudged)).sum(-1)
+        vault.merge_threshold = float(novelty.min()) * 0.5
+        vault.write_threshold = float(novelty.max()) * 2.0
+        written, merged = vault.commit(nudged)
+        assert (written, merged) == (0, 4)
+        vault.close()
+
+    def test_a_merge_marks_the_slot_for_write_back(self, tmp_path):
+        vault = StateVault(dim=DIM, root=str(tmp_path), write_threshold=0.3,
+                           merge_threshold=0.02,
+                           budget=TierBudget(dim=DIM, l1_slots=64, l2_slots=64))
+        anchors = states(2, seed=11)
+        vault.commit(anchors)
+        assert not bool(vault.store.l1.dirty.any())
+        nudged = anchors + 0.4 * states(2, seed=12)
+        novelty = 1.0 - (vault.query_keys(anchors)
+                         * vault.query_keys(nudged)).sum(-1)
+        vault.merge_threshold = float(novelty.min()) * 0.5
+        vault.write_threshold = float(novelty.max()) * 2.0
+        vault.commit(nudged)
+        # Dirty is what carries the merged value to disk on eviction.
+        assert int(vault.store.l1.dirty.sum()) == 2
+        # And the merged key stays unit-norm, which is what lets a search be
+        # one matmul with no per-query normalize.
+        live = vault.store.l1.live()
+        norms = vault.store.l1.keys[live].norm(dim=-1)
+        assert torch.allclose(norms, torch.ones_like(norms), atol=1e-5)
         vault.close()
 
     def test_a_repeated_region_does_not_grow_the_store(self, tmp_path):
@@ -313,8 +368,7 @@ class TestStateVault:
         anchors = states(6, seed=3)
         for _ in range(10):
             vault.commit(anchors + 0.01 * torch.randn(6, DIM))
-        assert sum(vault.store.resident.values()) == 6
-        assert vault.stats()['merge_ratio'] > 0.8
+        assert vault.store.distinct == 6
         vault.close()
 
     def test_tag_filter_separates_domains(self, tmp_path):

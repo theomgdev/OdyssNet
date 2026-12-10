@@ -59,33 +59,47 @@ class GatedResidualBridge(nn.Module):
         if self.temperature <= 0:
             raise ValueError(f"temperature must be positive, got {temperature}")
 
-        # `nn.Linear` draws a Kaiming init we immediately overwrite, so the
-        # generator is restored to where it stood: without this a vault-on and
-        # a vault-off model at one seed get different cores, and every later
-        # ablation has two variables instead of one.
-        rng_state = torch.get_rng_state()
+        # `nn.Linear` draws a Kaiming init we immediately overwrite, so both
+        # generators are restored to where they stood: `get_rng_state()` alone
+        # covers only the CPU, and a CUDA-built bridge would then shift the
+        # device generator and break bit-identical core parity on GPU.
+        cpu_rng = torch.get_rng_state()
+        dev = torch.device(device) if device is not None else torch.device('cpu')
+        cuda_rng = (torch.cuda.get_rng_state(dev)
+                    if dev.type == 'cuda' and torch.cuda.is_available() else None)
         self.down_proj = nn.Linear(self.dim, self.rank, bias=False, device=device)
         self.up_proj = nn.Linear(self.rank, self.dim, bias=False, device=device)
         self.gate = nn.Parameter(torch.zeros(self.dim, device=device))
         with torch.no_grad():
-            nn.init.zeros_(self.up_proj.weight)
             nn.init.zeros_(self.down_proj.weight)
+            nn.init.zeros_(self.up_proj.weight)
             width = min(self.rank, self.dim)
-            self.down_proj.weight[:width, :width] = torch.eye(width, device=device)
-        torch.set_rng_state(rng_state)
+            eye = torch.eye(width, device=device)
+            self.down_proj.weight[:width, :width] = eye
+            # `up_proj` must NOT be zero. With both it and the gate at zero,
+            # the chain rule makes each one's gradient carry the other as a
+            # factor, so both stay zero forever and the bridge can never learn
+            # from its own initialization. A deterministic scaled identity
+            # slice keeps step-0 parity — the zero gate still kills the
+            # residual exactly — while leaving the gate a live gradient.
+            self.up_proj.weight[:width, :width] = eye * (1.0 / self.dim ** 0.5)
+        torch.set_rng_state(cpu_rng)
+        if cuda_rng is not None:
+            torch.cuda.set_rng_state(cuda_rng, dev)
 
     def inject(self, state, recalled, scores):
         """
         `state` is `(B, N)`; `recalled` is `(B, k, N)`; `scores` is `(B, k)`.
 
-        An all-empty row (every score masked to -inf) contributes nothing, so a
-        miss is a no-op rather than a NaN.
+        An all-empty row contributes exactly zero and needs no host branch:
+        `masked_fill(-inf)` + `softmax` gives NaN for such a row and
+        `nan_to_num` turns it into zeros, so the weighted sum is zero. Reading
+        `valid.any()` to skip the work would force a CUDA sync on every
+        forward pass to save arithmetic that is already free.
         """
         if recalled.numel() == 0:
             return state
         valid = torch.isfinite(scores)
-        if not bool(valid.any()):
-            return state
         weights = torch.softmax(
             scores.masked_fill(~valid, float('-inf')) / self.temperature, dim=-1)
         weights = torch.nan_to_num(weights, nan=0.0)
@@ -112,12 +126,19 @@ class AttentionSegmentBridge:
                 "the attention bridge needs a model built with attn_heads set")
         self.attn = attention
 
-    def segment(self, recalled):
+    def segment(self, recalled, scores=None):
         """
-        `(B, k, N)` recalled states -> one `(K, V)` segment.
+        `(B, k, N)` recalled states -> `(K, V, mask)`.
 
-        Returns None for an empty recall, which `attend` already treats as a
-        cache with nothing in it.
+        The mask is why `scores` matters here. A padded slot is a zero state,
+        and a zero key gives `q @ 0 = 0` whose `exp` is **1.0** — so an empty
+        slot does not contribute nothing, it contributes an unnormalized unit
+        of softmax mass stolen from the real recalled states and from the
+        recent KV history. The mask carries `isfinite(scores)` through so
+        `attend` can send those logits to -inf instead.
+
+        Returns None when there is nothing valid to attend, which `attend`
+        already treats as a cache with nothing in it.
         """
         if recalled.numel() == 0:
             return None
@@ -130,9 +151,14 @@ class AttentionSegmentBridge:
                                                  self.attn.head_dim)
             if self.attn.k_norm is not None:
                 keys = self.attn.k_norm(keys)
+        mask = None
+        if scores is not None:
+            # `(B, 1, 1, k)`, broadcasting over heads and the query's group
+            # axis — the shape `_attend`'s score block takes.
+            mask = torch.isfinite(scores).view(b, 1, 1, k)
         # `(B, H_kv, k, D)`, the layout `attend` expects of a segment.
         return (keys.permute(0, 2, 1, 3).contiguous(),
-                values.permute(0, 2, 1, 3).contiguous())
+                values.permute(0, 2, 1, 3).contiguous(), mask)
 
     def inject(self, state, recalled, scores):
         """
