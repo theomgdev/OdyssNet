@@ -1,3 +1,4 @@
+import time
 """
 The lifecycle the tiers exist for, and the things that silently break it.
 
@@ -7,6 +8,8 @@ arrived with their metadata wiped, a bridge that could not learn, a padded
 recall slot that stole softmax mass, and an index that rebuilt itself from
 disk on every interleaved commit.
 """
+
+import time
 
 import numpy as np
 import pytest
@@ -450,3 +453,56 @@ class TestSearchWidth:
         assert vault.store.l1.high == 4
         assert vault.store.l1.fill == 4
         vault.close()
+
+
+class TestOverlapTimer:
+    def test_a_host_timer_separates_compute_from_the_join(self):
+        from odyssnet.state_memory.telemetry import OverlapTimer
+        t_el = OverlapTimer(_Tel())
+        with t_el as t:
+            time.sleep(0.02)
+            t.joined()
+            time.sleep(0.01)
+        s = t_el.telemetry.summary()
+        assert s['overlap_compute'] >= 0.015
+        assert s['overlap_wait'] >= 0.005
+
+    @CUDA
+    def test_a_cuda_timer_brackets_kernels_not_dispatch(self):
+        # The device path must actually run: a host clock on a CUDA step
+        # measures Python dispatch, and reporting that as overlap is the bug.
+        from odyssnet.state_memory.telemetry import OverlapTimer
+        tel = _Tel(device='cuda')
+        w = torch.randn(256, 256, device='cuda')
+        h = torch.randn(64, 256, device='cuda')
+        with OverlapTimer(tel, 'cuda') as t:
+            x = h
+            for _ in range(64):
+                x = torch.nn.functional.rms_norm(torch.tanh(x @ w), (256,))
+            t.joined()
+            torch.cuda.synchronize()
+        s = tel.summary()
+        assert s['overlap_compute'] > 0, "the device events recorded nothing"
+
+    def test_the_vault_builds_its_timer_on_its_device(self, tmp_path):
+        vault = tiny_vault(tmp_path)
+        assert vault.telemetry.device is not None
+        assert vault.telemetry.overlap().device.type == 'cpu'
+        vault.close()
+
+
+class _Tel:
+    """The counters OverlapTimer writes to, without a vault behind it."""
+
+    def __init__(self, device=None):
+        self.device = device
+        self.overlap_compute = 0.0
+        self.overlap_wait = 0.0
+
+    def record_overlap(self, wait, compute):
+        self.overlap_wait += wait
+        self.overlap_compute += compute
+
+    def summary(self):
+        return {'overlap_compute': self.overlap_compute,
+                'overlap_wait': self.overlap_wait}

@@ -15,7 +15,8 @@ import torch
 class VaultTelemetry:
     """Running counters over recalls, commits, transfers and codec drift."""
 
-    def __init__(self):
+    def __init__(self, device=None):
+        self.device = device
         self.reset()
 
     def reset(self):
@@ -134,8 +135,8 @@ class VaultTelemetry:
                 f"{s['prefetch_hit_rate']:.2f} | drift {drift}")
 
     def overlap(self):
-        """An `OverlapTimer` bound to these counters."""
-        return OverlapTimer(self)
+        """An `OverlapTimer` bound to these counters, on the telemetry's device."""
+        return OverlapTimer(self, self.device)
 
 
 class OverlapTimer:
@@ -150,22 +151,48 @@ class OverlapTimer:
 
     The ratio only means anything against a real step, so this is a context
     manager a caller opts into rather than something on the recall path.
+
+    On CUDA the window is timed with `cuda.Event(enable_timing=True)`, not
+    `perf_counter`. A host clock measures how long Python took to *dispatch*
+    the step, and an OdyssNet step is a Python loop issuing kernels — so the
+    host figure reports dispatch latency and calls the overlap ratio something
+    it is not. Device events bracket the kernels themselves.
     """
 
-    def __init__(self, telemetry):
+    def __init__(self, telemetry, device=None):
         self.telemetry = telemetry
+        self.device = torch.device(device) if device is not None else None
+        self._cuda = (self.device is not None and self.device.type == 'cuda'
+                      and torch.cuda.is_available())
         self._start = None
         self._joined = None
 
+    def _mark(self):
+        if not self._cuda:
+            return time.perf_counter()
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        return event
+
+    @staticmethod
+    def _elapsed(earlier, later):
+        if not isinstance(earlier, float):
+            return earlier.elapsed_time(later) / 1e3
+        return later - earlier
+
     def __enter__(self):
-        self._start = time.perf_counter()
+        self._start = self._mark()
         return self
 
     def joined(self):
-        self._joined = time.perf_counter()
+        self._joined = self._mark()
 
     def __exit__(self, *exc):
-        end = time.perf_counter()
-        compute = (self._joined or end) - self._start
-        self.telemetry.record_overlap(end - (self._joined or end), compute)
+        end = self._mark()
+        joined = self._joined or end
+        if self._cuda:
+            # Reading elapsed_time requires both events to have fired.
+            end.synchronize()
+        compute = self._elapsed(self._start, joined)
+        self.telemetry.record_overlap(self._elapsed(joined, end), compute)
         return False

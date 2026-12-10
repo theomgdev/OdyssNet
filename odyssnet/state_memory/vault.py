@@ -101,7 +101,7 @@ class StateVault(nn.Module):
             # optimizer through the model that holds it.
             self.add_module('fusion', self.bridge)
 
-        self.telemetry = VaultTelemetry()
+        self.telemetry = VaultTelemetry(device)
         self._prefetch = None
 
     # -- recall ------------------------------------------------------------- #
