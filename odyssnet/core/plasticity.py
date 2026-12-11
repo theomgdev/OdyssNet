@@ -15,9 +15,11 @@ matrix for the whole call rather than one per step.
 Three properties make it affordable rather than merely smaller:
 
 * The history lives in a `(steps, B, N)` buffer written once per step, and
-  every contraction runs over all of it behind a mask. Every step therefore has
-  the same shapes, which is what `torch.compile` needs, and the buffer is the
-  whole memory cost: `steps x B x N`.
+  the buffer is the whole memory cost: `steps x B x N`. Under `torch.compile`
+  every contraction runs over all of it behind a mask, so every step has the
+  same shapes, which is what the compiler needs. In eager mode the
+  contractions stop at the last written slot: the mask zeroes the rest, so the
+  sum is the same and a call does half the work on average.
 * The read is recomputed in the backward pass rather than kept, so none of it
   survives the step. What it recomputes from is immutable once written, so the
   recompute sees exactly what the forward pass saw.
@@ -56,6 +58,10 @@ class PlasticTrace:
         # C @ h_s, cached when a write retires: the carry reaches the row norms
         # through it, and it is the same vector at every later step.
         self.ch_hist = torch.zeros(self.paths, steps, batch, self.n, **opts)
+        # <h_s, h_u> for every pair of retired writes, (B, S, S). The history
+        # is detached and immutable once written, so a retire adds one row and
+        # column instead of every read recomputing all S x S of them.
+        self.gram = torch.zeros(batch, steps, steps, **opts)
         self.index = torch.arange(steps, **opts)
 
         # Constants of the call: the carry's row norms, per path pair so that
@@ -101,15 +107,17 @@ class PlasticTrace:
             ret = self.ret.detach().unsqueeze(1)                     # (P, 1, N)
             h = written.detach()
             hg = h * self.g2
-            decay = self._weights(self.ret.detach(), pos, pos, live=False)
+            k = self._span(pos)
+            decay = self._weights(self.ret.detach(), pos, pos, live=False)[:, :k]
+            h_hist, c_hist = self.h_hist[:k], self.c_hist[:, :k]
 
             # <L_p[j,:] * g^2, h>: the one term here that reads the history.
             reach = torch.einsum('pji,bi->pbj', self.carry, hg) * ret ** pos
-            dots = torch.einsum('sbi,bi->bs', self.h_hist, hg)
+            dots = torch.einsum('sbi,bi->bs', h_hist, hg)
             reach = reach + torch.einsum('psbj,psj,bs->pbj',
-                                         self.c_hist, decay, dots)
+                                         c_hist, decay, dots)
             diag = self.diag + torch.einsum('psbj,psj,sbj->pbj',
-                                            self.c_hist, decay, self.h_hist)
+                                            c_hist, decay, h_hist)
             # A write never lands on the diagonal, so what would have crossed
             # it comes back out -- of the reach, and of the write's own square.
             reach = reach - diag * self.g2 * h
@@ -126,6 +134,13 @@ class PlasticTrace:
             self.diag = ret * self.diag
 
     # -- geometry ------------------------------------------------------------ #
+
+    def _span(self, kept):
+        """How many history slots a contraction reads: the `kept` written ones
+        in eager mode, all of them under `torch.compile` (fixed shapes)."""
+        if torch.compiler.is_compiling():
+            return self.index.shape[0]
+        return kept
 
     def _weights(self, ret, pos, kept, live=True):
         """`r_j^(pos-1-s)` for the first `kept` slots, zero after; `(P, steps, N)`.
@@ -178,8 +193,10 @@ class PlasticTrace:
         return out
 
     def _read(self, h_t, live_c, live_h, lr, ret, gain, pos, kept):
-        weights = self._weights(ret, pos, kept)                      # (P, S, N)
-        coef = ((lr.unsqueeze(1) * weights).unsqueeze(2) * self.c_hist).sum(0)
+        k = self._span(kept)
+        h_hist, ch_hist = self.h_hist[:k], self.ch_hist[:, :k]
+        weights = self._weights(ret, pos, kept)[:, :k]               # (P, S, N)
+        coef = ((lr.unsqueeze(1) * weights).unsqueeze(2) * self.c_hist[:, :k]).sum(0)
         carry_w = lr * self._carry_weight(ret, pos)                  # (P, N)
         live_w = (lr.unsqueeze(1) * live_c).sum(0)                   # (B, N)
         # The carry under its weights, (N, N), built once and shared by the
@@ -189,19 +206,19 @@ class PlasticTrace:
         carry_m = (carry_w.unsqueeze(-1) * self.carry).sum(0)
 
         # --- rows of A = carry + writes, before the diagonal is taken out ---- #
-        gram = torch.einsum('sbi,ubi->bsu', self.h_hist, self.h_hist)
+        gram = self.gram[:, :k, :k]
         # sum_{s,u} coef_s coef_u gram_su, with the gram applied first. As one
         # three-way einsum it contracted left to right, which builds the
         # (S, S, B, N) outer product of `coef` with itself every read.
         row_sq = (coef * torch.bmm(gram, coef.transpose(0, 1)).transpose(0, 1)).sum(0)
-        row_diag = torch.einsum('sbj,sbj->bj', coef, self.h_hist)
+        row_diag = torch.einsum('sbj,sbj->bj', coef, h_hist)
         reach = (torch.einsum('sbj,bs->bj', coef,
-                              torch.einsum('sbi,bi->bs', self.h_hist, live_h))
+                              torch.einsum('sbi,bi->bs', h_hist, live_h))
                  + live_h @ carry_m.T)
         row_sq = (row_sq
                   + torch.einsum('pj,qj,pqj->j', carry_w, carry_w, self.carry_gram)
                   + 2.0 * (coef * (carry_w.unsqueeze(1).unsqueeze(1)
-                                   * self.ch_hist).sum(0)).sum(0))
+                                   * ch_hist).sum(0)).sum(0))
         carry_diag = (carry_w * self.carry_diag).sum(0).expand_as(row_diag)
         row_diag = row_diag + carry_diag
         row_sq = (row_sq + 2.0 * live_w * reach
@@ -216,7 +233,7 @@ class PlasticTrace:
         # --- z @ A ----------------------------------------------------------- #
         z = h_t / rms
         out = (torch.einsum('bs,sbi->bi',
-                            torch.einsum('bj,sbj->bs', z, coef), self.h_hist)
+                            torch.einsum('bj,sbj->bs', z, coef), h_hist)
                + z @ carry_m
                + (z * live_w).sum(-1, keepdim=True) * live_h)
         return (out - z * written_diag) * gain, rms
@@ -249,6 +266,11 @@ class PlasticTrace:
             self.ch_hist = torch.where(
                 slot, torch.einsum('pji,bi->pbj', self.carry, h).unsqueeze(1),
                 self.ch_hist)
+            dots = torch.einsum('sbi,bi->bs', self.h_hist, h)        # (B, S)
+            row = (self.index == self.retired).view(1, -1, 1)
+            col = (self.index == self.retired).view(1, 1, -1)
+            self.gram = torch.where(row, dots.unsqueeze(1),
+                                    torch.where(col, dots.unsqueeze(-1), self.gram))
         self.retired += 1
         self.live_c = self.live_h = None
 
