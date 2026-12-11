@@ -254,11 +254,25 @@ class PlasticTrace:
         self.live_c, self.live_h = c_t, h_out
 
     def _retire(self):
-        # Written functionally rather than in place: the read is recomputed
-        # under a checkpoint, and a buffer mutated after the graph read it is
-        # something autograd refuses and Inductor refuses harder.
         with torch.no_grad():
             h = self.live_h.detach()
+            if not torch.compiler.is_compiling():
+                # Eager writes the one slot in place. Nothing autograd saved
+                # holds the history (the read is checkpointed and rebuilds
+                # from the buffers), and a slot is never written twice, so a
+                # recompute reads exactly the values the forward pass read.
+                r = self.retired
+                self.h_hist[r].copy_(h)
+                self.c_hist[:, r].copy_(self.live_c.detach())
+                self.ch_hist[:, r].copy_(torch.einsum('pji,bi->pbj', self.carry, h))
+                dots = torch.einsum('sbi,bi->bs', self.h_hist, h)    # (B, S)
+                self.gram[:, r, :].copy_(dots)
+                self.gram[:, :, r].copy_(dots)
+                self.retired += 1
+                self.live_c = self.live_h = None
+                return
+            # Compiled graphs take the functional form: Inductor refuses a
+            # buffer mutated after the graph read it.
             slot = (self.index == self.retired).view(-1, 1, 1)
             self.h_hist = torch.where(slot, h.unsqueeze(0), self.h_hist)
             self.c_hist = torch.where(slot, self.live_c.detach().unsqueeze(1),
