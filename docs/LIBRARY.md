@@ -579,13 +579,13 @@ Measured on an RTX 3060 Ti at 256 neurons, 100,000 states, top_k 8, batch 64:
 
 | | |
 |---|---|
-| write throughput | 31,089 states/s (98,226 admitted, 1,774 merged) |
-| recall throughput | 17,831 queries/s over 98,226 indexed keys |
-| on-disk density (fp32) | 1,185 B/state — 111 MiB for 98k states |
+| write throughput | 19,963 states/s (96,545 admitted, 3,455 merged) |
+| recall throughput | 7,532 queries/s over 96,545 indexed keys; 13,223 with `--index-device cuda` |
+| on-disk density (fp32) | 1,206 B/state — 111 MiB for 96.5k states |
 | int8 reconstruction | cosine 0.999987, MSE 2.8e-05, at a quarter the bytes |
 | byte ceilings | L1 31 of 32 MiB, L2 255 of 256 MiB — both held |
 
-`examples/advanced/benchmark_state_vault.py` reproduces the table and
+Interleaved recall+commit at 92k states costs 10.7 ms per call with the index in host RAM and 4.8 ms with it in VRAM. `examples/advanced/benchmark_state_vault.py` reproduces the table and
 `--mode smoke` exercises every path in seconds. `docs/STATE_VAULT.md` carries
 the state contract, the `.ostate` shard layout, and why prefetching is a
 caller's tool rather than the wrapper's: a prefetch only warms L1, so it can
