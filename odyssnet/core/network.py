@@ -416,12 +416,15 @@ class OdyssNet(nn.Module):
                         if sigma_max > 1e-8:
                             tensor.div_(sigma_max)
                     except (RuntimeError, ValueError) as e:
-                        # Fallback to Frobenius norm if spectral norm fails
+                        # Fallback to Marchenko-Pastur spectral norm estimate if SVD fails
                         import warnings
-                        warnings.warn(f"Spectral norm computation failed: {e}. Falling back to Frobenius norm.")
+                        warnings.warn(f"Spectral norm computation failed: {e}. Falling back to Frobenius-based spectral estimate.")
                         frob = tensor.norm()
                         if frob > 1e-8:
-                            tensor.div_(frob / (tensor.numel() ** 0.5))
+                            m, n = mat.shape
+                            est_sigma = (frob / (m * n) ** 0.5) * (m ** 0.5 + n ** 0.5)
+                            est_sigma = torch.minimum(frob, est_sigma)
+                            tensor.div_(est_sigma)
             elif strategy == 'uniform':
                 nn.init.uniform_(tensor, -0.1, 0.1)
             else:
