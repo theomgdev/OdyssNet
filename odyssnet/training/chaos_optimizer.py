@@ -329,9 +329,17 @@ class ChaosGrad(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
-        adaptive_groups = []
-        numerator_deltas = []
-        denominators = []
+        # Every elementwise update runs as one multi-tensor (`_foreach_*`)
+        # kernel per batch of tensors that share its scalars, across groups,
+        # instead of one kernel per tensor and op: the step is launch-bound on
+        # small cores, where the per-tensor loop was ~17 launches per tensor.
+        # Each tensor sees the same ops in the same order as a per-tensor
+        # loop, so the result is the same bit for bit. Only the reductions
+        # stay per tensor, and their accumulation stays in group order.
+        groups = []      # (group, params, grads, adaptive)
+        ema = {}         # (beta1, beta2, d_scale) -> (exp_avgs, exp_avg_sqs, grads)
+        adapt = {}       # (beta3, s_alpha, num_scale) -> (ss, p0s, params, grads, slots)
+        sums = []        # per adaptive group: [numerator parts, denominator parts]
 
         # ---- Pass 1: EMA updates + distance-estimator accumulation ----
         for group in self.param_groups:
@@ -352,9 +360,7 @@ class ChaosGrad(torch.optim.Optimizer):
             dlr = (d if adaptive else fixed_lr) * bias_correction
             group['_dlr'] = dlr
 
-            numerator_acc = None
-            denominator_acc = None
-
+            params, grads = [], []
             for p in group['params']:
                 if p.grad is None:
                     continue
@@ -382,29 +388,65 @@ class ChaosGrad(torch.optim.Optimizer):
                     state['p0'] = p.detach().clone()
 
                 state['step'] += 1
-                state['_grad_proc'] = grad
+                params.append(p)
+                grads.append(grad)
 
-                # Adam EMAs. Gradients are scaled by d (Prodigy convention) so
-                # the ratio exp_avg / sqrt(exp_avg_sq) stays scale-consistent
-                # while d evolves.
-                d_scale = d if adaptive else 1.0
-                state['exp_avg'].mul_(beta1).add_(grad, alpha=d_scale * (1 - beta1))
-                state['exp_avg_sq'].mul_(beta2).addcmul_(grad, grad, value=d_scale * d_scale * (1 - beta2))
+            groups.append((group, params, grads, adaptive))
+            if not params:
+                continue
 
-                if adaptive:
-                    s, p0 = state['s'], state['p0']
-                    delta = (grad * (p0 - p)).sum() * ((d / d0) * dlr)
-                    numerator_acc = delta if numerator_acc is None else numerator_acc + delta
+            # Adam EMAs. Gradients are scaled by d (Prodigy convention) so
+            # the ratio exp_avg / sqrt(exp_avg_sq) stays scale-consistent
+            # while d evolves.
+            d_scale = d if adaptive else 1.0
+            batch = ema.setdefault((beta1, beta2, d_scale), ([], [], []))
+            batch[0].extend(self.state[p]['exp_avg'] for p in params)
+            batch[1].extend(self.state[p]['exp_avg_sq'] for p in params)
+            batch[2].extend(grads)
 
-                    s_alpha = (d / d0) * (d if group['safeguard_warmup'] else dlr)
-                    s.mul_(beta3).add_(grad, alpha=s_alpha)
-                    part = s.abs().sum()
-                    denominator_acc = part if denominator_acc is None else denominator_acc + part
+            if adaptive:
+                parts = ([], [])
+                sums.append((group, parts))
+                s_alpha = (d / d0) * (d if group['safeguard_warmup'] else dlr)
+                batch = adapt.setdefault((beta3, s_alpha, (d / d0) * dlr), ([], [], [], [], []))
+                batch[0].extend(self.state[p]['s'] for p in params)
+                batch[1].extend(self.state[p]['p0'] for p in params)
+                batch[2].extend(params)
+                batch[3].extend(grads)
+                batch[4].extend([parts] * len(params))
 
-            if denominator_acc is not None:
-                adaptive_groups.append(group)
-                numerator_deltas.append(numerator_acc)
-                denominators.append(denominator_acc)
+        for (beta1, beta2, d_scale), (exp_avgs, exp_avg_sqs, grads) in ema.items():
+            torch._foreach_mul_(exp_avgs, beta1)
+            torch._foreach_add_(exp_avgs, grads, alpha=d_scale * (1 - beta1))
+            torch._foreach_mul_(exp_avg_sqs, beta2)
+            torch._foreach_addcmul_(exp_avg_sqs, grads, grads, value=d_scale * d_scale * (1 - beta2))
+
+        for (beta3, s_alpha, num_scale), (ss, p0s, params, grads, slots) in adapt.items():
+            # grad . (p0 - p), before pass 2 moves p. One tensor at a time
+            # would hold one temporary; the batch holds one per tensor, which
+            # for OdyssNet is W's size again, the same peak.
+            moved = torch._foreach_sub(p0s, params)
+            torch._foreach_mul_(moved, grads)
+            numer = torch._foreach_mul([t.sum() for t in moved], num_scale)
+            del moved
+            torch._foreach_mul_(ss, beta3)
+            torch._foreach_add_(ss, grads, alpha=s_alpha)
+            denom = [t.sum() for t in torch._foreach_abs(ss)]
+            for parts, n, m in zip(slots, numer, denom):
+                parts[0].append(n)
+                parts[1].append(m)
+
+        adaptive_groups = []
+        numerator_deltas = []
+        denominators = []
+        for group, (numer, denom) in sums:
+            numerator_acc, denominator_acc = numer[0], denom[0]
+            for n, m in zip(numer[1:], denom[1:]):
+                numerator_acc = numerator_acc + n
+                denominator_acc = denominator_acc + m
+            adaptive_groups.append(group)
+            numerator_deltas.append(numerator_acc)
+            denominators.append(denominator_acc)
 
         # ---- Single host sync: resolve step-scale estimates ----
         if adaptive_groups:
@@ -420,40 +462,48 @@ class ChaosGrad(torch.optim.Optimizer):
                     self._update_d([group], stacked[i], stacked[n + i])
 
         # ---- Pass 2: parameter updates ----
-        for group in self.param_groups:
+        decays = {}      # alpha -> params
+        moves = {}       # (d_eps, value, from_ema) -> (params, numerators, exp_avg_sqs)
+        diagonals = []
+        for group, params, grads, adaptive in groups:
             decay = group['weight_decay']
             eps = group['eps']
             beta1 = group['betas'][0]
-            adaptive = group['lr'] is None
             d = group['d']
             dlr = group.pop('_dlr')
+            group['k'] += 1
+            if not params:
+                continue
             # The brake throttles what's actually applied to the weights; it
             # never touches `d`/`d_numerator` bookkeeping (Pass 1), so the
             # estimator keeps learning the true scale even while suppressed.
             applied_dlr = dlr * group['brake_ceiling'] if adaptive else dlr
+            d_eps = (d if adaptive else 1.0) * eps
 
-            for p in group['params']:
-                if p.grad is None:
-                    continue
-                state = self.state[p]
-                grad = state.pop('_grad_proc')
+            if decay != 0.0:
+                decays.setdefault(-decay * applied_dlr, []).extend(params)
 
-                d_eps = (d if adaptive else 1.0) * eps
-                denom = state['exp_avg_sq'].sqrt().add_(d_eps)
+            if beta1 > 0:
+                key, numerators = (d_eps, -applied_dlr), [self.state[p]['exp_avg'] for p in params]
+            else:
+                scale = d if adaptive else 1.0
+                key, numerators = (d_eps, -applied_dlr * scale), grads
+            batch = moves.setdefault(key, ([], [], []))
+            batch[0].extend(params)
+            batch[1].extend(numerators)
+            batch[2].extend(self.state[p]['exp_avg_sq'] for p in params)
 
-                if decay != 0.0:
-                    p.add_(p, alpha=-decay * applied_dlr)
+            if group['zero_diag']:
+                diagonals.extend(p for p in params if p.dim() == 2 and p.shape[0] == p.shape[1])
 
-                if beta1 > 0:
-                    p.addcdiv_(state['exp_avg'], denom, value=-applied_dlr)
-                else:
-                    scale = d if adaptive else 1.0
-                    p.addcdiv_(grad, denom, value=-applied_dlr * scale)
-
-                if group['zero_diag'] and p.dim() == 2 and p.shape[0] == p.shape[1]:
-                    p.fill_diagonal_(0.0)
-
-            group['k'] += 1
+        for alpha, params in decays.items():
+            torch._foreach_add_(params, params, alpha=alpha)
+        for (d_eps, value), (params, numerators, exp_avg_sqs) in moves.items():
+            denom = torch._foreach_sqrt(exp_avg_sqs)
+            torch._foreach_add_(denom, d_eps)
+            torch._foreach_addcdiv_(params, numerators, denom, value=value)
+        for p in diagonals:
+            p.fill_diagonal_(0.0)
 
         return loss
 
