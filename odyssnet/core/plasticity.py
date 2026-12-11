@@ -182,18 +182,26 @@ class PlasticTrace:
         coef = ((lr.unsqueeze(1) * weights).unsqueeze(2) * self.c_hist).sum(0)
         carry_w = lr * self._carry_weight(ret, pos)                  # (P, N)
         live_w = (lr.unsqueeze(1) * live_c).sum(0)                   # (B, N)
+        # The carry under its weights, (N, N), built once and shared by the
+        # reach and the output. As 'pj,pji,...' einsums each built it again
+        # through a bmm whose inner dimension is P, copying the carry to get
+        # there.
+        carry_m = (carry_w.unsqueeze(-1) * self.carry).sum(0)
 
         # --- rows of A = carry + writes, before the diagonal is taken out ---- #
         gram = torch.einsum('sbi,ubi->bsu', self.h_hist, self.h_hist)
-        row_sq = torch.einsum('sbj,ubj,bsu->bj', coef, coef, gram)
+        # sum_{s,u} coef_s coef_u gram_su, with the gram applied first. As one
+        # three-way einsum it contracted left to right, which builds the
+        # (S, S, B, N) outer product of `coef` with itself every read.
+        row_sq = (coef * torch.bmm(gram, coef.transpose(0, 1)).transpose(0, 1)).sum(0)
         row_diag = torch.einsum('sbj,sbj->bj', coef, self.h_hist)
         reach = (torch.einsum('sbj,bs->bj', coef,
                               torch.einsum('sbi,bi->bs', self.h_hist, live_h))
-                 + torch.einsum('pj,pji,bi->bj', carry_w, self.carry, live_h))
+                 + live_h @ carry_m.T)
         row_sq = (row_sq
                   + torch.einsum('pj,qj,pqj->j', carry_w, carry_w, self.carry_gram)
-                  + 2.0 * torch.einsum('sbj,psbj,pj->bj', coef, self.ch_hist,
-                                       carry_w))
+                  + 2.0 * (coef * (carry_w.unsqueeze(1).unsqueeze(1)
+                                   * self.ch_hist).sum(0)).sum(0))
         carry_diag = (carry_w * self.carry_diag).sum(0).expand_as(row_diag)
         row_diag = row_diag + carry_diag
         row_sq = (row_sq + 2.0 * live_w * reach
@@ -209,7 +217,7 @@ class PlasticTrace:
         z = h_t / rms
         out = (torch.einsum('bs,sbi->bi',
                             torch.einsum('bj,sbj->bs', z, coef), self.h_hist)
-               + torch.einsum('bj,pj,pji->bi', z, carry_w, self.carry)
+               + z @ carry_m
                + (z * live_w).sum(-1, keepdim=True) * live_h)
         return (out - z * written_diag) * gain, rms
 

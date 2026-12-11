@@ -552,8 +552,6 @@ class OdyssNet(nn.Module):
                     signal = signal + attn_out.to(signal.dtype)
                     if self.debug: self._dbg(signal, f"signal+attention (step {t_idx})")
 
-            input_scale = self._get_input_scale(signal.dtype)
-
             if x_input_info is not None:
                 if isinstance(x_input_info, tuple):
                     if len(x_input_info) == 2 and x_input_info[0] is True:
