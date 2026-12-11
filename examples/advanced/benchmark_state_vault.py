@@ -101,6 +101,40 @@ def measure_recall(vault, rounds, batch, device, dim):
     return rounds * batch / elapsed, elapsed
 
 
+def measure_cold_start(vault, reopen, batch, device, dim):
+    """
+    Close, reopen from disk, and time the way back to a first answer.
+
+    A restart is where a crash-safe tier earns its keep or does not: the
+    reopened store must answer the same queries with the same states, and the
+    first recall pays for whatever the open deferred. Returns the reopened
+    vault and `(open_s, first_s, warm_s, same, score_drift)`.
+    """
+    generator = torch.Generator(device='cpu').manual_seed(SEED + 2)
+    query = torch.nn.functional.normalize(
+        torch.randn(batch, dim, generator=generator), dim=1).to(device) * 8.0
+    ref_states, ref_scores = vault.recall(query)
+    vault.close()
+    start = time.perf_counter()
+    vault = reopen()
+    opened = time.perf_counter() - start
+    timings = []
+    for _ in range(2):
+        if device.type == 'cuda':
+            torch.cuda.synchronize()
+        start = time.perf_counter()
+        states, scores = vault.recall(query)
+        if device.type == 'cuda':
+            torch.cuda.synchronize()
+        timings.append(time.perf_counter() - start)
+    # The same states must come back. Scores may move by an ulp: before the
+    # restart a row can be scored from its L1 slab, after it from the cold
+    # index, and the two matmuls group the sum differently.
+    drift = float((scores.cpu() - ref_scores.cpu()).abs().max())
+    same = torch.equal(states.cpu(), ref_states.cpu()) and drift <= 1e-5
+    return vault, (opened, timings[0], timings[1], same, drift)
+
+
 def measure_interleaved(vault, model, scales, batch, device, dim, rounds=40):
     """
     Commit and recall alternating, at several L3 sizes.
@@ -323,6 +357,18 @@ def run_benchmark(args):
     for tier, used, cap in check_ceilings(vault):
         verdict = 'held' if used <= cap else 'EXCEEDED'
         print(f"  {tier} {used >> 20} MiB of {cap >> 20} MiB — {verdict}")
+
+    vault.flush()
+    vault, (opened, first, warm, same, drift) = measure_cold_start(
+        vault, lambda: build_vault(root, model, args.codec, args.l1_mib,
+                                   args.l2_mib, args.top_k, device,
+                                   args.io_workers),
+        args.batch, device, model.num_neurons)
+    print(f"\ncold start: reopened {len(vault.index.backend):,} keys in "
+          f"{opened * 1e3:.0f} ms, first recall {first * 1e3:.1f} ms, "
+          f"warm {warm * 1e3:.1f} ms — "
+          f"{'the same states' if same else 'DIFFERENT states'} as before "
+          f"the restart (scores within {drift:.1e})")
 
     before = vault.store.l3.count
     dropped = vault.compact(min_hits=1, keep_recent=1024)
