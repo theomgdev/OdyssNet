@@ -267,9 +267,15 @@ class OdyssNetTrainer:
                 self._inject_persistent_grads()
 
             grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+            # One host read serves both the finite check and the logged loss:
+            # each read drains the device queue, and the loss read after the
+            # optimizer used to be a second drain for a value already known.
+            norm_val, step_loss = torch.stack(
+                (grad_norm.float(), loss.detach().float().to(grad_norm.device))
+            ).tolist()
             # A non-finite gradient would poison the optimizer's moments and
             # the weights for good; GradScaler only guards this under CUDA AMP.
-            if torch.isfinite(grad_norm):
+            if math.isfinite(norm_val):
                 self.scaler.step(self.optimizer)
             else:
                 warnings.warn("Non-finite gradient; optimizer step skipped.", RuntimeWarning, stacklevel=2)
@@ -296,7 +302,7 @@ class OdyssNetTrainer:
                     core_weight.fill_diagonal_(0.0)
 
         # Return loss for logging
-        loss_val = loss.item() * gradient_accumulation_steps
+        loss_val = (step_loss if step_now else loss.item()) * gradient_accumulation_steps
         self._last_loss = loss_val
 
         # Feed the loss stream to the optimizer's spike brake (ChaosGrad).
