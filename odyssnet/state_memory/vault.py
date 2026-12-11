@@ -390,9 +390,18 @@ class StateVault(nn.Module):
     # -- commit ------------------------------------------------------------- #
 
     @torch.no_grad()
-    def commit(self, states, tag=None):
+    def commit(self, states, tag=None, key_states=None):
         """
         Store `(B, N)` states, gated by novelty in three bands.
+
+        Each state is filed under its own key unless `key_states` is given:
+        then row `i` is stored as `states[i]` but filed under the key of
+        `key_states[i]`, so a later `recall(key_states)` answers with
+        `states`. Filing a call's end state under the state it started from
+        turns the vault from "where have I been like this" into "what came
+        next from here", which a recall can act on. Novelty, merging and the
+        cold-start guard all go by the filing key; a row whose key or value
+        is the zero state is skipped.
 
         Novelty is `1 - cos` to the nearest stored state, checked across
         **every** tier — checking L1 alone lets a state that has spilled to
@@ -409,9 +418,17 @@ class StateVault(nn.Module):
         """
         states = states.detach()
         rows = states.shape[0]
+        if key_states is None:
+            route = states
+        else:
+            route = key_states.detach()
+            if route.shape != states.shape:
+                raise ValueError(
+                    f"key_states {tuple(route.shape)} must match states "
+                    f"{tuple(states.shape)}")
         if rows == 0:
             return 0, 0
-        keys = self.query_keys(states)
+        keys = self.query_keys(route)
         device = self.store.device
 
         # Best match per row over all three tiers, with where it lives.
@@ -436,7 +453,7 @@ class StateVault(nn.Module):
             # Searched at the recall width and remembered: the next recall is
             # usually of this very state, and can reuse the ranking.
             cold_scores, _r, _loc, _f = self.index.search_cold(
-                keys, max(1, self.top_k), tag=tag, remember=states)
+                keys, max(1, self.top_k), tag=tag, remember=route)
             s = cold_scores[:, 0].to(device)
             # A cold match blocks a duplicate write but is not merged in place:
             # pulling the record up to merge it would cost a promotion per
@@ -452,6 +469,11 @@ class StateVault(nn.Module):
         # novel, filling slots with zero vectors that later recalls rank and
         # return. Excluded from all three bands, as recall excludes it.
         warm = (states.reshape(rows, -1).abs().amax(dim=1) > 0).to(device)
+        if route is not states:
+            # A zero key is the same cold start seen from the filing side: it
+            # scores 0 against everything, so it would always pass as novel
+            # and could never be found again.
+            warm = warm & (route.reshape(rows, -1).abs().amax(dim=1) > 0).to(device)
         fresh = (novelty >= self.write_threshold) & warm
         resonant = (best_slot >= 0) & ~fresh & warm
         merge = resonant & (novelty >= self.merge_threshold)
@@ -591,6 +613,13 @@ class StatefulOdyssWrapper(nn.Module):
             it has reached rather than the one it started from; `None` runs
             the call whole.
         commit_tag (int, optional): Domain label stamped on writes.
+        commit_key (str): What a write is filed under. `'end'` (the default)
+            files the call's end state under itself, so a recall returns
+            states like the one it is asked from. `'start'` files it under
+            the state the call (or, with a stride, its last chunk) started
+            from, so a recall from a state seen before returns where the core
+            went next. A call that starts from the zero state writes nothing
+            in this mode: there is nothing to file it under.
     """
 
     #: Core attributes proxied so `OdyssNetTrainer` and `ChaosGrad.from_model`
@@ -600,8 +629,11 @@ class StatefulOdyssWrapper(nn.Module):
                 'regenerate_weak_weights', 'reset_rows', 'W')
 
     def __init__(self, model, vault, recall_on=True, commit_on=True,
-                 stride=None, commit_tag=None):
+                 stride=None, commit_tag=None, commit_key='end'):
         super().__init__()
+        if commit_key not in ('end', 'start'):
+            raise ValueError(
+                f"commit_key must be 'end' or 'start', got {commit_key!r}")
         if vault.dim != model.num_neurons:
             raise ValueError(
                 f"vault holds {vault.dim}-wide states, core has "
@@ -614,6 +646,7 @@ class StatefulOdyssWrapper(nn.Module):
         self.commit_on = bool(commit_on)
         self.stride = stride
         self.commit_tag = commit_tag
+        self.commit_key = commit_key
 
     def __getattr__(self, name):
         # This overrides `nn.Module.__getattr__`, so parameters and submodules
@@ -662,6 +695,9 @@ class StatefulOdyssWrapper(nn.Module):
 
     def _run(self, x_input, steps, state, return_sequence, tag, commit=None):
         commit = self.commit_on if commit is None else commit
+        # Taken before the bridge touches it: the key a transition is filed
+        # under has to be the one a later recall from this point will use.
+        start = state
         recalled = scores = None
         if self.recall_on:
             recalled, scores = self.vault.recall(state, tag=tag)
@@ -689,7 +725,8 @@ class StatefulOdyssWrapper(nn.Module):
                 self.model.attn.seed_segment(None)
 
         if commit:
-            self.vault.commit(h_t, tag=tag)
+            self.vault.commit(h_t, tag=tag, key_states=(
+                start if self.commit_key == 'start' else None))
         return outputs, h_t
 
     def reset_state(self, batch_size=1):

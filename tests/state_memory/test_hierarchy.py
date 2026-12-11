@@ -652,3 +652,79 @@ class _Tel:
     def summary(self):
         return {'overlap_compute': self.overlap_compute,
                 'overlap_wait': self.overlap_wait}
+
+
+class TestTransitions:
+    """A commit filed under another state's key: recall answers what came next."""
+
+    def test_a_recall_from_the_key_returns_the_stored_successor(self, tmp_path):
+        vault = tiny_vault(tmp_path, write_threshold=0.0, merge_threshold=0.0)
+        here, there = states(4, seed=60), states(4, seed=61)
+        vault.commit(there, key_states=here)
+        recalled, scores = vault.recall(here)
+        assert torch.allclose(recalled[:, 0], there, atol=1e-5)
+        assert torch.allclose(scores[:, 0], torch.ones(4), atol=1e-5)
+        vault.close()
+
+    def test_without_key_states_a_commit_is_unchanged(self, tmp_path):
+        a = tiny_vault(tmp_path / 'a', write_threshold=0.2, merge_threshold=0.05)
+        b = tiny_vault(tmp_path / 'b', write_threshold=0.2, merge_threshold=0.05)
+        for seed in range(5):
+            batch = states(6, seed=70 + seed)
+            assert a.commit(batch) == b.commit(batch, key_states=batch)
+        query = states(3, seed=80)
+        ra, sa = a.recall(query)
+        rb, sb = b.recall(query)
+        assert torch.equal(ra, rb) and torch.equal(sa, sb)
+        a.close()
+        b.close()
+
+    def test_a_zero_key_files_nothing(self, tmp_path):
+        vault = tiny_vault(tmp_path, write_threshold=0.0, merge_threshold=0.0)
+        written, merged = vault.commit(states(3, seed=62),
+                                       key_states=torch.zeros(3, DIM))
+        assert (written, merged) == (0, 0)
+        vault.close()
+
+    def test_mismatched_key_states_are_refused(self, tmp_path):
+        vault = tiny_vault(tmp_path)
+        with pytest.raises(ValueError):
+            vault.commit(states(3, seed=63), key_states=states(2, seed=64))
+        vault.close()
+
+    def test_a_transition_survives_the_trip_to_disk(self, tmp_path):
+        vault = tiny_vault(tmp_path, write_threshold=0.0, merge_threshold=0.0)
+        here, there = states(4, seed=65), states(4, seed=66)
+        vault.commit(there, key_states=here)
+        vault.flush()
+        root = vault.store.l3.root
+        vault.close()
+        reopened = StateVault(dim=DIM, root=root, top_k=4,
+                              budget=TierBudget(dim=DIM, l1_slots=8, l2_slots=8))
+        recalled, _ = reopened.recall(here)
+        assert torch.allclose(recalled[:, 0], there, atol=1e-5)
+        reopened.close()
+
+    def test_the_wrapper_files_a_call_under_where_it_started(self, tmp_path):
+        set_seed(3)
+        model = OdyssNet(DIM, input_ids=list(range(4)), output_ids=[4, 5],
+                         device='cpu')
+        vault = tiny_vault(tmp_path, write_threshold=0.0, merge_threshold=0.0)
+        wrapped = StatefulOdyssWrapper(model, vault, recall_on=False,
+                                       commit_key='start')
+        wrapped.reset_state(2)
+        # From the zero state there is nothing to file under.
+        wrapped(torch.randn(2, DIM), steps=3)
+        assert vault.store.l1.fill == 0
+        start = model.state.clone()
+        _out, end = wrapped(torch.randn(2, DIM), steps=3)
+        recalled, _ = vault.recall(start)
+        assert torch.allclose(recalled[:, 0], end.detach(), atol=1e-5)
+        vault.close()
+
+    def test_the_wrapper_refuses_an_unknown_commit_key(self, tmp_path):
+        model = OdyssNet(DIM, input_ids=[0], output_ids=[1], device='cpu')
+        vault = tiny_vault(tmp_path)
+        with pytest.raises(ValueError):
+            StatefulOdyssWrapper(model, vault, commit_key='middle')
+        vault.close()

@@ -87,6 +87,20 @@ accumulating near-duplicates, and L3 stays bounded without a cap that throws
 away the newest thing it learned. Compaction prunes by utility and rewrites
 shards without their tombstones.
 
+**What a write is filed under.** By default a state is its own key, so a recall
+returns states like the one it is asked from — where the core has been, not
+where it went next. A recall from a state seen before then hands back that same
+state, which tells the core nothing it does not already hold.
+`commit(states, key_states=...)` files each value under another state's key, and
+`StatefulOdyssWrapper(commit_key='start')` uses it to file a call's end state
+under the state the call started from. A later recall from that start returns
+the successor: a transition memory rather than a mirror. Keys and values were
+already stored separately in every tier and on disk, so nothing else changes;
+novelty, merging and the zero-state guard go by the filing key. Both keys are
+frozen projections of the live state, so a transition is only found again from a
+start state close to the one it was filed under — a core whose trajectory drifts
+after training finds its own transitions less often.
+
 ## Tiers
 
 Budgets are given in bytes and slot counts are derived, so a configuration is

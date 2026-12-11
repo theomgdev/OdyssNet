@@ -569,6 +569,12 @@ A commit is not an append: novelty below `write_threshold` merges into the
 resonant entry by EMA rather than storing a near-duplicate, which is what keeps
 L3 bounded. `compact()` prunes what nothing ever recalled.
 
+By default a state is filed under its own key, so a recall answers "where have I
+been like this". `StatefulOdyssWrapper(model, vault, commit_key='start')` files a
+call's end state under the state it started from instead, so a recall answers
+"what came next from here"; `vault.commit(states, key_states=...)` is the same
+choice for a caller-driven loop.
+
 Measured on an RTX 3060 Ti at 256 neurons, 100,000 states, top_k 8, batch 64:
 
 | | |
