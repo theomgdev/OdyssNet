@@ -182,8 +182,11 @@ class TemporalAttention(nn.Module):
         self._extern = None
         # Absolute write index, shared by both representations. Keys are
         # rotated against it; the query uses the count itself, so a query is
-        # always one position ahead of the newest key.
-        self._writes = 0
+        # always one position ahead of the newest key. Kept as a host scalar
+        # tensor updated in place rather than as an int: Dynamo specializes
+        # every integer attribute of an nn.Module, so a count that grows
+        # across calls would recompile a traced forward on every call.
+        self._clock = torch.zeros((), dtype=torch.int64)
 
     def reset(self):
         """Forget everything. Called by `OdyssNet.reset_state()`."""
@@ -196,6 +199,20 @@ class TemporalAttention(nn.Module):
             return self._ring_fill
         n = 0 if self._mem_k is None else self._mem_k.shape[2]
         return min(n + len(self._pend_k), self.window)
+
+    @property
+    def _writes(self):
+        # Eager code reads a plain int (a host tensor, so no device sync);
+        # a traced graph reads the tensor and stays generic in the position.
+        if torch.compiler.is_compiling():
+            return self._clock
+        return int(self._clock)
+
+    @_writes.setter
+    def _writes(self, value):
+        if torch.is_tensor(value) and value is self._clock:
+            return
+        self._clock.fill_(value)
 
     @property
     def position(self):
@@ -216,6 +233,12 @@ class TemporalAttention(nn.Module):
         """
         # One-entry memo: within a token group the query repeats its position
         # for every echo step, and the following write takes the same index.
+        if torch.compiler.is_compiling():
+            # Inside a graph the position may be symbolic, and the compiler
+            # shares the factors on its own; the memo would only add guards.
+            angle = self.inv_freq.to(torch.float64) * pos
+            return (torch.cos(angle).to(dtype).repeat(2),
+                    torch.sin(angle).to(dtype).repeat(2))
         cached = self._rope_memo
         if cached is not None and cached[0] == pos and cached[1] == dtype and cached[2] == device:
             return cached[3], cached[4]
@@ -233,9 +256,13 @@ class TemporalAttention(nn.Module):
     # Read                                                                #
     # ------------------------------------------------------------------ #
 
-    # `attend` and `write` carry @torch._dynamo.disable because torch.compile
-    # miscompiles their autocast-disabled region. Removing either decorator
-    # breaks every compiled run with attention on.
+    # Under autocast, `attend` and `write` step out to `_attend_fp32` and
+    # `_write_fp32`, which carry @torch._dynamo.disable: torch.compile
+    # miscompiles their autocast-disabled region (o_proj fails on
+    # Half != float). Without autocast both are traced like any other code,
+    # so a compiled run fuses them into the echo loop. The inference ring
+    # stays eager too (`_ring_view`, `_write_ring_eager`), since its indices
+    # are integers that change on every write.
 
     def seed_segment(self, segment):
         """
@@ -274,6 +301,17 @@ class TemporalAttention(nn.Module):
         bounds the cache's own entries and not the seeded ones, which are the
         caller's budget to set.
         """
+        if self._ring_k is not None:
+            return self._ring_view()
+        extern = () if self._extern is None else (self._extern,)
+        return extern + self._own_segments(), self._writes
+
+    @torch._dynamo.disable
+    def _ring_view(self):
+        # The inference ring is indexed by a fill count and a cursor that
+        # change on every write; traced, each value would be a new graph.
+        # Kept eager, the graph sees only the segment's shape, which the
+        # compiler makes dynamic after its first change.
         extern = () if self._extern is None else (self._extern,)
         return extern + self._own_segments(), self._writes
 
@@ -321,7 +359,6 @@ class TemporalAttention(nn.Module):
             segments.append(pending)
         return tuple(segments)
 
-    @torch._dynamo.disable
     def attend(self, h, segments, pos):
         """
         Attention contribution for state `h`, shaped `(B, N)`.
@@ -337,6 +374,12 @@ class TemporalAttention(nn.Module):
         """
         if not segments:
             return None
+        if torch.is_autocast_enabled(h.device.type):
+            return self._attend_fp32(h, segments, pos)
+        return self._attend(h.float(), segments, pos)
+
+    @torch._dynamo.disable
+    def _attend_fp32(self, h, segments, pos):
         with torch.amp.autocast(device_type=h.device.type, enabled=False):
             return self._attend(h.float(), segments, pos)
 
@@ -385,12 +428,18 @@ class TemporalAttention(nn.Module):
     # Write                                                               #
     # ------------------------------------------------------------------ #
 
-    @torch._dynamo.disable
     def write(self, h):
         """Append one cache entry built from state `h`, shaped `(B, N)`."""
+        if torch.is_autocast_enabled(h.device.type):
+            self._write_fp32(h)
+        else:
+            self._write(h.float())
+        self._clock.add_(1)
+
+    @torch._dynamo.disable
+    def _write_fp32(self, h):
         with torch.amp.autocast(device_type=h.device.type, enabled=False):
             self._write(h.float())
-        self._writes += 1
 
     def _write(self, h):
         b = h.shape[0]
@@ -405,7 +454,12 @@ class TemporalAttention(nn.Module):
         if torch.is_grad_enabled():
             self._write_segmented(k, v)
         else:
-            self._write_ring(k, v)
+            self._write_ring_eager(k, v)
+
+    @torch._dynamo.disable
+    def _write_ring_eager(self, k, v):
+        # Same reason as `_ring_view`: the cursor is an int that moves.
+        self._write_ring(k, v)
 
     def _write_segmented(self, k, v):
         if self._ring_k is not None:

@@ -495,10 +495,22 @@ class OdyssNet(nn.Module):
             print("OdyssNet: torch.compile not found. Skipping compilation.")
             return self
 
+    @torch._dynamo.disable
+    def _forward_eager(self, x_input, steps, current_state, return_sequence):
+        return type(self).forward(self, x_input, steps, current_state, return_sequence)
+
     def forward(self, x_input, steps=1, current_state=None, return_sequence=True):
         """
         Runs the dynamic system for `steps` timesteps.
         """
+        if (self.attn is not None and torch.compiler.is_compiling()
+                and not torch.is_grad_enabled()):
+            # Without grad, attention keeps its cache in a ring indexed by
+            # integers that move on every write, which a traced graph can
+            # only follow by breaking inside the step loop; Dynamo then gives
+            # up on this whole function, training graphs included. Leaving
+            # here, before the loop, keeps the training graph intact.
+            return self._forward_eager(x_input, steps, current_state, return_sequence)
         if current_state is None:
             batch_sz = x_input.shape[0] if x_input is not None else 1
             if self.state.shape[0] != batch_sz:

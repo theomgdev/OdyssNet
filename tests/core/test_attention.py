@@ -362,12 +362,23 @@ class TestKVCache:
         cached = model.attn._mem_k if model.attn._mem_k is not None else model.attn._pend_k[0]
         assert cached.dtype == torch.float32
 
-    def test_read_and_write_stay_out_of_the_compiled_graph(self):
-        """`torch.compile` miscompiles the fp32 region above, so both methods
-        are hidden from Dynamo. Removing the decorator breaks every compiled
-        run with attention on."""
-        assert getattr(TemporalAttention.attend, "_torchdynamo_disable", False)
-        assert getattr(TemporalAttention.write, "_torchdynamo_disable", False)
+    def test_autocast_paths_and_ring_stay_out_of_the_compiled_graph(self):
+        """`torch.compile` miscompiles the fp32 region above, so the paths
+        taken under autocast are hidden from Dynamo, and so is the inference
+        ring, whose integer cursor would recompile a traced forward on every
+        write. Removing a decorator breaks compiled runs with attention on."""
+        for name in ("_attend_fp32", "_write_fp32", "_ring_view", "_write_ring_eager"):
+            assert getattr(getattr(TemporalAttention, name), "_torchdynamo_disable", False), name
+
+    def test_write_position_is_a_tensor_not_a_module_int(self):
+        """A traced forward must not specialize on how many writes came
+        before, or a carried cache recompiles on every call."""
+        attn = TemporalAttention(16, heads=2, kv_heads=1, head_dim=8, window=4)
+        assert torch.is_tensor(attn._clock)
+        h = torch.randn(1, 16)
+        attn.write(h)
+        attn.write(h)
+        assert attn.position == 2 and isinstance(attn.position, int)
 
     def test_cost_model_reports_bytes(self):
         attn = TemporalAttention(64, heads=4, kv_heads=1, head_dim=16, window=10)
