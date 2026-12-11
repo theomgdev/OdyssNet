@@ -165,7 +165,7 @@ class StateVault(nn.Module):
                 warm_l2 = int(torch.isfinite(l2_scores).sum())
 
         if self.store.l3 is not None and self.store.l3.count:
-            cold = self._recall_cold(keys, k, tag, rows)
+            cold = self._recall_cold(keys, k, tag, rows, states)
             if cold is not None:
                 cold_values, cold_scores = cold
                 parts.append(cold_values)
@@ -204,7 +204,7 @@ class StateVault(nn.Module):
                 (scores, torch.full((rows, pad), float('-inf'), device=device)), 1)
         return values, scores
 
-    def _recall_cold(self, keys, k, tag, rows):
+    def _recall_cold(self, keys, k, tag, rows, states=None):
         """
         L3 rows for a query, searched with this query's own key.
 
@@ -217,7 +217,7 @@ class StateVault(nn.Module):
         search has answered for it in this same recall.
         """
         scores, index_rows, locations, filled = self.index.search_cold(
-            keys, k, tag=tag)
+            keys, k, tag=tag, reuse=states)
         if locations.shape[0] == 0:
             return None
         got = self._drop_resident(scores, index_rows, locations, filled,
@@ -433,7 +433,10 @@ class StateVault(nn.Module):
                                     torch.full_like(best_tier, tier), best_tier)
 
         if self.store.l3 is not None and self.store.l3.count:
-            cold_scores, _r, _loc, _f = self.index.search_cold(keys, 1, tag=tag)
+            # Searched at the recall width and remembered: the next recall is
+            # usually of this very state, and can reuse the ranking.
+            cold_scores, _r, _loc, _f = self.index.search_cold(
+                keys, max(1, self.top_k), tag=tag, remember=states)
             s = cold_scores[:, 0].to(device)
             # A cold match blocks a duplicate write but is not merged in place:
             # pulling the record up to merge it would cost a promotion per

@@ -220,8 +220,11 @@ class ExactCosineIndex:
         self._count = at + rows
 
     def search(self, queries, k, tag=None):
+        return self.search_from(queries, k, 0, tag=tag)
+
+    def search_from(self, queries, k, start, tag=None):
         """
-        Top-k by cosine. Returns `(scores, rows)`, both `(Q, k)`.
+        Top-k by cosine over rows `start:`. Returns `(scores, rows)`, both `(Q, k)`.
 
         `rows` indexes the index's own key order; -1 marks a slot the index
         could not fill. `tag` restricts the search to one label by scoring the
@@ -230,13 +233,14 @@ class ExactCosineIndex:
         mask from numpy on every query.
         """
         q = queries.detach().to(self.device, torch.float32)
-        if self._count == 0:
+        if self._count <= start:
             empty = torch.full((q.shape[0], k), -1, dtype=torch.long,
                                device=self.device)
             return torch.zeros(q.shape[0], k, device=self.device), empty
 
-        allowed = None if tag is None else self.tags == int(tag)
-        top, rows = topk_cosine(q, self.keys, k, allowed)
+        allowed = None if tag is None else self.tags[start:] == int(tag)
+        top, rows = topk_cosine(q, self.keys[start:], k, allowed)
+        rows = rows + start
         take = top.shape[1]
         if take < k:
             pad = k - take
@@ -299,6 +303,10 @@ class StateIndex:
                 f"{store.key_dim}")
         self.backend = backend or ExactCosineIndex(store.key_dim, index_device)
         self._dirty = True
+        # Bumped by every rebuild: rows below a remembered count still address
+        # the same keys only while the generation holds.
+        self._generation = 0
+        self._memo = None
         # Grown incrementally as rows spill, so a commit never makes the next
         # recall pay a full rebuild from disk.
         store._spill_hooks.append(self._on_spill)
@@ -325,6 +333,8 @@ class StateIndex:
             meta = self.store.l3.meta_matrix()
             tags = meta['tag'].astype(np.int64) if meta.size else None
             self.backend.rebuild(keys, locations, tags)
+            self._generation += 1
+            self._memo = None
             self._dirty = False
             return len(self.backend)
 
@@ -340,8 +350,8 @@ class StateIndex:
         unit-norm, so no per-query normalize either.
 
         The matmul covers the slab's occupied prefix rather than all of it.
-        Slots are handed out from the sorted free set, so everything ever
-        written lies below `slab.high` — and scoring a 256 MiB L2's 228k slots
+        Slots are handed out lowest-first, so everything ever written lies
+        below `slab.high` — and scoring a 256 MiB L2's 228k slots
         when a few hundred are live cost 20 ms of a 24 ms recall to rank rows
         that were all invalid anyway.
         """
@@ -365,7 +375,7 @@ class StateIndex:
         """
         return self.search_slab(self.store.l2, queries, k, tag=tag)
 
-    def search_cold(self, queries, k, tag=None):
+    def search_cold(self, queries, k, tag=None, remember=None, reuse=None):
         """
         Top-k over L3. Returns `(scores, rows, locations, filled_mask)`.
 
@@ -373,9 +383,55 @@ class StateIndex:
         concurrent spill appends rows and can reallocate the key matrix, and
         the row indices this returns have to address the matrix they were
         ranked against.
+
+        `remember` and `reuse` let a commit's search serve the next recall of
+        the same state, which is the wrapper's loop: it commits `h_t` and the
+        next call recalls with `model.state`, a detached view of the same
+        storage. `remember=states` keeps this result; `reuse=states` takes it
+        when `states` is that storage at the same version, under the same tag
+        and generation, and searches only the rows appended since — the index
+        is append-only between rebuilds, so the merge is exact.
         """
         with self._lock:
             self.refresh()
-            scores, rows = self.backend.search(queries, k, tag=tag)
+            hit = self._recall_memo(reuse, k, tag)
+            if hit is not None:
+                scores, rows = hit
+            else:
+                scores, rows = self.backend.search(queries, k, tag=tag)
+            if remember is not None and hasattr(self.backend, 'search_from'):
+                self._memo = dict(ref=remember, ptr=remember.data_ptr(),
+                                  shape=remember.shape,
+                                  stride=remember.stride(),
+                                  version=remember._version, tag=tag, k=k,
+                                  generation=self._generation,
+                                  count=len(self.backend),
+                                  queries=queries.detach(),
+                                  scores=scores, rows=rows)
             locations, filled = self.backend.locations(rows)
             return scores, rows, locations, filled
+
+    def _recall_memo(self, states, k, tag):
+        memo = self._memo
+        if (states is None or memo is None or memo['tag'] != tag
+                or memo['k'] < k or memo['generation'] != self._generation
+                or states.data_ptr() != memo['ptr']
+                or states.shape != memo['shape']
+                or states.stride() != memo['stride']
+                or states._version != memo['version']):
+            return None
+        # One use: the next recall is of a different state.
+        self._memo = None
+        scores, rows = memo['scores'][:, :k], memo['rows'][:, :k]
+        if len(self.backend) > memo['count']:
+            new_s, new_r = self.backend.search_from(memo['queries'], k,
+                                                    memo['count'], tag=tag)
+            # Unfilled slots carry score 0 and row -1; rank them last.
+            both_s = torch.cat((scores.masked_fill(rows < 0, float('-inf')),
+                                new_s.masked_fill(new_r < 0, float('-inf'))), 1)
+            both_r = torch.cat((rows, new_r), 1)
+            scores, at = torch.topk(both_s, k, dim=-1)
+            rows = torch.gather(both_r, 1, at)
+            rows = rows.masked_fill(torch.isinf(scores), -1)
+            scores = scores.masked_fill(torch.isinf(scores), 0.0)
+        return scores, rows

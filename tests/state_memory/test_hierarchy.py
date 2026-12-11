@@ -103,6 +103,48 @@ class TestDirtyMergesReachDisk:
         reopened.close()
 
 
+class TestCommitSearchServesTheNextRecall:
+    """
+    The wrapper commits `h_t` and next recalls `model.state`, a detached view
+    of the same storage; the commit's cold search is reused for that recall,
+    with rows spilled in between searched and merged.
+    """
+
+    def _vault(self, root):
+        # Every commit writes, so a batch wider than L1 + L2 spills.
+        vault = StateVault(dim=DIM, root=str(root), top_k=4,
+                           write_threshold=0.0, merge_threshold=0.0,
+                           budget=TierBudget(dim=DIM, l1_slots=4, l2_slots=4))
+        vault.commit(states(64, seed=40))
+        vault.flush()
+        return vault
+
+    def test_the_reused_answer_equals_a_fresh_one(self, tmp_path):
+        answers = []
+        for reuse in (False, True):
+            vault = self._vault(tmp_path / str(reuse))
+            h = states(20, seed=41)
+            vault.commit(h)
+            # The commit's own insert spilled rows after its search.
+            assert len(vault.index.backend) > vault.index._memo['count']
+            view = h.detach()
+            if not reuse:
+                vault.index._memo = None
+            answers.append(vault.recall(view))
+            assert vault.index._memo is None
+            vault.close()
+        (v0, s0), (v1, s1) = answers
+        assert torch.equal(s0, s1) and torch.equal(v0, v1)
+
+    def test_an_in_place_change_invalidates_it(self, tmp_path):
+        vault = self._vault(tmp_path)
+        h = states(2, seed=42)
+        vault.commit(h)
+        h.mul_(-1.0)
+        assert vault.index._recall_memo(h, 4, None) is None
+        vault.close()
+
+
 class TestOneResidentCopyPerRecord:
     def test_a_promoted_record_is_resident_once_and_recalled_once(self, tmp_path):
         vault = tiny_vault(tmp_path, write_threshold=0.0, merge_threshold=0.0)

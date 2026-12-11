@@ -157,6 +157,14 @@ every key. Measured at batch 64, `key_dim` 32, k 8 on 4 CPU cores: 4.7 ms to 2.7
 at 100k keys, 90 to 25 at 1M, 546 to 87 at 4M, results identical. A GPU keeps
 one matmul and one `topk`.
 
+**A commit's cold search serves the next recall.** The wrapper commits `h_t`
+and its next call recalls with `model.state`, which is `h_t.detach()`: the same
+storage, so the same key. Commit searches at the recall width and remembers the
+result; the recall takes it when its state is that storage at the same version,
+tag and index generation, and scores only the rows spilled since. The index is
+append-only between rebuilds, so the merge is exact, and any in-place change to
+the state or rebuild of the index drops the memo.
+
 Three properties of the search are load-bearing. **Spills are incremental**: a
 row reaching L3 is appended to the index through amortized capacity doubling,
 never by a rebuild, because a rebuild-on-commit made interleaved `recall +
