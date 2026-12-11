@@ -69,15 +69,20 @@ def topk_cosine(queries, keys, k, mask=None):
     if keys.device.type != 'cpu' or keys.shape[0] <= 4 * _BLOCK:
         scores = queries @ keys.T
         if mask is not None:
-            scores = scores.masked_fill(~mask.unsqueeze(0), float('-inf'))
+            # In place: the matmul's output is ours, and the out-of-place form
+            # allocates and faults in a second score matrix.
+            scores.masked_fill_(~mask.unsqueeze(0), float('-inf'))
         return torch.topk(scores, k, dim=-1)
     chunk = max(4 * _BLOCK, _CHUNK_ELEMS // max(1, queries.shape[0]))
     tops, cols = [], []
     for start in range(0, keys.shape[0], chunk):
         scores = queries @ keys[start:start + chunk].T
         if mask is not None:
-            scores = scores.masked_fill(~mask[start:start + chunk].unsqueeze(0),
-                                        float('-inf'))
+            # A full slab masks nothing, and asking is a host read of chunk/8
+            # bytes against a pass over the whole (Q, chunk) score block.
+            part = mask[start:start + chunk]
+            if not bool(part.all()):
+                scores.masked_fill_(~part.unsqueeze(0), float('-inf'))
         top, col = _blocked_topk(scores, k)
         tops.append(top)
         cols.append(col + start)
