@@ -182,11 +182,15 @@ class TemporalAttention(nn.Module):
         self._extern = None
         # Absolute write index, shared by both representations. Keys are
         # rotated against it; the query uses the count itself, so a query is
-        # always one position ahead of the newest key. Kept as a host scalar
-        # tensor updated in place rather than as an int: Dynamo specializes
-        # every integer attribute of an nn.Module, so a count that grows
-        # across calls would recompile a traced forward on every call.
-        self._clock = torch.zeros((), dtype=torch.int64)
+        # always one position ahead of the newest key. A traced graph reads a
+        # scalar tensor on the module's device: Dynamo specializes every
+        # integer attribute of an nn.Module, so a growing int would recompile
+        # on every call, and a host tensor would make Inductor emit a C++
+        # kernel for the increment. Eager code reads `_count`, a host mirror,
+        # so it never syncs; None means a traced write moved the clock past it.
+        self._clock = torch.zeros((), dtype=torch.int64,
+                                  device=self.q_proj.weight.device)
+        self._count = 0
 
     def reset(self):
         """Forget everything. Called by `OdyssNet.reset_state()`."""
@@ -202,17 +206,18 @@ class TemporalAttention(nn.Module):
 
     @property
     def _writes(self):
-        # Eager code reads a plain int (a host tensor, so no device sync);
-        # a traced graph reads the tensor and stays generic in the position.
         if torch.compiler.is_compiling():
             return self._clock
-        return int(self._clock)
+        if self._count is None:
+            self._count = int(self._clock)
+        return self._count
 
     @_writes.setter
     def _writes(self, value):
         if torch.is_tensor(value) and value is self._clock:
             return
         self._clock.fill_(value)
+        self._count = None if torch.is_tensor(value) else int(value)
 
     @property
     def position(self):
@@ -426,11 +431,17 @@ class TemporalAttention(nn.Module):
 
     def write(self, h):
         """Append one cache entry built from state `h`, shaped `(B, N)`."""
+        if self._clock.device != h.device:
+            self._clock = self._clock.to(h.device)
         if torch.is_autocast_enabled(h.device.type):
             self._write_fp32(h)
         else:
             self._write(h.float())
         self._clock.add_(1)
+        if torch.compiler.is_compiling():
+            self._count = None
+        elif self._count is not None:
+            self._count += 1
 
     def _write_fp32(self, h):
         with torch.amp.autocast(device_type=h.device.type, enabled=False):
