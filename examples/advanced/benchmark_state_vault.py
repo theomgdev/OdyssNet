@@ -50,7 +50,7 @@ def build_model(device, attn_heads=4):
 
 
 def build_vault(root, model, codec, l1_mib, l2_mib, top_k, device,
-                io_workers=1):
+                io_workers=1, index_device='cpu'):
     return StateVault(
         dim=model.num_neurons,
         root=root,
@@ -62,6 +62,7 @@ def build_vault(root, model, codec, l1_mib, l2_mib, top_k, device,
         codec=codec,
         shard_capacity=8192,
         io_workers=io_workers,
+        index_device=index_device,
         device=device,
     )
 
@@ -269,7 +270,7 @@ def run_smoke(args):
     shutil.rmtree(root, ignore_errors=True)
     model = build_model(device)
     vault = build_vault(root, model, args.codec, 1, 4, 4, device,
-                        args.io_workers)
+                        args.io_workers, args.index_device)
     wrapped = StatefulOdyssWrapper(model, vault)
 
     written, _ = populate(vault, 2048, 64, device, model.num_neurons)
@@ -308,7 +309,7 @@ def run_benchmark(args):
     shutil.rmtree(root, ignore_errors=True)
     model = build_model(device)
     vault = build_vault(root, model, args.codec, args.l1_mib, args.l2_mib,
-                        args.top_k, device, args.io_workers)
+                        args.top_k, device, args.io_workers, args.index_device)
 
     print(f"device={device} neurons={model.num_neurons} codec={args.codec}")
     print(f"{vault.store.budget}")
@@ -362,7 +363,7 @@ def run_benchmark(args):
     vault, (opened, first, warm, same, drift) = measure_cold_start(
         vault, lambda: build_vault(root, model, args.codec, args.l1_mib,
                                    args.l2_mib, args.top_k, device,
-                                   args.io_workers),
+                                   args.io_workers, args.index_device),
         args.batch, device, model.num_neurons)
     print(f"\ncold start: reopened {len(vault.index.backend):,} keys in "
           f"{opened * 1e3:.0f} ms, first recall {first * 1e3:.1f} ms, "
@@ -396,7 +397,7 @@ def run_interleaved(args, device):
     shutil.rmtree(root, ignore_errors=True)
     model = build_model(device)
     vault = build_vault(root, model, args.codec, args.l1_mib, args.l2_mib,
-                        args.top_k, device, args.io_workers)
+                        args.top_k, device, args.io_workers, args.index_device)
     print(f"\ninterleaved recall+commit as L3 grows "
           f"({args.batch} rows/call, top_k={args.top_k}):")
     print(f"  {'L3 states':>12}  {'per call':>10}  {'VRAM':>10}  {'rebuilds':>9}")
@@ -416,8 +417,10 @@ def run_interleaved(args, device):
               f"every key) — the swappable backend\n   is where an ANN breaks "
               f"that term")
         if device.type == 'cuda':
+            home = ('VRAM, growing with it' if args.index_device == 'cuda'
+                    else 'host RAM')
             print(f"  VRAM {rows[0][2]:.1f} -> {rows[-1][2]:.1f} MiB: the cold "
-                  f"index lives in host RAM, outside TierBudget")
+                  f"index lives in {home}, outside TierBudget")
     vault.close()
 
 
@@ -441,6 +444,9 @@ def parse_args(argv=None):
     p.add_argument('--io-workers', type=int, default=1,
                    help='background disk-read threads; 0 keeps reads inline')
     p.add_argument('--root', default=os.path.join('tmp', 'state_vault_bench'))
+    p.add_argument('--index-device', default='cpu',
+                   help="where the cold key matrix lives; 'cuda' trades VRAM "
+                        "outside TierBudget for the search")
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = p.parse_args(argv)
     if args.top_k * args.batch > (args.l2_mib << 20) // (NUM_NEURONS * 4):

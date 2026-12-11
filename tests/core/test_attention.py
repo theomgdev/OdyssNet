@@ -362,12 +362,10 @@ class TestKVCache:
         cached = model.attn._mem_k if model.attn._mem_k is not None else model.attn._pend_k[0]
         assert cached.dtype == torch.float32
 
-    def test_autocast_paths_and_ring_stay_out_of_the_compiled_graph(self):
-        """`torch.compile` miscompiles the fp32 region above, so the paths
-        taken under autocast are hidden from Dynamo, and so is the inference
-        ring, whose integer cursor would recompile a traced forward on every
-        write. Removing a decorator breaks compiled runs with attention on."""
-        for name in ("_attend_fp32", "_write_fp32", "_ring_view", "_write_ring_eager"):
+    def test_ring_stays_out_of_the_compiled_graph(self):
+        """The inference ring's integer cursor would recompile a traced
+        forward on every write, so the ring is hidden from Dynamo."""
+        for name in ("_ring_view", "_write_ring_eager"):
             assert getattr(getattr(TemporalAttention, name), "_torchdynamo_disable", False), name
 
     def test_write_position_is_a_tensor_not_a_module_int(self):

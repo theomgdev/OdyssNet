@@ -256,13 +256,10 @@ class TemporalAttention(nn.Module):
     # Read                                                                #
     # ------------------------------------------------------------------ #
 
-    # Under autocast, `attend` and `write` step out to `_attend_fp32` and
-    # `_write_fp32`, which carry @torch._dynamo.disable: torch.compile
-    # miscompiles their autocast-disabled region (o_proj fails on
-    # Half != float). Without autocast both are traced like any other code,
-    # so a compiled run fuses them into the echo loop. The inference ring
-    # stays eager too (`_ring_view`, `_write_ring_eager`), since its indices
-    # are integers that change on every write.
+    # `attend` and `write` are traced like any other code, so a compiled run
+    # fuses them into the echo loop, autocast or not. The inference ring
+    # stays eager (`_ring_view`, `_write_ring_eager`), since its indices are
+    # integers that change on every write.
 
     def seed_segment(self, segment):
         """
@@ -378,7 +375,6 @@ class TemporalAttention(nn.Module):
             return self._attend_fp32(h, segments, pos)
         return self._attend(h.float(), segments, pos)
 
-    @torch._dynamo.disable
     def _attend_fp32(self, h, segments, pos):
         with torch.amp.autocast(device_type=h.device.type, enabled=False):
             return self._attend(h.float(), segments, pos)
@@ -436,7 +432,6 @@ class TemporalAttention(nn.Module):
             self._write(h.float())
         self._clock.add_(1)
 
-    @torch._dynamo.disable
     def _write_fp32(self, h):
         with torch.amp.autocast(device_type=h.device.type, enabled=False):
             self._write(h.float())
