@@ -36,14 +36,21 @@ def _blocked_topk(scores, k):
     the slow part of a search.
     """
     q, m = scores.shape
-    blocks = -(-m // _BLOCK)
-    pad = blocks * _BLOCK - m
-    if pad:
-        scores = torch.nn.functional.pad(scores, (0, pad), value=float('-inf'))
-    winners = torch.topk(scores.view(q, blocks, _BLOCK).amax(-1),
-                         min(k, blocks), dim=-1).indices
+    blocks = m // _BLOCK
+    body = blocks * _BLOCK
+    scores = scores.contiguous()
+    # A strided view over the whole-block prefix: slicing then reshaping would
+    # copy the score matrix whenever a ragged tail makes the slice
+    # non-contiguous.
+    grid = scores.as_strided((q, blocks, _BLOCK), (m, _BLOCK, 1))
+    winners = torch.topk(grid.amax(-1), min(k, blocks), dim=-1).indices
     cols = (winners.unsqueeze(-1) * _BLOCK
             + torch.arange(_BLOCK, device=scores.device)).reshape(q, -1)
+    if body < m:
+        # A ragged tail joins the candidates whole instead of being padded:
+        # padding copies the entire score matrix to add a few columns.
+        tail = torch.arange(body, m, device=scores.device).expand(q, -1)
+        cols = torch.cat((cols, tail), 1)
     top, at = torch.topk(torch.gather(scores, 1, cols), min(k, cols.shape[1]),
                          dim=-1)
     return top, torch.gather(cols, 1, at)
