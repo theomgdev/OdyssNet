@@ -499,12 +499,19 @@ class OdyssNet(nn.Module):
             return self
 
     @torch._dynamo.disable
-    def _forward_eager(self, x_input, steps, current_state, return_sequence):
-        return type(self).forward(self, x_input, steps, current_state, return_sequence)
+    def _forward_eager(self, x_input, steps, current_state, return_sequence,
+                       x_extra=None):
+        return type(self).forward(self, x_input, steps, current_state,
+                                  return_sequence, x_extra)
 
-    def forward(self, x_input, steps=1, current_state=None, return_sequence=True):
+    def forward(self, x_input, steps=1, current_state=None, return_sequence=True,
+                x_extra=None):
         """
         Runs the dynamic system for `steps` timesteps.
+
+        `x_extra` (vocab mode only), shaped `(B, Seq, len(input_ids))`, is
+        added to each token's embedded vector before input scaling — the
+        channel a knowledge table reads through.
         """
         if (self.attn is not None and torch.compiler.is_compiling()
                 and not torch.is_grad_enabled()):
@@ -513,7 +520,8 @@ class OdyssNet(nn.Module):
             # only follow by breaking inside the step loop; Dynamo then gives
             # up on this whole function, training graphs included. Leaving
             # here, before the loop, keeps the training graph intact.
-            return self._forward_eager(x_input, steps, current_state, return_sequence)
+            return self._forward_eager(x_input, steps, current_state,
+                                       return_sequence, x_extra)
         if current_state is None:
             batch_sz = x_input.shape[0] if x_input is not None else 1
             if self.state.shape[0] != batch_sz:
@@ -730,6 +738,8 @@ class OdyssNet(nn.Module):
 
                         # 3. Map to Network State
                         if vector is not None:
+                            if x_extra is not None:
+                                vector = vector + x_extra[:, seq_idx].to(vector.dtype)
                             vector = self.enc_dec_act(vector)
                             vector = vector * self._get_input_scale(vector.dtype)
                             # Sparse tuple payload: (Flag, Data)

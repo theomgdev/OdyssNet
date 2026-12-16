@@ -1,0 +1,221 @@
+"""
+Knowledge tables: addressing, tier placement, the prefetch pipeline's
+exactness against a serial table, persistence, and the core's knowledge
+channel staying a no-op until a table holds something.
+"""
+
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+
+from odyssnet import ChaosGrad, OdyssNet, OdyssNetTrainer, set_seed
+from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper,
+                                   KnowledgeTable, plan_memory)
+
+CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+DIM = 8
+
+
+def table(tmp_path=None, rows=1000, **kw):
+    root = None if tmp_path is None else str(tmp_path / 'k')
+    kw.setdefault('l1_bytes', 100 * (DIM + 1) * 4)
+    kw.setdefault('l2_bytes', 300 * (DIM + 1) * 4)
+    return KnowledgeTable(rows, DIM, root=root, **kw)
+
+
+def core(n=24, vocab=30):
+    set_seed(0)
+    return OdyssNet(n, input_ids=list(range(6)), output_ids=list(range(6, 12)),
+                    vocab_size=vocab)
+
+
+# -- addressing --------------------------------------------------------------- #
+
+def test_hasher_chunks_address_like_the_whole_sequence():
+    h = ContextHasher(4096, orders=(1, 2, 3), heads=2)
+    x = torch.randint(0, 500, (3, 40))
+    whole = h(x)
+    parts, prefix = [], None
+    for s in range(0, 40, 7):
+        parts.append(h(x[:, s:s + 7], prefix=prefix))
+        prefix = x[:, max(0, s + 7 - h.context):s + 7]
+        if prefix.shape[1] < h.context:
+            prefix = torch.cat((torch.full((3, h.context - prefix.shape[1]), -1), prefix), 1)
+    assert torch.equal(torch.cat(parts, 1), whole)
+    assert whole.shape == (3, 40, h.width) and whole.min() >= 0 and whole.max() < 4096
+    assert torch.equal(ContextHasher.from_config(h.config())(x), whole)
+
+
+def test_hasher_depends_only_on_its_context():
+    h = ContextHasher(1 << 20, orders=(2,), heads=1)
+    a = h(torch.tensor([[5, 1, 2, 9]]))
+    b = h(torch.tensor([[7, 1, 2, 3]]))
+    assert a[0, 2] == b[0, 2]
+    assert a[0, 1] != b[0, 1]
+    assert a[0, 3] != b[0, 3]
+
+
+# -- tiers and pipeline ------------------------------------------------------- #
+
+def test_placement_puts_the_most_counted_rows_in_l1():
+    t = table()
+    counts = torch.zeros(1000)
+    counts[torch.arange(0, 1000, 7)] = torch.arange(143, 0, -1).float()
+    t.place(counts)
+    assert torch.equal(t._l1_ids, torch.arange(0, 700, 7))
+    assert t.l1_rows == 100 and t.l2_rows == 300
+
+
+@pytest.mark.parametrize('io_workers', [0, 1])
+@pytest.mark.parametrize('on_disk', [False, True])
+def test_pipelined_steps_match_a_serial_table(tmp_path, io_workers, on_disk):
+    """Prefetching the next batch before stepping the current one must give
+    exactly what a table with one batch in flight gives."""
+    g = torch.Generator().manual_seed(0)
+    init = torch.randn(1000, DIM, generator=g)
+    a = table(tmp_path if on_disk else None, io_workers=io_workers)
+    b = table(None, io_workers=0, l1_bytes=0, l2_bytes=0)
+    for t in (a, b):
+        t.write(torch.arange(1000), init)
+    a.place(torch.rand(1000, generator=g))
+    addrs = [torch.randint(0, 1000, (4, 6, 2), generator=g) for _ in range(20)]
+    grads = [torch.randn(4, 6, 2, DIM, generator=g) for _ in range(20)]
+
+    nxt = a.prefetch(addrs[0])
+    for i in range(20):
+        cur = a.resolve(nxt)
+        if i + 1 < 20:
+            nxt = a.prefetch(addrs[i + 1])
+        rows = a.assemble(cur)
+        ref = b.resolve(b.prefetch(addrs[i]))
+        ref_rows = b.assemble(ref)
+        assert torch.equal(a.values(cur, rows), b.values(ref, ref_rows))
+        for t, batch, r in ((a, cur, rows), (b, ref, ref_rows)):
+            u = torch.zeros(len(batch.uniq), DIM).index_add_(
+                0, batch.inverse.reshape(-1), grads[i].reshape(-1, DIM))
+            t.step(batch, r, u)
+    a.flush()
+    assert torch.allclose(a.read(torch.arange(1000)), b.read(torch.arange(1000)))
+
+
+def test_accumulate_is_a_count_weighted_mean(tmp_path):
+    t = table(tmp_path)
+    t.accumulate(torch.tensor([3, 3, 5]), torch.tensor([[1.0] * DIM, [3.0] * DIM, [4.0] * DIM]))
+    t.accumulate(torch.tensor([3]), torch.tensor([[8.0] * DIM]))
+    got = t.read(torch.tensor([3, 5]))
+    assert torch.allclose(got[0], torch.full((DIM,), 4.0))
+    assert torch.allclose(got[1], torch.full((DIM,), 4.0))
+    assert t.counts[3] == 3 and t.counts[5] == 1
+
+
+def test_save_open_export_merge(tmp_path):
+    a = table(tmp_path)
+    a.accumulate(torch.arange(10), torch.ones(10, DIM))
+    a.save({'note': 1})
+    a.close()
+    b = KnowledgeTable.open(str(tmp_path / 'k'))
+    assert b.manifest['extra'] == {'note': 1}
+    assert torch.equal(b.read(torch.arange(10)), torch.ones(10, DIM))
+    b.export(str(tmp_path / 'frozen'))
+    f = KnowledgeTable.open(str(tmp_path / 'frozen'))
+    assert not f.trainable and f.dtype == torch.float16
+    assert torch.equal(f.read(torch.arange(3)).float(), torch.ones(3, DIM))
+
+    c = table(None)
+    c.accumulate(torch.arange(5, 15), torch.full((10, DIM), 4.0))
+    b.merge(c)
+    got = b.read(torch.tensor([0, 7, 12]))
+    assert torch.allclose(got[:, 0], torch.tensor([1.0, 2.5, 4.0]))
+
+
+def test_non_finite_gradients_leave_rows_alone():
+    t = table()
+    t.write(torch.arange(4), torch.ones(4, DIM))
+    batch = t.resolve(t.prefetch(torch.arange(4).view(1, 4, 1)))
+    grad = torch.ones(4, DIM)
+    grad[1, 0] = float('inf')
+    t.step(batch, t.assemble(batch), grad)
+    got = t.read(torch.arange(4))
+    assert torch.equal(got[1], torch.ones(DIM))
+    assert (got[0] < 1).all()
+
+
+def test_plan_fills_vram_then_ram_then_disk():
+    hw = {'vram': 10 << 30, 'ram': 32 << 30, 'disk': 1 << 40}
+    p = plan_memory(1 << 27, 63, device='cuda', root='x', hardware=hw,
+                    reserve_vram=2 << 30)
+    assert p.row_bytes == 256
+    assert p.l1_bytes == int((10 << 30) * 0.9) - (2 << 30)
+    assert p.l2_bytes == 16 << 30
+    assert p.l3_rows > 0 and p.l1_rows + p.l2_rows + p.l3_rows == 1 << 27
+    assert 'L3 disk' in str(p)
+
+
+# -- the core's knowledge channel --------------------------------------------- #
+
+def test_empty_table_changes_nothing():
+    base = core()
+    w0 = base.W.detach().clone()
+    model = KnowledgeOdyssWrapper(core(), table(rows=512), ContextHasher(512))
+    assert torch.equal(model.W, w0)
+    x = torch.randint(0, 30, (3, 9))
+    with torch.no_grad():
+        a, _ = base(x, steps=9)
+        model.reset_state(3)
+        b, _ = model(x, steps=9)
+    assert torch.allclose(a, b)
+
+
+def test_streaming_addresses_like_one_call():
+    model = KnowledgeOdyssWrapper(core(), table(rows=512), ContextHasher(512, orders=(2, 3)))
+    x = torch.randint(0, 30, (2, 12))
+    whole = model.hasher(x)
+    model.reset_state(2)
+    parts = [model.addresses(x[:, s:s + 1]) for s in range(12)]
+    assert torch.equal(torch.cat(parts, 1), whole)
+
+
+def test_table_rows_learn_through_the_trainer():
+    t = table(rows=4096, l1_bytes=500 * 36, lr=0.1)
+    model = KnowledgeOdyssWrapper(core(), t, ContextHasher(4096))
+    trainer = OdyssNetTrainer(model, loss_fn=lambda p, y: nn.functional.cross_entropy(
+        p.reshape(-1, 30), y.reshape(-1).long()))
+    data = torch.randint(0, 30, (4, 11))
+    first = None
+    for _ in range(60):
+        loss = trainer.train_batch(data[:, :10], data[:, 1:], thinking_steps=10,
+                                   full_sequence=True)
+        model.knowledge_step()
+        first = loss if first is None else first
+    assert loss < first * 0.6
+    assert t.read(torch.unique(model.hasher(data[:, :10]))).abs().sum() > 0
+
+
+def test_optimizer_groups_include_the_reader():
+    model = KnowledgeOdyssWrapper(core(), table(rows=256), ContextHasher(256))
+    opt = ChaosGrad.from_model(model)
+    params = {id(p) for g in opt.param_groups for p in g['params']}
+    assert id(model.reader.proj.weight) in params
+
+
+@CUDA
+def test_cuda_pipeline_matches_cpu():
+    g = torch.Generator().manual_seed(0)
+    init = torch.randn(1000, DIM, generator=g)
+    a = table(device='cuda')
+    b = table()
+    for t in (a, b):
+        t.write(torch.arange(1000), init)
+        t.place(torch.arange(1000).flip(0).float())
+    for _ in range(10):
+        addr = torch.randint(0, 1000, (2, 5, 2), generator=g)
+        grad = torch.randn(2, 5, 2, DIM, generator=g)
+        for t in (a, b):
+            batch = t.resolve(t.prefetch(addr))
+            rows = t.assemble(batch)
+            u = torch.zeros(len(batch.uniq), DIM, device=rows.device).index_add_(
+                0, batch.inverse.reshape(-1), grad.reshape(-1, DIM).to(rows.device))
+            t.step(batch, rows, u)
+    a.flush()
+    assert torch.allclose(a.read(torch.arange(1000)).cpu(), b.read(torch.arange(1000)), atol=1e-6)

@@ -1,0 +1,591 @@
+"""
+A knowledge table: rows addressed by token context, tiered across VRAM, pinned
+RAM and disk, trained with sparse row updates.
+
+The vault answers "which stored states resemble where the core is"; this
+answers "what is known after reading these tokens". Its addresses come from the
+text alone (`ContextHasher`), so a chunk's rows can be gathered and uploaded
+while the previous chunk computes, and the table can be far larger than VRAM:
+only the rows a chunk touches ever cross the bus.
+
+Placement is by frequency. Context counts are Zipf-shaped, so the hottest rows
+— the ones `place()` puts in L1 — serve most lookups, the next tier serves most
+of the rest, and the disk serves the tail. Each row lives in exactly one tier;
+L3 is the master copy and is stale only for rows resident above it until
+`flush()`.
+
+Training is row-wise Adagrad: one accumulator per row, kept as an extra column
+of the row itself so a gather brings it along. A step updates L1 rows in place
+on the device and writes the rest back through the I/O worker. The worker is a
+single FIFO thread, which orders every write-back before any gather submitted
+after it; the one gather that can race its predecessor's write-back is patched
+on the device from the rows that step produced, so a pipelined lookup returns
+what a serial one would.
+"""
+
+import json
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from .context import ContextHasher
+from .tiers import TransferHandle
+
+_NP = {torch.float32: np.float32, torch.float16: np.float16,
+       torch.bfloat16: np.uint16}
+_NAMES = {torch.float32: 'float32', torch.float16: 'float16',
+          torch.bfloat16: 'bfloat16'}
+
+
+def _empty_host(shape, dtype, pin):
+    return torch.empty(shape, dtype=dtype, pin_memory=pin)
+
+
+class KnowledgeBatch:
+    """The rows one chunk needs, gathered and (on CUDA) already on their way."""
+
+    __slots__ = ('shape', 'uniq', 'inverse', 'hot_pos', 'hot_slot', 'stage_pos',
+                 'stage_in_l2', 'stage_l2', 'stage_l3', 'handle', 'counts',
+                 'after')
+
+    def __init__(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+
+class KnowledgeTable:
+    """
+    `rows x dim` vectors across three tiers.
+
+    Args:
+        rows (int): Addressable rows.
+        dim (int): Width of a row.
+        root (str, optional): Directory for the disk tier. `None` keeps L3 in
+            host RAM, which is the same code path with a smaller ceiling.
+        l1_bytes (int): Device budget. Rows that fit are the hottest ones.
+        l2_bytes (int): Pinned host budget, for the next hottest.
+        dtype: Storage element type. A trainable table stores float32, since
+            row-wise Adagrad's accumulator and small updates need it; a frozen
+            one can be float16 or bfloat16 for twice the rows per byte.
+        trainable (bool): Whether rows take gradient steps.
+        lr (float): Row-wise Adagrad step size.
+        device: Compute device; L1 lives here.
+        io_workers (int): `0` runs every transfer inline.
+    """
+
+    def __init__(self, rows, dim, root=None, l1_bytes=0, l2_bytes=0,
+                 dtype=torch.float32, trainable=True, lr=0.05, device='cpu',
+                 io_workers=1, _mode='w+'):
+        if dtype not in _NP:
+            raise ValueError(f"dtype must be float32, float16 or bfloat16, got {dtype}")
+        if trainable and dtype != torch.float32:
+            raise ValueError("a trainable table stores float32")
+        self.rows, self.dim = int(rows), int(dim)
+        self.dtype, self.trainable, self.lr = dtype, bool(trainable), float(lr)
+        self.width = self.dim + (1 if self.trainable else 0)
+        self.root = root
+        self.device = torch.device(device)
+        self._cuda = self.device.type == 'cuda'
+        self.row_bytes = self.width * torch.empty(0, dtype=dtype).element_size()
+
+        if root is None:
+            self._l3 = torch.zeros(self.rows, self.width, dtype=dtype)
+            self.counts = torch.zeros(self.rows, dtype=torch.float32)
+            self._maps = ()
+        else:
+            os.makedirs(root, exist_ok=True)
+            # A fresh file is sparse: an untouched row costs no disk until it is
+            # written, so a table can be declared far larger than it is filled.
+            vals = np.memmap(os.path.join(root, 'rows.bin'), dtype=_NP[dtype],
+                             mode=_mode, shape=(self.rows, self.width))
+            cnts = np.memmap(os.path.join(root, 'counts.bin'), dtype=np.float32,
+                             mode=_mode, shape=(self.rows,))
+            self._maps = (vals, cnts)
+            self._l3 = torch.from_numpy(vals).view(dtype)
+            self.counts = torch.from_numpy(cnts)
+
+        self._stream = torch.cuda.Stream(device=self.device) if self._cuda else None
+        self._io = ThreadPoolExecutor(1) if io_workers else None
+        # Steps taken so far, and the rows of the last few: a gather submitted
+        # after step `s` was queued sees every write-back up to `s` and is
+        # patched with the rows of the steps after it.
+        self._seq = 0
+        self._recent = []
+        self._order = threading.Lock()
+        self.lookups = torch.zeros(3, dtype=torch.long)
+        self.l1_rows = min(self.rows, int(l1_bytes) // self.row_bytes)
+        self.l2_rows = min(self.rows - self.l1_rows, int(l2_bytes) // self.row_bytes)
+        self._l1_ids = torch.zeros(0, dtype=torch.long)
+        self._l2_ids = torch.zeros(0, dtype=torch.long)
+        self._l1 = torch.zeros(0, self.width, dtype=dtype, device=self.device)
+        self._l2 = torch.zeros(0, self.width, dtype=dtype)
+        self.place()
+
+    # -- placement ---------------------------------------------------------- #
+
+    def place(self, counts=None):
+        """
+        Put the `l1_rows` most counted rows in L1 and the next `l2_rows` in L2.
+
+        `counts` defaults to the table's own, which harvesting and every lookup
+        accumulate. Ties, including an all-zero start, go to the lowest row ids.
+        """
+        self.drain()
+        self._write_resident()
+        counts = self.counts if counts is None else torch.as_tensor(counts).float()
+        take = self.l1_rows + self.l2_rows
+        if take:
+            # Stable order: ties by row id, so placement is reproducible.
+            order = torch.argsort(-counts, stable=True)[:take]
+        else:
+            order = torch.zeros(0, dtype=torch.long)
+        self._l1_ids = order[:self.l1_rows].sort().values
+        self._l2_ids = order[self.l1_rows:take].sort().values
+        self._l1 = self._l3.index_select(0, self._l1_ids).to(self.device)
+        pin = self._cuda
+        self._l2 = _empty_host((len(self._l2_ids), self.width), self.dtype, pin)
+        self._l2.copy_(self._l3.index_select(0, self._l2_ids))
+        self._recent.clear()
+
+    def write(self, ids, values):
+        """
+        Set the values `(n, dim)` of rows `ids` wherever they live, leaving the
+        Adagrad column alone. For loading and harvesting, not for training.
+        """
+        self.drain()
+        ids = torch.as_tensor(ids, dtype=torch.long).cpu()
+        values = values.detach().to('cpu', self.dtype)
+        self._recent.clear()
+        for tier_ids, store in ((self._l1_ids, self._l1), (self._l2_ids, self._l2),
+                                (None, self._l3)):
+            if tier_ids is None:
+                keep = torch.ones(len(ids), dtype=torch.bool)
+                pos = ids
+            else:
+                keep, pos = self._member(tier_ids, ids)
+                pos = pos[keep]
+            if keep.any():
+                store[pos.to(store.device), :self.dim] = values[keep].to(store.device)
+            ids, values = ids[~keep], values[~keep]
+            if not len(ids):
+                break
+
+    def accumulate(self, ids, values):
+        """
+        Fold observations into rows as a running mean weighted by `counts`.
+
+        `ids` `(n,)` may repeat; each occurrence counts once. This is how a
+        teacher's states become rows: every context's row ends as the mean of
+        what the teacher held after reading it.
+        """
+        ids = torch.as_tensor(ids, dtype=torch.long).cpu().reshape(-1)
+        values = values.detach().float().cpu().reshape(len(ids), self.dim)
+        uniq, inv, n = torch.unique(ids, return_inverse=True, return_counts=True)
+        sums = torch.zeros(len(uniq), self.dim).index_add_(0, inv, values)
+        old = self.read(uniq)
+        c = self.counts[uniq].unsqueeze(1)
+        mean = (c * old + sums) / (c + n.unsqueeze(1))
+        self.write(uniq, mean)
+        self.counts.index_add_(0, uniq, n.float())
+
+    def read(self, ids):
+        """Current values `(n, dim)` of rows `ids`, from whichever tier holds them."""
+        batch = self.resolve(self.prefetch(torch.as_tensor(ids).view(-1, 1),
+                                           count=False))
+        return self.values(batch, self.assemble(batch))[:, 0]
+
+    def _write_resident(self):
+        if len(self._l1_ids):
+            self._l3.index_copy_(0, self._l1_ids, self._l1.cpu())
+        if len(self._l2_ids):
+            self._l3.index_copy_(0, self._l2_ids, self._l2)
+
+    # -- lookup ------------------------------------------------------------- #
+
+    def prefetch(self, addresses, count=True):
+        """
+        Start gathering the rows for `addresses` `(..., M)`; returns a
+        `KnowledgeBatch` whose `handle` joins when `assemble` needs it.
+        """
+        addresses = addresses.detach().to('cpu', torch.long)
+        # Under the lock the step count read and the gather's queue position
+        # agree, also when a loader thread prefetches while `step` runs.
+        with self._order:
+            if self._io is None:
+                return self._prepare(addresses, self._seq, count)
+            return _Pending(self._io.submit(self._prepare, addresses, self._seq, count))
+
+    def lookup(self, addresses):
+        """Values `(..., M, dim)` for `addresses`, synchronously."""
+        batch = self.resolve(self.prefetch(addresses))
+        return self.values(batch, self.assemble(batch))
+
+    def resolve(self, batch):
+        return batch.result() if isinstance(batch, _Pending) else batch
+
+    def _prepare(self, addresses, after, count=True):
+        uniq, inverse, occur = torch.unique(addresses.reshape(-1),
+                                            return_inverse=True, return_counts=True)
+        if uniq.numel() and (uniq[0] < 0 or uniq[-1] >= self.rows):
+            raise IndexError(f"address outside [0, {self.rows})")
+        in1, p1 = self._member(self._l1_ids, uniq)
+        in2, p2 = self._member(self._l2_ids, uniq)
+        stage = ~in1
+        stage_pos = stage.nonzero().squeeze(1)
+        m2 = in2[stage]
+        stage_l2 = p2[stage][m2]
+        stage_l3 = uniq[stage][~m2]
+        staged = _empty_host((len(stage_pos), self.width), self.dtype, self._cuda)
+        if len(stage_l2):
+            staged[m2] = self._l2.index_select(0, stage_l2)
+        if len(stage_l3):
+            staged[~m2] = self._l3.index_select(0, stage_l3)
+        if count:
+            self.counts.index_add_(0, uniq, occur.float())
+            self.lookups += torch.stack((in1.sum(), m2.sum(), (~m2).sum()))
+
+        host = {'uniq': uniq, 'inverse': inverse.view(addresses.shape),
+                'hot_pos': in1.nonzero().squeeze(1), 'hot_slot': p1[in1],
+                'stage_pos': stage_pos}
+        if self._cuda:
+            with torch.cuda.stream(self._stream):
+                dev = {k: v.pin_memory().to(self.device, non_blocking=True)
+                       for k, v in host.items()}
+                dev_staged = staged.to(self.device, non_blocking=True)
+                event = torch.cuda.Event()
+                event.record(self._stream)
+            # The pinned sources are held by the handle until the copy lands.
+            handle = TransferHandle(dev_staged, event, (staged, host), None, None)
+        else:
+            dev, handle = host, TransferHandle(staged, None, None, None, None)
+        return KnowledgeBatch(shape=tuple(addresses.shape), handle=handle,
+                              stage_in_l2=m2, stage_l2=stage_l2,
+                              stage_l3=stage_l3, counts=occur, after=after,
+                              **dev)
+
+    @staticmethod
+    def _member(ids, query):
+        if not len(ids):
+            return torch.zeros(len(query), dtype=torch.bool), torch.zeros(
+                len(query), dtype=torch.long)
+        pos = torch.searchsorted(ids, query).clamp_(max=len(ids) - 1)
+        return ids[pos] == query, pos
+
+    def assemble(self, batch):
+        """Rows `(U, width)` for a batch's unique addresses, on the device."""
+        staged = self._patch(batch, batch.handle.wait())
+        rows = torch.empty(len(batch.uniq), self.width, dtype=self.dtype,
+                           device=self.device)
+        rows[batch.hot_pos] = self._l1[batch.hot_slot]
+        rows[batch.stage_pos] = staged
+        return rows
+
+    def _patch(self, batch, staged):
+        """Overwrite staged rows with what steps after the gather produced."""
+        pending = [r for r in self._recent if r[0] > batch.after]
+        if pending and len(pending) == len(self._recent) and \
+                self._recent[0][0] != batch.after + 1:
+            raise RuntimeError("a prefetched batch outlived the step history; "
+                               "assemble batches within a few steps of prefetch")
+        if not pending or not len(batch.stage_pos):
+            return staged
+        want = batch.uniq[batch.stage_pos]
+        for _, ids, rows in pending:
+            pos = torch.searchsorted(ids, want).clamp_(max=len(ids) - 1)
+            hit = (ids[pos] == want).unsqueeze(1)
+            staged = torch.where(hit, rows[pos], staged)
+        return staged
+
+    def values(self, batch, rows):
+        """Per-address values `(..., M, dim)` from assembled `rows`."""
+        return rows[:, :self.dim].float()[batch.inverse]
+
+    # -- training ----------------------------------------------------------- #
+
+    def step(self, batch, rows, grad, grad_scale=1.0):
+        """
+        One row-wise Adagrad step from `grad` `(U, dim)` on `rows`.
+
+        `grad_scale` divides out an AMP loss scale. A row whose gradient is not
+        finite is left untouched rather than poisoning its accumulator.
+        """
+        if not self.trainable:
+            raise RuntimeError("this table is frozen")
+        # Re-read before updating: with gradient accumulation an earlier call's
+        # step may have changed rows this call gathered.
+        rows = rows.clone()
+        rows[batch.hot_pos] = self._l1[batch.hot_slot]
+        rows[batch.stage_pos] = self._patch(batch, rows[batch.stage_pos])
+        g = grad.float() / grad_scale
+        ok = torch.isfinite(g).all(dim=1, keepdim=True)
+        g = torch.where(ok, g, torch.zeros_like(g))
+        acc = rows[:, self.dim:] + (g * g).mean(dim=1, keepdim=True)
+        vals = rows[:, :self.dim] - self.lr * g / (acc.sqrt() + 1e-8)
+        new = torch.cat((vals, acc), dim=1).to(self.dtype)
+
+        if len(batch.hot_slot):
+            self._l1.index_copy_(0, batch.hot_slot, new[batch.hot_pos])
+        out = new[batch.stage_pos]
+        if self._cuda and len(batch.stage_pos):
+            host = _empty_host(out.shape, self.dtype, True)
+            host.copy_(out, non_blocking=True)
+            event = torch.cuda.Event()
+            event.record()
+        else:
+            host, event = out.clone(), None
+        job = (host, event, batch.stage_in_l2, batch.stage_l2, batch.stage_l3)
+        with self._order:
+            self._seq += 1
+            self._recent.append((self._seq, batch.uniq[batch.stage_pos], out))
+            del self._recent[:-16]
+            if not len(batch.stage_pos):
+                return
+            if self._io is None:
+                self._write_back(*job)
+            else:
+                self._io.submit(self._write_back, *job)
+
+    def _write_back(self, host, event, in_l2, l2_slots, l3_rows):
+        if event is not None:
+            event.synchronize()
+        if len(l2_slots):
+            self._l2.index_copy_(0, l2_slots, host[in_l2])
+        if len(l3_rows):
+            self._l3.index_copy_(0, l3_rows, host[~in_l2])
+
+    # -- persistence -------------------------------------------------------- #
+
+    def drain(self):
+        """Wait for every queued transfer."""
+        if self._io is not None:
+            self._io.submit(lambda: None).result()
+
+    def flush(self):
+        """Write resident rows to L3 and sync the disk files."""
+        self.drain()
+        self._write_resident()
+        for m in self._maps:
+            m.flush()
+
+    def save(self, extra=None):
+        """Flush and write `manifest.json`; `extra` carries the caller's config."""
+        if self.root is None:
+            raise ValueError("an in-memory table has no root to save to")
+        self.flush()
+        manifest = {'format': 1, 'rows': self.rows, 'dim': self.dim,
+                    'dtype': _NAMES[self.dtype], 'trainable': self.trainable,
+                    'lr': self.lr, 'extra': extra or {}}
+        tmp = os.path.join(self.root, 'manifest.json.tmp')
+        with open(tmp, 'w') as f:
+            json.dump(manifest, f, indent=1)
+        os.replace(tmp, os.path.join(self.root, 'manifest.json'))
+
+    @classmethod
+    def open(cls, root, device='cpu', l1_bytes=0, l2_bytes=0, lr=None,
+             io_workers=1):
+        """Reopen a saved table in place; its rows are not copied."""
+        with open(os.path.join(root, 'manifest.json')) as f:
+            m = json.load(f)
+        dtype = {v: k for k, v in _NAMES.items()}[m['dtype']]
+        table = cls(m['rows'], m['dim'], root=root, l1_bytes=l1_bytes,
+                    l2_bytes=l2_bytes, dtype=dtype, trainable=m['trainable'],
+                    lr=m['lr'] if lr is None else lr, device=device,
+                    io_workers=io_workers, _mode='r+')
+        table.manifest = m
+        return table
+
+    def export(self, root, dtype=torch.float16, chunk=1 << 16):
+        """
+        A frozen copy at `root` in `dtype`, without the Adagrad column — the
+        inference form, half the bytes of a float32 row or less.
+        """
+        self.flush()
+        out = KnowledgeTable(self.rows, self.dim, root=root, dtype=dtype,
+                             trainable=False, io_workers=0)
+        for s in range(0, self.rows, chunk):
+            out._l3[s:s + chunk] = self._l3[s:s + chunk, :self.dim].to(dtype)
+        out.counts.copy_(self.counts)
+        out.save(getattr(self, 'manifest', {}).get('extra'))
+        return out
+
+    def merge(self, other, chunk=1 << 16):
+        """
+        Fold `other` into this table, row by row, weighted by each side's
+        counts: two tables harvested or trained on different text become one
+        that knows both. Both must share rows, width and — for the result to
+        mean anything — hasher and projection.
+        """
+        if (other.rows, other.dim) != (self.rows, self.dim):
+            raise ValueError("tables differ in rows or dim")
+        self.flush()
+        other.flush()
+        for s in range(0, self.rows, chunk):
+            ca = self.counts[s:s + chunk].unsqueeze(1)
+            cb = other.counts[s:s + chunk].unsqueeze(1)
+            va = self._l3[s:s + chunk, :self.dim].float()
+            vb = other._l3[s:s + chunk, :self.dim].float()
+            tot = ca + cb
+            merged = torch.where(tot > 0, (ca * va + cb * vb) / tot.clamp_min(1e-12), va)
+            self._l3[s:s + chunk, :self.dim] = merged.to(self.dtype)
+            self.counts[s:s + chunk] = tot.squeeze(1)
+        self.place()
+
+    def stats(self):
+        n = self.lookups.clamp_min(1).sum().item()
+        l1, l2, l3 = self.lookups.tolist()
+        return {'l1_rows': self.l1_rows, 'l2_rows': self.l2_rows,
+                'l3_rows': self.rows - self.l1_rows - self.l2_rows,
+                'hit_l1': l1 / n, 'hit_l2': l2 / n, 'hit_l3': l3 / n,
+                'row_bytes': self.row_bytes}
+
+    def close(self):
+        if self._io is not None:
+            self.drain()
+            self._io.shutdown(wait=True)
+            self._io = None
+
+
+class _Pending:
+    __slots__ = ('_fut',)
+
+    def __init__(self, fut):
+        self._fut = fut
+
+    def result(self):
+        return self._fut.result()
+
+
+class KnowledgeReader(nn.Module):
+    """
+    The `M` rows of a token, concatenated, projected onto the core's inputs.
+
+    A zero row reads as zero input, so a fresh table changes nothing and the
+    core at a given seed is the core without a table; the projection is built
+    under a forked RNG for the same reason.
+    """
+
+    def __init__(self, heads, dim, out_dim, device='cpu'):
+        super().__init__()
+        devices = [torch.device(device)] if torch.device(device).type == 'cuda' else []
+        with torch.random.fork_rng(devices=devices):
+            self.proj = nn.Linear(heads * dim, out_dim, bias=False, device=device)
+
+    def forward(self, values):
+        return self.proj(values.flatten(-2))
+
+
+class KnowledgeOdyssWrapper(nn.Module):
+    """
+    A vocab-mode OdyssNet that reads a knowledge table at every token.
+
+        table = KnowledgeTable(rows=1 << 22, dim=64, root='know/', device=dev)
+        model = KnowledgeOdyssWrapper(core, table, ContextHasher(table.rows))
+        logits, h = model(tokens, steps=T)   # lookup, read, step
+        trainer.train_batch(...); model.knowledge_step()
+
+    Without `knowledge=`, a call hashes its own tokens against the tail of the
+    previous call, so chunked streaming and one-token generation address the
+    same rows a whole sequence would. A pipeline that knows its next chunk
+    passes `knowledge=table.prefetch(hasher(next_tokens, prefix))` instead and
+    the gather overlaps the current step.
+
+    `token_map` turns the core's token ids into the ids the table was
+    addressed by — `VocabMap.to_teacher` for a distilled student, whose table
+    is keyed on the teacher's vocabulary so that it outlives any one student.
+
+    Table rows are not parameters: the optimizer never sees them.
+    `knowledge_step()` applies their gradients after each backward.
+    """
+
+    _PROXIED = ('num_neurons', 'input_ids', 'output_ids', 'vocab_size',
+                'pulse_mode', 'attn', 'hebb_type', 'get_num_params',
+                'regenerate_weak_weights', 'W', 'embed', 'output_decoder')
+
+    def __init__(self, model, table, hasher, reader=None, token_map=None):
+        super().__init__()
+        if model.vocab_size is None:
+            raise ValueError("the knowledge channel needs a vocab-mode core")
+        if hasher.rows != table.rows:
+            raise ValueError(f"hasher addresses {hasher.rows} rows, table has {table.rows}")
+        self.model = model
+        self.table = table
+        self.hasher = hasher
+        self.reader = reader if reader is not None else KnowledgeReader(
+            hasher.width, table.dim, len(model.input_ids), device=model.device)
+        self.token_map = token_map
+        self._tail = None
+        self._pending = []
+        self._queued = None
+
+    def __getattr__(self, name):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            if name in type(self)._PROXIED:
+                return getattr(super().__getattr__('model'), name)
+            raise
+
+    @property
+    def state(self):
+        return self.model.state
+
+    @property
+    def device(self):
+        return self.model.device
+
+    def forward(self, x_input, steps=1, current_state=None, return_sequence=True,
+                knowledge=None):
+        if knowledge is None:
+            knowledge, self._queued = self._queued, None
+        if knowledge is None:
+            knowledge = self.table.prefetch(self.addresses(x_input))
+        batch = self.table.resolve(knowledge)
+        rows = self.table.assemble(batch)
+        vals = rows[:, :self.table.dim].float()
+        if self.training and self.table.trainable and torch.is_grad_enabled():
+            vals.requires_grad_(True)
+            self._pending.append((batch, rows, vals))
+        extra = self.reader(vals[batch.inverse])
+        return self.model(x_input, steps=steps, current_state=current_state,
+                          return_sequence=return_sequence, x_extra=extra)
+
+    def queue(self, knowledge):
+        """Hand the next call its prefetched rows, for callers that cannot pass
+        `knowledge=` (such as `OdyssNetTrainer.train_batch`)."""
+        self._queued = knowledge
+
+    def addresses(self, tokens):
+        """Hash `tokens` against the previous call's tail and advance it."""
+        tokens = tokens.detach().to('cpu', torch.long)
+        if self.token_map is not None:
+            tokens = self.token_map(tokens)
+        c = self.hasher.context
+        if self._tail is None or self._tail.shape[0] != tokens.shape[0]:
+            self._tail = torch.full((tokens.shape[0], c), -1, dtype=torch.long)
+        addr = self.hasher(tokens, prefix=self._tail)
+        if c:
+            self._tail = torch.cat((self._tail, tokens), dim=1)[:, -c:]
+        return addr
+
+    def knowledge_step(self, grad_scale=1.0):
+        """Apply the table gradients of every call since the last step."""
+        for batch, rows, vals in self._pending:
+            if vals.grad is not None:
+                self.table.step(batch, rows, vals.grad, grad_scale)
+        self._pending.clear()
+
+    def reset_state(self, batch_size=1):
+        self.model.reset_state(batch_size)
+        self._tail = None
+
+    def reset_rows(self, mask):
+        self.model.reset_rows(mask)
+        if self._tail is not None:
+            self._tail[torch.as_tensor(mask).cpu().bool()] = -1
+
+    def detach_state(self):
+        self.model.detach_state()

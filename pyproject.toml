@@ -42,8 +42,12 @@ llm = [
     "pandas",
     "requests",
 ]
+distill = [
+    "transformers",
+    "psutil",
+]
 all = [
-    "odyssnet[dev,llm]",
+    "odyssnet[dev,llm,distill]",
 ]
 
 [tool.setuptools.packages.find]
