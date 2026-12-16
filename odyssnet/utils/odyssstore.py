@@ -14,7 +14,7 @@ def save_checkpoint(model, optimizer, epoch, loss, path, extra_data=None, traine
     
     Args:
         model: The OdyssNet model instance.
-        optimizer: The optimizer instance.
+        optimizer: The optimizer instance, or None to save the weights only.
         epoch (int): Current epoch number.
         loss (float): Current loss value.
         path (str): File path to save the checkpoint.
@@ -24,9 +24,10 @@ def save_checkpoint(model, optimizer, epoch, loss, path, extra_data=None, traine
     checkpoint = {
         'epoch': epoch,
         'model_state_dict': model.state_dict(),
-        'optimizer_state_dict': optimizer.state_dict(),
         'loss': loss,
     }
+    if optimizer is not None:
+        checkpoint['optimizer_state_dict'] = optimizer.state_dict()
 
     if trainer_state is not None:
         checkpoint['trainer_state_dict'] = trainer_state
@@ -247,15 +248,17 @@ def get_checkpoint_info(path, device='cpu'):
         # Index tables and the Hebbian carry are buffers, not parameters.
         total_params = sum(
             t.numel() for key, t in checkpoint['model_state_dict'].items()
-            if key not in ('input_pos', 'output_pos') and '_hebb_state_' not in key
+            if key.rsplit('.', 1)[-1] not in ('input_pos', 'output_pos') and '_hebb_state_' not in key
         )
-        if 'W' in checkpoint['model_state_dict']:
-            total_params -= checkpoint['model_state_dict']['W'].shape[0]
-            
+        # The core's W sits at 'W', or at 'model.W' inside a wrapper.
+        w_key = next((k for k in ('W', 'model.W') if k in checkpoint['model_state_dict']), None)
+        if w_key is not None:
+            total_params -= checkpoint['model_state_dict'][w_key].shape[0]
+
         info['total_params'] = total_params
-        
+
         # Infer num_neurons from W shape
-        if 'W' in checkpoint['model_state_dict']:
-            info['num_neurons'] = checkpoint['model_state_dict']['W'].shape[0]
+        if w_key is not None:
+            info['num_neurons'] = checkpoint['model_state_dict'][w_key].shape[0]
     
     return info

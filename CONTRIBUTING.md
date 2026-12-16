@@ -31,6 +31,7 @@ pytest tests/ # but not recommended as it will not see your env setup
 ```
 odyssnet/              # Library source code
   core/network.py      # OdyssNet model
+  core/attention.py    # TemporalAttention
   training/trainer.py  # OdyssNetTrainer
   training/chaos_optimizer.py  # ChaosGrad zero-config optimizer
   utils/               # Data, checkpointing, neurogenesis, history

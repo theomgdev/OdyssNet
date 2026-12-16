@@ -176,3 +176,14 @@ def test_generate_skips_the_unknown_id_and_restores_mode(tmp_path):
     assert d.generate(toks[:4].tolist(), length=3, temperature=0, allow_unknown=True) == [-1] * 3
     with pytest.raises(ValueError):
         d.generate([], length=3)
+
+
+def test_evaluate_without_held_out_chunks_raises(tmp_path):
+    toks, teacher, _ = world(2000)
+    cache, _ = run_teacher(teacher, toks, str(tmp_path / 'c'), k=4, window=200, log_every=0)
+    set_seed(0)
+    student = OdyssNet(24, input_ids=list(range(6)), output_ids=list(range(6, 12)),
+                       vocab_size=V)
+    d = Distiller(student, cache, seq_len=16, batch_size=4, eval_tokens=10, log=None)
+    with pytest.raises(ValueError):
+        d.evaluate()

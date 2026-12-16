@@ -342,9 +342,10 @@ Runs a single custom training step. Useful for custom loops (RL, Generative, etc
 *   `mask` (Tensor, optional): A binary or weighted mask `(Batch, Steps, Out)` to ignore specific steps or outputs during loss calculation. Useful for tasks with "thinking delays" or variable-length sequences.
 *   `output_transform` (Callable, optional): A function to transform the predicted outputs before loss calculation. Useful for reshaping logits (e.g., flatten for CrossEntropy) or applying custom activations.
 *   A step whose gradient norm is not finite is skipped with a `RuntimeWarning`: weights and optimizer state are left as they were.
+*   A `KnowledgeOdyssWrapper` model also gets its table rows stepped after the backward, with the AMP loss scale divided out (`trainer.loss_scale` holds the scale used).
 
 #### `trainer.predict(input_features, thinking_steps, full_sequence=False)`
-Runs inference in evaluation mode. Takes the same inputs as `train_batch`, integer index tensors included.
+Runs inference in evaluation mode from a reset state and puts the model back in the mode it was in. Takes the same inputs as `train_batch`, integer index tensors included.
 *   `full_sequence` (bool): If `True`, returns outputs for all time steps `(Batch, Steps, Out)`.
 
 #### `trainer.regenerate_synapses(threshold=0.01)`
@@ -626,13 +627,13 @@ d.train(seconds=2 * 3600, eval_every=1000, checkpoint='run/')
 |---|---|
 | `ContextHasher` | `(B, T)` tokens -> `(B, T, M)` addresses; chunked calls with a prefix match one whole call |
 | `KnowledgeTable` | rows over L1 VRAM / L2 pinned RAM / L3 memmap; `prefetch`, `assemble`, row-wise Adagrad `step`, `accumulate`, `place`, `save`/`open`, `export` (fp16, frozen), `merge` (count-weighted) |
-| `KnowledgeOdyssWrapper` | core + table + reader; `knowledge_step()` after each backward, `queue()` for a prefetched batch |
+| `KnowledgeOdyssWrapper` | core + table + reader; `train_batch` steps the rows a batch read (custom loops call `knowledge_step(grad_scale)`), `queue()` for a prefetched batch |
 | `plan_memory` | splits a table across this machine's free VRAM, RAM and disk |
 | `HFTeacher`, `FunctionTeacher` | `(tokens, k) -> (top-k ids, top-k log p, hidden)` |
 | `run_teacher` | the teacher pass: `TeacherCache` + harvest through `KnowledgeProjector` |
 | `VocabMap` | teacher ids -> a student vocabulary of the most frequent ids + one unknown |
 | `SparseKDLoss` | cross-entropy to the renormalised top-k, plus an optional hard-label weight |
-| `Distiller` | stream readers, prefetching loader, `train`, `evaluate` (KL, PPL, agreement), `generate`, `save`/`load` |
+| `Distiller` | stream readers, prefetching loader, `train`, `evaluate` (KL, PPL, agreement), `generate` (never samples the unknown id unless `allow_unknown`), `save`/`load` |
 
 Measured on CPU with `examples/advanced/convergence_knowledge_transfer.py`: a
 student trained on facts about half of 400 subjects recalls **79.5%** of the
@@ -656,7 +657,9 @@ are scored, every sequence starts from a cold state, and training runs through
 ```python
 from odyssnet.align import SFTTrainer, DPOTrainer, GRPOTrainer, TeacherReward
 
-SFTTrainer(model, [(prompt, answer), ...], think_gap=1).train(2000)
+sft = SFTTrainer(model, [(prompt, answer), ...], think_gap=1, eval_examples=held_out)
+sft.train(2000); print(sft.evaluate())        # nll, ppl, acc on held-out answers
+sft.save('aligned_sft.pt')                    # every trainer: weights, plus a trained table
 dpo = DPOTrainer(model, [(prompt, chosen, rejected), ...], beta=0.1,
                  think_gap=1, eval_pairs=held_out)
 dpo.train(500); print(dpo.evaluate())        # pref_acc, margin, likelier
@@ -667,7 +670,7 @@ reward_fn = TeacherReward(HFTeacher('Qwen/Qwen3.5-0.8B'), vocab)   # the teacher
 
 | piece | what it does |
 |---|---|
-| `SFTTrainer` / `SFTLoss` | answer-token NLL; the usual first stage |
+| `SFTTrainer` / `SFTLoss` | answer-token NLL; the usual first stage; `evaluate()` gives held-out NLL, perplexity and top-1 accuracy |
 | `DPOTrainer` / `DPOLoss` | Direct Preference Optimization (`kind='sigmoid'`) or IPO (`'ipo'`); reference log-probs scored once up front, so one model in memory; `sft_weight` (trainer default 1.0) adds the chosen answer's NLL |
 | `GRPOTrainer` / `GRPOLoss` | `group` sampled answers per prompt, advantage = reward against the group mean; KL to a frozen copy of the starting model weighted by `beta` |
 | `TeacherReward` | a distillation teacher's mean log-probability of the answer, as the reward |
@@ -685,9 +688,15 @@ base model that copies or reverses `? a b c` about equally (46.9% / 46.6%) is
 told that reversing is better on 700 prompts; on 200 prompts never seen in any
 stage it reverses **93.4%** after DPO and **94.1%** after GRPO, while pure DPO
 (`sft_weight=0`) produces neither answer 96.2% of the time.
-`experiment_distill.py --mode dpo|grpo` runs both on a distilled student, from
-a preference dataset (`--pairs`, e.g. `trl-lib/ultrafeedback_binarized`) or with
-the teacher as the judge.
+`experiment_distill.py --mode sft|dpo|grpo` runs the three stages on a distilled
+student: SFT from prompt/completion rows or chat transcripts (`--sft-data`,
+e.g. `HuggingFaceH4/ultrachat_200k`), DPO from a preference dataset (`--pairs`,
+e.g. `trl-lib/ultrafeedback_binarized`), GRPO with the teacher as the judge.
+SFT and DPO share one chat layout, plain `role: content` lines in the words the
+student was distilled on (`--chat-template` uses the teacher's template instead).
+
+Empty example, pair or prompt lists, a GRPO prompt without tokens and a GRPO
+`group` below 2 raise `ValueError` rather than looping or learning nothing.
 
 ---
 

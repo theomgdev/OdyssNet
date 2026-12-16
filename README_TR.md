@@ -2,9 +2,12 @@
 
 **OdyssNet, Zaman'ın nihai Gizli Katman olduğunun kanıtıdır.**
 
-[![CI](https://github.com/theomgdev/odyssnet/actions/workflows/ci.yml/badge.svg)](https://github.com/theomgdev/odyssnet/actions)
+[English](README.md) | **Türkçe**
+
+[![CI](https://github.com/theomgdev/OdyssNet/actions/workflows/ci.yml/badge.svg)](https://github.com/theomgdev/OdyssNet/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![follows Keel](https://img.shields.io/badge/follows-Keel-1f6feb)](https://github.com/theomgdev/keel)
 
 Geleneksel Derin Öğrenme, karmaşıklığı çözmek için **Uzamsal Derinliğe** (üst üste yığılan katmanlar) dayanır. OdyssNet bu ortodoksiyi reddeder: **Zamansal Derinlik** (zaman içinde evrimleşen kaos) çok daha verimli bir alternatiftir.
 
@@ -43,7 +46,7 @@ OdyssNet verimliliğini **Uzay-Zaman Takası** (Space-Time Trade-off) ile sağla
 *   **Heterojen Sinaptik Plastisitesi:** İsteğe bağlı çevrimiçi Hebbian öğrenmesi (`hebb_type='temporal'|'spatial'|'both'`, `hebb_res='neuron'|'global'`): ağ korelasyonları *örnek başına* biriktirir ve global veya nöron başına çözünürlükte tamamen türevlenebilir logit parametreleri (`t_hebb_factor`, `s_hebb_decay`, vb.) aracılığıyla *ne kadar hızlı öğreneceğini* öğrenir. Plastik katkı sıfırdan başlayan öğrenilebilir bir kazançla ölçeklenir; yani plastisiteyi açmak, eğitim aksine karar verene dek hiçbir şeyi değiştirmez; bu da `hebb_type`'ı tam bir kontrol hâline getirir. İz, bir matris olarak değil kendisini oluşturan yazımlar olarak tutulur; maliyeti `adım x batch x N`'dir ve matris hiç kurulmaz. Ablasyonunu yapın: ölçümlerde ardışık görevlerde kazandırıyor, attention'ın zaten kapladığı yerde kaybettiriyor.
 *   **Bedenler Arası Kolektif Bellek:** Kalıcı Hebbian tamponu, canlı izlerin batch ortalamasını tutar ve bir sonraki çağrıda her satıra geri verir; yani bir batch *koloni* olarak koşulabilir: özel girdi ve çıktıları olan bağımsız bedenler, çekirdeğin üzerinde duran tek bir ortak bellek. Bir bedenin çalışma anında öğrendiğini (gradyan yok, ağırlık güncellemesi yok) diğer bütün bedenler okuyabilir; sonradan inşa edilmiş bir beden dahil. `convergence_hive_mind.py` içinde ölçülüyor.
 *   **Bilgi Tabloları ve Damıtma:** Çekirdek akıl yürütür, tablo bilir. Her token, son birkaç tokenının hash'iyle adreslenen satırları okur; bir parçanın satırları o parça koşmadan bilindiği için önceki parça hesaplanırken RAM'den ya da diskten akar ve tablo VRAM'i aşabilir. `odyssnet.distill`, bir öğretmen LLM'i (ör. Qwen3.5-0.8B) bir kez koşturur, gizli durumlarını bu satırlara katlar ve öğrenciyi onları okumaya eğitir. Bkz. `docs/KNOWLEDGE.md`.
-*   **Hizalama (SFT, DPO, GRPO):** `odyssnet.align`, önceden eğitilmiş ya da damıtılmış bir çekirdeği tercih çiftlerine veya bir ödüle göre ayarlar; damıtma öğretmeni hakem olarak kullanılabilir. Bilgi tabloları hizalama sırasında dondurulur, böylece davranış değişir, bilgiler değişmez.
+*   **Hizalama (SFT, DPO, GRPO):** `odyssnet.align`, önceden eğitilmiş ya da damıtılmış bir çekirdeği talimat verisiyle, tercih çiftlerine veya bir ödüle göre ayarlar; damıtma öğretmeni hakem olarak kullanılabilir. Bilgi tabloları hizalama sırasında dondurulur, böylece davranış değişir, bilgiler değişmez.
 *   **Transplant ile Beceri Transferi:** Öğrenilmiş zamansal beceriler model boyutları arasında taşınabilir ve yeni görevlerde yeniden kullanılabilir.
 *   **Canlı Dinamikler:** **İrade** (Mandal), **Ritim** (Kronometre) ve **Rezonans** (Sinüs Dalgası) gösterir.
 
@@ -64,7 +67,7 @@ Bu testlerde Giriş Katmanı doğrudan Çıkış Katmanına (ve kendisine) bağl
 | **Mandal** | LSTM Gerekir | **Çekici Havzası** (İrade) | **Sonsuz Tutma** | `convergence_latch.py` |
 | **Kronometre**| Saat Gerekir | **İç Ritim** | **Hata: 0** | `convergence_stopwatch.py` |
 | **Dedektif**| Bellek Gerekir | **Bilişsel Sessizlik** (Akıl Yürütme) | **Mükemmel Tespit**| `convergence_detective_thinking.py` |
-| **Beceri Transferi**| Baştan Eğitim Gerekir | **Toplama -> Çarpma Transplantı** | **3.6x Daha Hızlı** | `convergence_skill_transfer.py` |
+| **Beceri Transferi**| Baştan Eğitim Gerekir | **Toplama -> Çarpma Transplantı** | **1.7x Daha Düşük Son Kayıp** | `convergence_skill_transfer.py` |
 | **Kovan Zihni**| Paylaşmak İçin Baştan Eğitim Gerekir | **Havuzlanmış Plastik İz** (Kolektif Bellek) | **Hiçbir Bedenin Görmediği Bilgide 1.000** (şans 0.125) | `convergence_hive_mind.py` |
 | **Bilgi Aktarımı** | Bilgi Ağırlıklarda Yaşamalı | **Hasat Edilmiş Öğretmen Durumları** (bilgi tablosu) | **Hiç Eğitilmediği Bilgide %79.5** (şans %0.5) | `convergence_knowledge_transfer.py` |
 | **Hizalama** | Ayrı Ödül Modeli + PPO Gerekir | **Aynı Çekirdekte DPO / GRPO** | **Görülmemiş Promptlarda %93-94 Tercih Edilen Davranış** (temel %47) | `convergence_alignment.py` |
@@ -104,15 +107,15 @@ OdyssNet, modüler bir PyTorch kütüphanesi olarak tasarlanmıştır.
 ### Kurulum
 
 ```bash
-# Gelistirme modu (onerilen)
+# Önerilen: geliştirme modunda kurulum
 pip install -e .
 
-# Veya tum bagimliliklari yukleyin
+# Ya da tüm bağımlılıklar (isteğe bağlı LLM/geliştirme ekleri dahil)
 pip install -r requirements.txt
 ```
 
-> **CUDA Notu:** `requirements.txt`, CUDA 11.8 uyumlu PyTorch'a işaret eder. Daha yeni bir GPU'nuz varsa (RTX 4000/5000), PyTorch'u manuel olarak kurmanız gerekebilir:
-> `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121`
+> **CUDA Notu:** `requirements.txt`, CUDA 11.8 uyumlu PyTorch'a işaret eder. Daha yeni bir GPU daha yeni bir derleme ister ve elle kurulur (RTX 5000 serisi: CUDA 12.8 veya üstü):
+> `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128`
 
 ### Hızlı Başlangıç
 
@@ -386,8 +389,8 @@ OdyssNet'in görme yeteneğini dört koşulda test ettik: tam ölçek, sürekli 
     *   **Strateji:** 5 ısınma adımı + 16 çıkış adımı = toplam 21 düşünme adımı.
     *   **Parçalar:** 16 parça (7×7 her biri) 28×28 ızgarada döşenmiş.
     *   **Toplam Parametre:** **728** (484 parametrelik çekirdek ve 4 temporal attention başlığı).
-    *   **Sıkıştırma:** 10×784 = 7,840 değer vs. 728 parametre = **≈%90.71 Nöral Sıkıştırma**.
-*   **Sonuç:** Eğitim sırasında tüm MNIST rakamlarının mükemmel görsel rekonstruksiyonu.
+    *   **Sıkıştırma:** 10×784 = 7,840 değer vs. 728 parametre = **≈%90.71 Nöral Sıkıştırma** (parametreler taban çizgisinin ≈%9.29'u).
+*   **Sonuç:** On rakamın hepsi okunaklı biçimde yeniden üretiliyor; 100 epoch sonunda son kayıp **0.6522**.
     <details>
     <summary>Üretilmiş Görselleri Gör (Eğitim İlerleme)</summary>
 

@@ -47,13 +47,10 @@ class _Tuner:
             self.model.table.trainable = was
 
     def _fit(self, x, target):
-        scaler = getattr(self.trainer, 'scaler', None)
-        scale = scaler.get_scale() if scaler is not None and scaler.is_enabled() else 1.0
+        # train_batch also steps a trainable table, with its own loss scale.
         loss = self.trainer.train_batch(
             x, target, thinking_steps=x.shape[1] * (self.think_gap + 1),
             full_sequence=True, keep_state=False)
-        if self.knowledge:
-            self.model.knowledge_step(grad_scale=scale)
         self.step += 1
         return loss
 
@@ -253,6 +250,8 @@ class GRPOTrainer(_Tuner):
         super().__init__(model, GRPOLoss(beta), trainer, lr, think_gap,
                          prompts_per_step, train_table, pad_id, seed, log)
         self.prompts = _require((list(p) for p in prompts), 'prompts')
+        if any(not p for p in self.prompts):
+            raise ValueError("every GRPO prompt needs at least one token")
         if int(group) < 2:
             raise ValueError("group needs at least 2 answers: the group mean is the baseline")
         self.reward_fn = reward_fn

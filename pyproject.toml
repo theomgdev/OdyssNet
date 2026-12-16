@@ -30,6 +30,12 @@ dependencies = [
     "matplotlib",
 ]
 
+[project.urls]
+Homepage = "https://github.com/theomgdev/OdyssNet"
+Repository = "https://github.com/theomgdev/OdyssNet"
+Issues = "https://github.com/theomgdev/OdyssNet/issues"
+Changelog = "https://github.com/theomgdev/OdyssNet/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
 dev = [
     "pytest",
@@ -44,6 +50,7 @@ llm = [
 ]
 distill = [
     "transformers",
+    "datasets",
     "psutil",
 ]
 all = [

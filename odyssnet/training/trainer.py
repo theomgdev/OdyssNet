@@ -249,8 +249,15 @@ class OdyssNetTrainer:
             if gradient_accumulation_steps > 1:
                 loss = loss / gradient_accumulation_steps
 
-        # Backward
+        # Backward. The scale is read first: `update()` below may change it,
+        # and the knowledge rows' gradients carry the one used here.
+        knowledge_step = getattr(self.model, 'knowledge_step', None)
+        if knowledge_step is not None:
+            self.loss_scale = self.scaler.get_scale() if self.scaler.is_enabled() else 1.0
         self.scaler.scale(loss).backward()
+        if knowledge_step is not None:
+            # Table rows are not parameters; they take their own row-wise step.
+            knowledge_step(grad_scale=self.loss_scale)
 
         # Step optimizer only if accumulation cycle is complete
         step_now = True
@@ -366,20 +373,24 @@ class OdyssNetTrainer:
 
     def predict(self, input_features, thinking_steps, full_sequence=False):
         """
-        Runs inference.
+        Runs inference from a reset state, in eval mode; the model's mode is
+        restored afterwards.
         """
+        was = self.model.training
         self.model.eval()
-        with torch.no_grad():
-            x_input, batch_size = self._prepare_inputs(input_features)
-            self.model.reset_state(batch_size)
-            all_states, final_state = self.model(x_input, steps=thinking_steps, return_sequence=full_sequence)
-            return self._extract_outputs(all_states, final_state, full_sequence)
+        try:
+            with torch.no_grad():
+                x_input, batch_size = self._prepare_inputs(input_features)
+                self.model.reset_state(batch_size)
+                all_states, final_state = self.model(x_input, steps=thinking_steps, return_sequence=full_sequence)
+                return self._extract_outputs(all_states, final_state, full_sequence)
+        finally:
+            self.model.train(was)
 
     def evaluate(self, input_features, target_values, thinking_steps):
         """
-        Evaluates the model on a dataset.
+        Evaluates the model on a dataset with `loss_fn`; see `predict`.
         """
-        self.model.eval()
         with torch.no_grad():
             preds = self.predict(input_features, thinking_steps)
             target_values = to_tensor(target_values, self.device)

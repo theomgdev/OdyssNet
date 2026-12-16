@@ -203,7 +203,6 @@ class Distiller:
             raise ValueError("give steps or seconds")
         self._start()
         t0, done, keep, run = time.time(), 0, False, []
-        scaler = getattr(self.trainer, 'scaler', None)
         try:
             while (steps is None or done < steps) and \
                     (seconds is None or time.time() - t0 < seconds):
@@ -216,13 +215,10 @@ class Distiller:
                     self.model.reset_rows(hit)
                 if self.knowledge:
                     self.model.queue(b['knowledge'])
-                scaler = getattr(self.trainer, 'scaler', scaler)
-                scale = scaler.get_scale() if scaler is not None and scaler.is_enabled() else 1.0
+                # train_batch also steps the table rows, with its loss scale.
                 loss = self.trainer.train_batch(
                     b['x'], b['target'], thinking_steps=self.steps_per_chunk,
                     full_sequence=True, keep_state=keep)
-                if self.knowledge:
-                    self.model.knowledge_step(grad_scale=scale)
                 keep = True
                 done += 1
                 self.step += 1
@@ -264,6 +260,9 @@ class Distiller:
         chunks = (self.eval_tokens // b - 1) // self.seq_len
         if max_chunks:
             chunks = min(chunks, max_chunks)
+        if chunks < 1:
+            raise ValueError(f"{self.eval_tokens} held-out tokens make no chunk of "
+                             f"{self.seq_len}; raise eval_tokens or use a longer cache")
         was = self.model.training
         self.model.eval()
         self.model.reset_state(b)
@@ -288,7 +287,6 @@ class Distiller:
 
     # -- generation --------------------------------------------------------- #
 
-    @torch.no_grad()
     @torch.no_grad()
     def generate(self, prompt, length=64, temperature=0.8, top_k=40, allow_unknown=False):
         """

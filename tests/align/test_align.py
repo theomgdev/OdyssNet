@@ -61,6 +61,11 @@ def test_sample_stops_after_eos():
         assert len(a) <= 8
 
 
+def test_sample_needs_a_prompt():
+    with pytest.raises(ValueError):
+        sample(core(), [], n=2, max_new=4)
+
+
 def _dpo_target(pairs, ref, pad=0):
     prompts = [p for p, _, _ in pairs]
     x, nxt, mask = pack(prompts + prompts, [c for _, c, _ in pairs] +
@@ -220,6 +225,7 @@ def test_save_writes_a_trained_table_to_its_root(tmp_path):
     lambda m: DPOTrainer(m, [], log=None),
     lambda m: GRPOTrainer(m, [], lambda p, a: 0.0, log=None),
     lambda m: GRPOTrainer(m, [[1, 2]], lambda p, a: 0.0, group=1, log=None),
+    lambda m: GRPOTrainer(m, [[1, 2], []], lambda p, a: 0.0, log=None),
 ])
 def test_empty_or_degenerate_inputs_raise(make):
     with pytest.raises(ValueError):

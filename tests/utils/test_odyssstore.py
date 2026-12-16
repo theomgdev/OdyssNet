@@ -378,3 +378,27 @@ class TestGetCheckpointInfo:
     def test_missing_file_raises(self, tmp_path):
         with pytest.raises(FileNotFoundError):
             get_checkpoint_info(str(tmp_path / "nope.pt"))
+
+
+class TestWeightsOnlyAndWrappers:
+    def test_checkpoint_without_an_optimizer(self, tmp_path):
+        model = _model()
+        path = str(tmp_path / "w.pt")
+        save_checkpoint(model, None, epoch=2, loss=0.1, path=path)
+        assert "optimizer_state_dict" not in torch.load(path)
+        fresh = _model()
+        load_checkpoint(fresh, _optimizer(fresh), path)   # optimizer left as is
+        assert torch.equal(fresh.W, model.W)
+
+    def test_info_reads_a_wrapped_core(self, tmp_path):
+        from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper,
+                                           KnowledgeTable)
+        core = OdyssNet(num_neurons=12, input_ids=[0, 1, 2], output_ids=[9, 10, 11],
+                        vocab_size=20, device="cpu")
+        model = KnowledgeOdyssWrapper(core, KnowledgeTable(64, 4), ContextHasher(64))
+        path = str(tmp_path / "wrap.pt")
+        save_checkpoint(model, None, epoch=0, loss=0.0, path=path)
+        info = get_checkpoint_info(path)
+        reader = sum(p.numel() for p in model.reader.parameters())
+        assert info["num_neurons"] == 12
+        assert info["total_params"] == core.get_num_params() + reader

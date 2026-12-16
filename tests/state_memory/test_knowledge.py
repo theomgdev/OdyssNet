@@ -176,6 +176,27 @@ def test_streaming_addresses_like_one_call():
     assert torch.equal(torch.cat(parts, 1), whole)
 
 
+
+def test_save_keeps_the_manifest_extra(tmp_path):
+    a = table(tmp_path)
+    a.save({'teacher': 'qwen'})
+    a.close()
+    b = KnowledgeTable.open(str(tmp_path / 'k'))
+    b.write(torch.tensor([1]), torch.ones(1, DIM))
+    b.save()                       # no extra: the old one stays
+    b.close()
+    assert KnowledgeTable.open(str(tmp_path / 'k')).manifest['extra'] == {'teacher': 'qwen'}
+
+
+def test_merge_survives_a_later_placement():
+    a = table(None)                # rows 0..99 resident in L1
+    a.accumulate(torch.arange(5), torch.zeros(5, DIM))
+    other = table(None)
+    other.accumulate(torch.arange(5), torch.full((5, DIM), 3.0))
+    a.merge(other)
+    a.place()                      # must not write stale L1 rows back
+    assert torch.allclose(a.read(torch.arange(5)), torch.full((5, DIM), 1.5))
+
 def test_table_rows_learn_through_the_trainer():
     t = table(rows=4096, l1_bytes=500 * 36, lr=0.1)
     model = KnowledgeOdyssWrapper(core(), t, ContextHasher(4096))
@@ -185,11 +206,27 @@ def test_table_rows_learn_through_the_trainer():
     first = None
     for _ in range(60):
         loss = trainer.train_batch(data[:, :10], data[:, 1:], thinking_steps=10,
-                                   full_sequence=True)
-        model.knowledge_step()
+                                   full_sequence=True)   # steps the rows too
         first = loss if first is None else first
     assert loss < first * 0.6
     assert t.read(torch.unique(model.hasher(data[:, :10]))).abs().sum() > 0
+    assert trainer.loss_scale == 1.0 and not model._pending
+
+
+def test_train_batch_divides_the_loss_scale_out_of_row_steps():
+    t = table(rows=256, lr=0.1)
+    model = KnowledgeOdyssWrapper(core(), t, ContextHasher(256))
+    trainer = OdyssNetTrainer(model, loss_fn=lambda p, y: nn.functional.cross_entropy(
+        p.reshape(-1, 30), y.reshape(-1).long()))
+    seen = []
+    step = model.knowledge_step
+    model.knowledge_step = lambda grad_scale=1.0: (seen.append(grad_scale), step(grad_scale))
+    trainer._ensure_scaler()
+    trainer.scaler.get_scale = lambda: 1024.0   # what CUDA AMP reports
+    trainer.scaler.is_enabled = lambda: True
+    data = torch.randint(0, 30, (2, 6))
+    trainer.train_batch(data[:, :5], data[:, 1:], thinking_steps=5, full_sequence=True)
+    assert seen == [1024.0]
 
 
 def test_optimizer_groups_include_the_reader():
@@ -219,3 +256,19 @@ def test_cuda_pipeline_matches_cpu():
             t.step(batch, rows, u)
     a.flush()
     assert torch.allclose(a.read(torch.arange(1000)).cpu(), b.read(torch.arange(1000)), atol=1e-6)
+
+
+def test_expand_grows_the_core_inside_a_wrapper():
+    model = KnowledgeOdyssWrapper(core(), table(rows=256), ContextHasher(256))
+    trainer = OdyssNetTrainer(model, loss_fn=lambda p, y: nn.functional.cross_entropy(
+        p.reshape(-1, 30), y.reshape(-1).long()))
+    data = torch.randint(0, 30, (2, 6))
+    trainer.train_batch(data[:, :5], data[:, 1:], thinking_steps=5, full_sequence=True)
+    reader_state = trainer.optimizer.state[model.reader.proj.weight]
+    trainer.expand(4, verbose=False)
+    assert model.num_neurons == 28 and model.model.W.shape == (28, 28)
+    params = {id(p) for g in trainer.optimizer.param_groups for p in g['params']}
+    assert id(model.reader.proj.weight) in params and id(model.model.W) in params
+    assert trainer.optimizer.state[model.reader.proj.weight] is reader_state
+    loss = trainer.train_batch(data[:, :5], data[:, 1:], thinking_steps=5, full_sequence=True)
+    assert np.isfinite(loss)
