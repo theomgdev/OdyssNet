@@ -4,6 +4,23 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.2.0] — 2026-12-16
+
+### Added
+- **Knowledge tables: `odyssnet.state_memory.KnowledgeTable`, `ContextHasher`, `KnowledgeReader`, `KnowledgeOdyssWrapper`.** The core reasons and a table knows. Each token reads `heads` rows per n-gram order, addressed by a hash of its last few tokens, and a bias-free reader adds them to the token's embedded vector. Because the addresses depend only on tokens, a chunk's rows are known before it runs: `prefetch` gathers them on an I/O worker while the previous chunk computes, and `step` writes the updated rows back on the same FIFO worker, so the table can sit mostly in RAM or on disk. Placement is static by count — the most-read rows in VRAM (L1), the next in pinned RAM (L2), the rest only in the memory-mapped master copy (L3) — and rows train with row-wise Adagrad, the accumulator stored as one more column. A pipelined run is bit-identical to a serial one: a step history of 16 patches any staged row a later step already wrote, and a lock makes the step count and the queue order one atomic unit so a loader thread may prefetch. Tables `save`, `open` read-only, `export` to fp16 and `merge` count-weighted, and they are keyed on teacher ids, so tables from different runs or students combine.
+- **`plan_memory()` / `probe_hardware()` / `measure_peak_vram()`** size L1 and L2 from free VRAM (90%, less the training reserve) and available RAM (half), and print the plan.
+- **`OdyssNet.forward(..., x_extra=None)`** (vocab mode): an additive channel on each token's embedded vector, before the encoder activation. `None` is a strict no-op; the 21 advanced examples' outputs are unchanged.
+- **`odyssnet.distill`** — teacher-to-student distillation in one teacher pass. `run_teacher` runs a teacher (`HFTeacher` for any Hugging Face causal LM, including Qwen3.5; `FunctionTeacher` for anything else) over a token stream once and writes a resumable top-k cache, while folding its PCA-whitened hidden states into the table rows each context addresses. `Distiller` then trains the student from the cache with `SparseKDLoss` (top-k KL, optional hard label) through `OdyssNetTrainer`, with B contiguous streams, a background loader that prefetches table rows, held-out evaluation (KL, NLL, perplexity, top-1 agreement), checkpoints and generation. `VocabMap` maps the teacher's vocabulary to a smaller student vocabulary plus UNK. Install with `pip install -e ".[distill]"`.
+- **`examples/advanced/convergence_knowledge_transfer.py`** — 400 subjects × 8 relations; the student distils only from sentences about subjects 0–199. On held-out subjects 200–399 a 43k-parameter core recalls 0.3%, the same core with a table trained from zero 0.1%, a 5× wider core 0.3%, and **the core with a harvested table 79.5%** (chance 0.5%); on seen subjects the two table arms reach 99.1% and 99.5%. CPU, about 70 s.
+- **`examples/advanced/experiment_distill.py`** — the end-to-end script: `plan`, `teach` (tokenize a text file or a streamed dataset, run the teacher), `train`, `eval`, `gen`, and `smoke`, which runs the whole chain on a tiny random Qwen3.5.
+- **`examples/advanced/benchmark_knowledge.py`** — tier hit rates and how much table I/O a prefetch hides behind a fixed compute time. CPU, 4M × 64 rows on disk, 8,192 Zipf addresses per step: L1/L2/L3 hits 55/16/29%, 11.6 ms of lookup and step alone, 31.5 ms serial against 28.9 ms prefetched with 20 ms of compute.
+- **`docs/KNOWLEDGE.md`** — the design, the tiers, distillation and what is measured and what is not.
+
+### Notes
+- **Distillation uses zero-config ChaosGrad by default.** An early probe at OdyssNet's defaults with `lr=3e-3` learned the facts poorly and the table arms were no better than the core; the LLM configuration from `experiment_llm.py` with `lr=None` is what separates them.
+- **On CPU the prefetch hides 22% of the table's I/O, not all of it.** Most of what remains is the write-back into a freshly created sparse memmap (~4 ms of the ~6 ms step); the GPU figure, with pinned staging and a side stream, is unmeasured.
+- **Not yet run on a GPU:** `HFTeacher` on a real Qwen3.5-0.8B, the CUDA side-stream path, `plan_memory` against real VRAM, `Distiller` under AMP, and `torch.compile` with the wrapper.
+
 ## [4.1.0] — 2026-12-10
 
 ### Added

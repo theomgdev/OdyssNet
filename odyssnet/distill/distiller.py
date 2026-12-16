@@ -1,0 +1,354 @@
+"""
+Training a student from a `TeacherCache`.
+
+The student is a vocab-mode OdyssNet, alone or wrapped in a
+`KnowledgeOdyssWrapper`. Batches are `B` readers walking their own contiguous
+stretch of the corpus, so state carried across chunks (`keep_state`) is always
+state about that row's text, as in `experiment_llm.py`. A loader thread cuts
+the next batch and starts gathering its table rows while the current one
+trains: the rows a chunk needs are known from its tokens alone, so RAM and disk
+reads hide behind compute.
+"""
+
+import json
+import math
+import os
+import queue
+import threading
+import time
+
+import numpy as np
+import torch
+
+from ..state_memory.knowledge import KnowledgeOdyssWrapper
+from ..training.trainer import OdyssNetTrainer
+from .cache import TeacherCache, VocabMap
+from .loss import SparseKDLoss, kd_metrics, pack_targets
+
+
+class CacheStreams:
+    """
+    `batch` readers over cache rows `[lo, hi)`, each on its own shard.
+
+    `next()` returns a dict: `x` (student ids `(B, L)`), `target` (packed,
+    `(B, L, 1 + 2k)`), `hash_tokens` (teacher ids `(B, L)`), `prefix` (the
+    `context` teacher ids before each row, `-1` where none) and `wrapped`.
+    """
+
+    def __init__(self, arrays, vocab, batch, chunk, lo, hi, context=0):
+        self.tokens, self.ids, self.logp = arrays
+        self.vocab, self.batch, self.chunk, self.context = vocab, batch, chunk, context
+        shard = (hi - lo) // batch
+        if shard < chunk + 1:
+            raise ValueError(f"{hi - lo:,} cached tokens cannot feed batch={batch} "
+                             f"at seq_len={chunk}")
+        self.starts = lo + np.arange(batch, dtype=np.int64) * shard
+        self.limits = self.starts + shard
+        self.pos = self.starts.copy()
+
+    def next(self):
+        wrapped = False
+        L, c = self.chunk, self.context
+        tok = np.empty((self.batch, L + 1), np.int64)
+        ids = np.empty((self.batch, L, self.ids.shape[1]), np.int64)
+        logp = np.empty((self.batch, L, self.ids.shape[1]), np.float32)
+        prefix = np.full((self.batch, c), -1, np.int64)
+        for b in range(self.batch):
+            if self.pos[b] + L + 1 > self.limits[b]:
+                self.pos[b] = self.starts[b]
+                wrapped = True
+            p = int(self.pos[b])
+            tok[b] = self.tokens[p:p + L + 1]
+            ids[b] = self.ids[p:p + L]
+            logp[b] = self.logp[p:p + L]
+            if c:
+                # The prefix is what the hasher sees before this chunk: the
+                # stream's own tokens, never another shard's.
+                q = max(int(self.starts[b]), p - c)
+                if p > q:
+                    prefix[b, c - (p - q):] = self.tokens[q:p]
+            self.pos[b] = p + L
+        tok = torch.from_numpy(tok)
+        target = pack_targets(self.vocab(tok[:, 1:]), self.vocab(torch.from_numpy(ids)),
+                              torch.from_numpy(logp))
+        return {'x': self.vocab(tok[:, :-1]), 'target': target,
+                'hash_tokens': tok[:, :-1], 'prefix': torch.from_numpy(prefix),
+                'wrapped': wrapped}
+
+    def state(self):
+        return self.pos.tolist()
+
+    def restore(self, pos):
+        pos = np.asarray(pos, dtype=np.int64)
+        if pos.shape == self.pos.shape:
+            self.pos = np.clip(pos, self.starts, self.limits - self.chunk - 1)
+
+
+class Distiller:
+    """
+    Distil a `TeacherCache` into a student.
+
+        cache = TeacherCache('cache/')
+        d = Distiller(student, cache, vocab=VocabMap.load('cache/vocab.npz'))
+        d.train(steps=10_000, eval_every=500, checkpoint='run/')
+        print(d.evaluate())
+
+    Args:
+        model: Vocab-mode OdyssNet or `KnowledgeOdyssWrapper`, whose output
+            width matches `vocab.size`.
+        cache (TeacherCache): The teacher's record.
+        vocab (VocabMap, optional): Teacher -> student ids. Identity if absent.
+        seq_len (int): Tokens per chunk; state carries across chunks.
+        think_gap (int): Extra thinking steps per token (`steps = seq_len *
+            (think_gap + 1)`).
+        temperature, hard_weight: See `SparseKDLoss`.
+        eval_tokens (int): Cache tail held out for `evaluate`.
+        cold_start_every (int): Reset each row's state with probability
+            `1 / cold_start_every` per chunk, so the student also learns to
+            start from nothing (0 = never).
+    """
+
+    def __init__(self, model, cache, vocab=None, trainer=None, seq_len=128,
+                 batch_size=16, think_gap=0, temperature=1.0, hard_weight=0.0,
+                 lr=None, eval_tokens=1 << 16, eval_batch=8, cold_start_every=0,
+                 prefetch=2, log=print):
+        self.model, self.cache = model, cache
+        self.arrays = cache.arrays()
+        n = len(self.arrays[0])
+        self.vocab = vocab or VocabMap.identity(int(cache.meta.get('teacher_vocab') or
+                                                     int(np.max(self.arrays[0])) + 1))
+        self.knowledge = isinstance(model, KnowledgeOdyssWrapper)
+        self.seq_len, self.batch_size = int(seq_len), int(batch_size)
+        self.steps_per_chunk = self.seq_len * (int(think_gap) + 1)
+        self.cold_start_every = int(cold_start_every)
+        self.log = log or (lambda *a: None)
+        self.loss_fn = SparseKDLoss(temperature, hard_weight)
+        self.trainer = trainer or OdyssNetTrainer(model, lr=lr, device=model.device)
+        self.trainer.loss_fn = self.loss_fn
+        self.eval_tokens = min(int(eval_tokens), n // 2)
+        self.eval_batch = int(eval_batch)
+        context = model.hasher.context if self.knowledge else 0
+        if self.knowledge and model.token_map is None:
+            # The table is keyed on teacher ids; the student reads student ids.
+            model.token_map = self.vocab.to_teacher
+        self.streams = CacheStreams(self.arrays, self.vocab, self.batch_size,
+                                    self.seq_len, 0, n - self.eval_tokens, context)
+        self.step = 0
+        self.tokens_seen = 0
+        self.history = []
+        self._prefetch = int(prefetch)
+        self._queue = None
+        self._thread = None
+        self._stop = threading.Event()
+
+    # -- data --------------------------------------------------------------- #
+
+    def _make(self):
+        b = self.streams.next()
+        if self.knowledge:
+            addr = self.model.hasher(b['hash_tokens'], prefix=b['prefix'])
+            b['knowledge'] = self.model.table.prefetch(addr)
+        dev = self.model.device
+        b['x'] = b['x'].to(dev, non_blocking=True)
+        b['target'] = b['target'].to(dev, non_blocking=True)
+        return b
+
+    def _loader(self):
+        try:
+            while not self._stop.is_set():
+                b = self._make()
+                while not self._stop.is_set():
+                    try:
+                        self._queue.put(b, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as e:  # surfaces in the training thread
+            self._queue.put(e)
+
+    def _start(self):
+        if self._thread is None:
+            self._stop.clear()
+            self._queue = queue.Queue(maxsize=max(1, self._prefetch))
+            if self._prefetch:
+                self._thread = threading.Thread(target=self._loader, daemon=True)
+                self._thread.start()
+
+    def _next(self):
+        if not self._prefetch:
+            return self._make()
+        b = self._queue.get()
+        if isinstance(b, BaseException):
+            raise b
+        return b
+
+    def close(self):
+        """Stop the loader. The streams lose the batches it had cut ahead."""
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join()
+            self._thread = None
+        if self.knowledge:
+            self.model.table.drain()
+
+    # -- training ----------------------------------------------------------- #
+
+    def train(self, steps=None, seconds=None, eval_every=0, checkpoint=None,
+              log_every=50):
+        """
+        Train until `steps` more steps or `seconds` pass. Returns the history.
+        With `checkpoint`, saves there after each evaluation and at the end.
+        """
+        if steps is None and seconds is None:
+            raise ValueError("give steps or seconds")
+        self._start()
+        t0, done, keep, run = time.time(), 0, False, []
+        scaler = getattr(self.trainer, 'scaler', None)
+        try:
+            while (steps is None or done < steps) and \
+                    (seconds is None or time.time() - t0 < seconds):
+                b = self._next()
+                if b['wrapped']:
+                    keep = False
+                elif keep and self.cold_start_every:
+                    hit = torch.rand(self.batch_size, device=self.model.device) \
+                        < 1.0 / self.cold_start_every
+                    self.model.reset_rows(hit)
+                if self.knowledge:
+                    self.model.queue(b['knowledge'])
+                scaler = getattr(self.trainer, 'scaler', scaler)
+                scale = scaler.get_scale() if scaler is not None and scaler.is_enabled() else 1.0
+                loss = self.trainer.train_batch(
+                    b['x'], b['target'], thinking_steps=self.steps_per_chunk,
+                    full_sequence=True, keep_state=keep)
+                if self.knowledge:
+                    self.model.knowledge_step(grad_scale=scale)
+                keep = True
+                done += 1
+                self.step += 1
+                self.tokens_seen += self.batch_size * self.seq_len
+                run.append(loss)
+                if log_every and self.step % log_every == 0:
+                    rate = self.tokens_seen / max(1e-9, time.time() - t0)
+                    self.log(f"step {self.step:6d}  kd {np.mean(run):.4f}  "
+                             f"{rate:,.0f} tok/s")
+                    run = []
+                if eval_every and self.step % eval_every == 0:
+                    rec = dict(self.evaluate(), step=self.step, tokens=self.tokens_seen)
+                    self.history.append(rec)
+                    self.log(f"eval  step {self.step}  kl {rec['kl']:.4f}  "
+                             f"ppl {rec['ppl']:.2f}  agree {rec['agree']:.3f}")
+                    keep = False   # evaluation ran on its own state
+                    if checkpoint:
+                        self.save(checkpoint)
+        finally:
+            self.close()
+        if checkpoint:
+            self.save(checkpoint)
+        return self.history
+
+    # -- evaluation --------------------------------------------------------- #
+
+    @torch.no_grad()
+    def evaluate(self, max_chunks=None):
+        """
+        Held-out KL to the teacher (top-k support), next-token NLL and
+        perplexity, and top-1 agreement with the teacher, from a cold start
+        per row. Table rows are read, never trained or counted.
+        """
+        n = len(self.arrays[0])
+        lo = n - self.eval_tokens
+        b = min(self.eval_batch, max(1, self.eval_tokens // (self.seq_len + 1)))
+        context = self.model.hasher.context if self.knowledge else 0
+        streams = CacheStreams(self.arrays, self.vocab, b, self.seq_len, lo, n, context)
+        chunks = (self.eval_tokens // b - 1) // self.seq_len
+        if max_chunks:
+            chunks = min(chunks, max_chunks)
+        was = self.model.training
+        self.model.eval()
+        self.model.reset_state(b)
+        tot = {'kl': 0.0, 'nll': 0.0, 'agree': 0.0, 'n': 0}
+        try:
+            for _ in range(chunks):
+                batch = streams.next()
+                kw = {}
+                if self.knowledge:
+                    addr = self.model.hasher(batch['hash_tokens'], prefix=batch['prefix'])
+                    kw['knowledge'] = self.model.table.prefetch(addr, count=False)
+                logits, _ = self.model(batch['x'].to(self.model.device),
+                                       steps=self.steps_per_chunk, **kw)
+                for k, v in kd_metrics(logits, batch['target'].to(logits.device)).items():
+                    tot[k] += v
+        finally:
+            self.model.train(was)
+        n = max(1, tot['n'])
+        nll = tot['nll'] / n
+        return {'kl': tot['kl'] / n, 'nll': nll, 'ppl': math.exp(min(nll, 30.0)),
+                'agree': tot['agree'] / n, 'tokens': tot['n']}
+
+    # -- generation --------------------------------------------------------- #
+
+    @torch.no_grad()
+    def generate(self, prompt, length=64, temperature=0.8, top_k=40):
+        """
+        Continue `prompt` (teacher ids) by `length` tokens; returns teacher ids
+        (`-1` for the student's unknown id).
+        """
+        was = self.model.training
+        self.model.eval()
+        dev = self.model.device
+        gap = self.steps_per_chunk // self.seq_len
+        ids = self.vocab(torch.as_tensor(prompt).long().view(1, -1))
+        self.model.reset_state(1)
+        logits, _ = self.model(ids.to(dev), steps=ids.shape[1] * gap)
+        out = []
+        for _ in range(length):
+            z = logits[0, -1].float()
+            if temperature > 0:
+                z = z / temperature
+                if top_k:
+                    kth = torch.topk(z, min(top_k, z.numel())).values[-1]
+                    z = z.masked_fill(z < kth, float('-inf'))
+                nxt = int(torch.multinomial(torch.softmax(z, -1), 1))
+            else:
+                nxt = int(z.argmax())
+            out.append(nxt)
+            logits, _ = self.model(torch.tensor([[nxt]], device=dev), steps=gap)
+        self.model.train(was)
+        return self.vocab.to_teacher(torch.tensor(out)).tolist()
+
+    # -- persistence -------------------------------------------------------- #
+
+    def save(self, root):
+        """
+        `student.pt` (weights, reader, trainer state, stream positions) and
+        `distill.json` under `root`; the table saves itself at its own root.
+        """
+        os.makedirs(root, exist_ok=True)
+        torch.save({'model': self.model.state_dict(),
+                    'trainer': self.trainer.state_dict(),
+                    'streams': self.streams.state(),
+                    'step': self.step, 'tokens_seen': self.tokens_seen,
+                    'history': self.history},
+                   os.path.join(root, 'student.pt.tmp'))
+        os.replace(os.path.join(root, 'student.pt.tmp'), os.path.join(root, 'student.pt'))
+        self.vocab.save(os.path.join(root, 'vocab.npz'))
+        meta = {'seq_len': self.seq_len, 'steps_per_chunk': self.steps_per_chunk,
+                'cache': os.path.abspath(self.cache.root)}
+        if self.knowledge:
+            if self.model.table.root:
+                self.model.table.save()
+                meta['table'] = os.path.abspath(self.model.table.root)
+            meta['hasher'] = self.model.hasher.config()
+        with open(os.path.join(root, 'distill.json'), 'w') as f:
+            json.dump(meta, f, indent=1)
+
+    def load(self, root):
+        """Restore what `save` wrote into this distiller's model and trainer."""
+        state = torch.load(os.path.join(root, 'student.pt'), map_location=self.model.device,
+                           weights_only=False)
+        self.model.load_state_dict(state['model'])
+        self.trainer.load_state_dict(state['trainer'])
+        self.streams.restore(state['streams'])
+        self.step, self.tokens_seen = state['step'], state['tokens_seen']
+        self.history = state.get('history', [])

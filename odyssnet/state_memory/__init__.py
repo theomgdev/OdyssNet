@@ -18,10 +18,23 @@ asynchronous prefetch for callers that know their next query.
 
     out, h = stateful(x, steps=32)     # recall -> step -> commit
 
-See `docs/STATE_VAULT.md` for the state contract, the `.ostate` shard layout
+Knowledge tables are the other half: rows addressed by a hash of the last few
+tokens rather than by content, so a chunk's rows are known before it runs and
+are fetched from RAM or disk while the previous chunk computes. They are where
+distillation puts a teacher's knowledge (`odyssnet.distill`).
+
+    table = KnowledgeTable(rows=1 << 24, dim=64, root='know/',
+                           **plan_memory(1 << 24, 64, 'cuda', 'know/').table_kwargs())
+    model = KnowledgeOdyssWrapper(core, table, ContextHasher(table.rows))
+
+See `docs/STATE_VAULT.md` and `docs/KNOWLEDGE.md` for the state contract, the `.ostate` shard layout
 and what the machinery does and does not claim.
 """
 
+from .context import ContextHasher
+from .knowledge import (KnowledgeBatch, KnowledgeOdyssWrapper, KnowledgeReader,
+                        KnowledgeTable)
+from .planner import MemoryPlan, plan_memory, probe_hardware
 from .bridge import (AttentionSegmentBridge, BridgeStrategy,
                      GatedResidualBridge, build_bridge)
 from .codec import (FloatCodec, Int8AffineCodec, StateCodec, build_codec,
@@ -56,4 +69,12 @@ __all__ = [
     'codec_from_id',
     'VaultTelemetry',
     'OverlapTimer',
+    'ContextHasher',
+    'KnowledgeTable',
+    'KnowledgeBatch',
+    'KnowledgeReader',
+    'KnowledgeOdyssWrapper',
+    'plan_memory',
+    'MemoryPlan',
+    'probe_hardware',
 ]

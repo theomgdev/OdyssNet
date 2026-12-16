@@ -1,4 +1,4 @@
-__version__ = "4.1.0"
+__version__ = "4.2.0"
 
 from .core.network import OdyssNet
 from .core.attention import TemporalAttention
@@ -8,7 +8,7 @@ from .utils.odyssstore import save_checkpoint, load_checkpoint, transplant_weigh
 from .utils.neurogenesis import Neurogenesis
 from .utils.data import set_seed
 from .utils.history import TrainingHistory
-from .state_memory import StateVault, StatefulOdyssWrapper
+from .state_memory import StateVault, StatefulOdyssWrapper, KnowledgeTable, KnowledgeOdyssWrapper
 
 __all__ = [
     'OdyssNet',
@@ -24,4 +24,6 @@ __all__ = [
     'TrainingHistory',
     'StateVault',
     'StatefulOdyssWrapper',
+    'KnowledgeTable',
+    'KnowledgeOdyssWrapper',
 ]

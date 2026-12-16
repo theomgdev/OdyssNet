@@ -42,6 +42,7 @@ OdyssNet achieves its efficiency through **Space-Time Trade-off**. Instead of ad
 *   **Temporal Attention (3.0):** Optional multi-head attention over the core's *own state history* (`attn_heads=4`). There are no layers to stack it between, so it attends along time. Modern KV caching throughout: grouped-query heads, RoPE, a sliding window, and a preallocated ring buffer for allocation-free decoding. Its output projection starts at zero, so switching it on changes nothing until training says otherwise.
 *   **Heterogeneous Synaptic Plasticity:** Optional online Hebbian learning (`hebb_type='temporal'|'spatial'|'both'`, `hebb_res='neuron'|'global'`): the network accumulates correlations *per example* and learns *how fast to learn* via fully differentiable logit parameters (`t_hebb_factor`, `s_hebb_decay`, etc.). The plastic contribution is scaled by a zero-initialized gain, so switching it on changes nothing until training decides otherwise, which makes `hebb_type` an exact control. The trace is kept as the writes it is made of rather than as a matrix, so it costs `steps x batch x N` and never assembles one. Ablate it: measured, it helps on sequential tasks and hurts where attention already covers the same ground.
 *   **Collective Memory Across Bodies:** The persistent Hebbian buffer holds the batch mean of the live traces and is handed back to every row on the next call, so a batch can be run as a *colony*: independent bodies with private inputs and outputs, one shared memory living on the core. What one body learns at run time (no gradient, no weight update) every other body can read, including a body built after the fact. Measured in `convergence_hive_mind.py`.
+*   **Knowledge Tables and Distillation:** The core reasons; a table knows. Each token reads rows addressed by a hash of its last few tokens, so a chunk's rows are known before it runs and stream in from RAM or disk while the previous chunk computes, which lets the table outgrow VRAM. `odyssnet.distill` runs a teacher LLM (e.g. Qwen3.5-0.8B) once, folds its hidden states into those rows and trains the student to read them. See `docs/KNOWLEDGE.md`.
 *   **Skill Transfer via Transplantation:** Learned temporal skills can be transplanted across model sizes and re-used in new tasks.
 *   **Living Dynamics:** Demonstrates **Willpower** (Latch), **Rhythm** (Stopwatch), and **Resonance** (Sine Wave).
 
@@ -64,6 +65,7 @@ In these tests, the Input Layer is directly connected to the Output Layer (and i
 | **Detective**| Needs Memory | **Cognitive Silence** (Reasoning) | **Perfect Detect**| `convergence_detective_thinking.py` |
 | **Skill Transfer**| Needs Re-Training | **Add -> Multiply Transplant** | **1.7x Lower Final Loss** | `convergence_skill_transfer.py` |
 | **Hive Mind**| Needs Re-Training to Share | **Pooled Plastic Trace** (Collective Memory) | **1.000 on Facts No Body Saw** (chance 0.125) | `convergence_hive_mind.py` |
+| **Knowledge Transfer** | Facts Must Live in Weights | **Harvested Teacher States** (knowledge table) | **79.5% on Facts It Never Trained On** (chance 0.5%) | `convergence_knowledge_transfer.py` |
 | **Image Diffusion** | Needs a UNet + VAE | **573k-Param Denoiser** (trajectory memory) | **~86% Class Fidelity in 15 min** | `experiment_diffusion.py` |
 
 ### The MNIST Zero-Hidden Miracle
@@ -595,6 +597,21 @@ We tested OdyssNet's vision under four conditions: full scale, continuous regene
 
 *   **Script:** `examples/advanced/experiment_diffusion.py`
 *   **Insight:** Diffusion is a loop over time and OdyssNet is a network whose depth *is* time, so the denoising trajectory and the thinking trajectory are the same object, and carrying it takes conditioning fidelity from chance to 83.6% against a memoryless denoiser at identical parameter count. The example also shows what the architecture **cannot** do: the output is a rank-`n_out` view of the image, so predicting epsilon is impossible by construction: white noise is full rank, and a measured 0.791 sits at the 0.755 floor that rank implies. Predicting x0 costs 3.4% of variance instead and cuts the loss eightfold. And at fixed compute `K*E`, spending it on echo depth rather than denoising steps takes fidelity from 73.0% to **95.0%**, a question only an architecture whose depth is time can ask.
+
+### O. Knowledge Transfer (Distilled States)
+*   **Target:** Recall facts the student never trained on, from a teacher's states alone.
+*   **The Setup:** 400 subjects x 8 relations -> 200 objects, written as sentences. An oracle teacher reads every sentence; the student distils from sentences about subjects 0-199 only and is asked about 200-399.
+*   **Result (CPU, 400 steps):**
+
+    | arm | params | seen subjects | held-out subjects |
+    | :--- | :--- | :--- | :--- |
+    | core | 43,312 | 1.1% | 0.3% |
+    | core + table trained from zero | 43,312 | 99.1% | 0.1% |
+    | **core + harvested table** | **43,312** | **99.5%** | **79.5%** |
+    | core, 5x wider | 222,400 | 1.8% | 0.3% |
+
+*   **Script:** `examples/advanced/convergence_knowledge_transfer.py`
+*   **Insight:** The held-out facts are nowhere in the student's training text. They reach it because `run_teacher` folded the teacher's hidden states into the table rows those contexts address, and the core only had to learn to *read* rows. Knowledge and reasoning come apart: the table can grow on disk while the core stays small. The probe's facts are addressable by a two-token context; how much of a real LLM a table carries is what `experiment_distill.py` on a GPU measures.
 
 ---
 
