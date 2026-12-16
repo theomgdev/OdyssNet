@@ -960,17 +960,18 @@ The `odyssstore` module provides checkpoint management utilities, including a un
 ### Functions
 
 #### `save_checkpoint(model, optimizer, epoch, loss, path, extra_data=None, trainer_state=None)`
-Saves a training checkpoint to disk. Pass `trainer_state=trainer.state_dict()` to also persist the trainer's runtime state (step counter, scaler, persistent gradients). The file is written beside `path` and renamed over it, so an interrupted save leaves the previous checkpoint intact.
+Saves a training checkpoint to disk; `optimizer=None` saves the weights only. Pass `trainer_state=trainer.state_dict()` to also persist the trainer's runtime state (step counter, scaler, persistent gradients). The file is written beside `path` and renamed over it, so an interrupted save leaves the previous checkpoint intact.
 
 #### `load_checkpoint(model, optimizer, path, device='cpu', strict=True, lr=None, trainer=None)`
 Loads a checkpoint. Set `strict=False` to skip missing or unexpected keys; a size mismatch raises either way, so use `transplant_weights` to load across sizes. Pass `lr` to overwrite the saved learning rate after loading. Pass `trainer` (an `OdyssNetTrainer` instance) to restore runtime trainer state (step counter, scaler, persistent gradients).
 
-#### `transplant_weights(model, checkpoint_path, device='cpu', verbose=True)`
+#### `transplant_weights(model, checkpoint_path, device='cpu', verbose=True, init_new='micro_quiet_warm')`
 🧬 **Weight Transplantation**: Transfers learned weights from a checkpoint to a model, **even if the number of neurons is different**.
 
 *   **Scaling Up**: Start a 512-neuron model with knowledge from a 256-neuron model. The overlapping 256×256 region is copied, the rest stays initialized.
-*   **Scaling Down**: Compress a 1024-neuron model into a 256-neuron model. The most "central" 256×256 weights are preserved.
+*   **Scaling Down**: Compress a 1024-neuron model into a 256-neuron model. The first 256×256 block (neurons 0–255) is kept.
 *   **Warm Starts**: Any learned weights are better than random. Gradients will find their way faster.
+*   **New regions**: the non-overlapping part of `W` and the core projections is filled with the `init_new` strategy.
 
 ```python
 from odyssnet import OdyssNet, transplant_weights
@@ -985,7 +986,7 @@ transplant_weights(big_model, 'small_model_checkpoint.pth')
 ```
 
 #### `get_checkpoint_info(path, device='cpu')`
-Reads checkpoint metadata (epoch, loss, num_neurons) without loading into a model.
+Reads checkpoint metadata (epoch, loss, num_neurons, total_params, keys) without loading into a model. A wrapped core (`model.W`) is read too.
 
 ---
 
@@ -997,6 +998,7 @@ OdyssNet supports dynamic growth, allowing you to add neurons to a live network 
 Dynamically adds `amount` empty neurons to the model.
 *   **Continuity**: Optimizers are migrated, so momentum and history are preserved.
 *   **State**: The training state is preserved.
+*   **Wrappers**: on a `KnowledgeOdyssWrapper` the core grows and the reader keeps its optimizer state.
 
 ```python
 # Add 1 neuron if loss stagnates

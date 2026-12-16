@@ -4,6 +4,34 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.4.0] — 2026-12-16
+
+### Added
+- **SFT end to end.** `SFTTrainer` takes `eval_examples` and reports held-out answer-token NLL, perplexity and accuracy with `evaluate()`, from a cold start and without changing the model's mode. Every alignment trainer has `save(path)`: the weights are written atomically, and a table trained with `train_table=True` is saved to its own root.
+- **`experiment_distill.py --mode sft`** fine-tunes a distilled student on instruction data: prompt/completion columns (`--answer-field`) or chat transcripts (`--messages-field`, e.g. `HuggingFaceH4/ultrachat_200k --split train_sft`), formatted as `role: text` lines or with the teacher's own template (`--chat-template`). 5% is held out and evaluated; the result is `aligned_sft.pt`, which `--mode dpo` and `--mode grpo` start from. `--mode smoke` now runs SFT → DPO → GRPO.
+- **`Distiller.generate(..., allow_unknown=False)`** never samples the student's UNK id unless asked.
+- **`OdyssNetTrainer.loss_scale`** — the AMP loss scale the last knowledge-row step divided out.
+- Project URLs in `pyproject.toml`; `datasets` in the `distill` extra.
+
+### Changed
+- **`OdyssNetTrainer.train_batch` steps a knowledge wrapper's table rows itself**, right after backward, with the loss scale it used. `Distiller` and the alignment trainers no longer do it separately. A custom loop that calls `train_batch` must drop its own `knowledge_step()` call; one that runs its own backward still makes it.
+- **`OdyssNetTrainer.predict` and `evaluate` restore the model's mode** instead of leaving it in eval mode. `train_batch` sets train mode itself, so training runs are unchanged.
+- **`save_checkpoint` accepts `optimizer=None`** and then saves the weights only.
+- **`Neurogenesis.expand` / `trainer.expand()` work on a `KnowledgeOdyssWrapper`**: the core grows, the new optimizer covers the whole wrapper and the reader keeps its optimizer state.
+- Empty inputs fail with a clear `ValueError`: no SFT examples or DPO pairs, GRPO without prompts, with an empty prompt or with `group < 2`, `sample()` or `generate()` on an empty prompt, and `Distiller.evaluate` when the held-out tokens make no chunk.
+
+### Fixed
+- **The first knowledge-row step under CUDA AMP used scale 1.0.** The scaler is created lazily inside the first `train_batch`, so the rows' gradients carried 65,536× the loss and the Adagrad accumulator of every row that batch read was inflated for good. CPU runs were not affected.
+- **`KnowledgeTable.save()` without `extra` erased the saved `extra`** of a reopened table; it now keeps it.
+- **`KnowledgeTable.merge` could lose the merged values** of rows resident in L1 or L2: the next placement wrote the stale resident copies back over them.
+- **GRPO's KL term could overflow to `inf`** when the policy had all but ruled out a sampled token; the log-ratio is clamped at 20.
+- `get_checkpoint_info` counts parameters and neurons of a wrapped core (`model.W`).
+- `README_TR.md` had drifted from `README.md`: the skill-transfer row and the section F result now match, badges and the CUDA note are aligned, Turkish characters are restored, and both pages link to each other. `AGENTS.md` lists Python 3.10–3.13 and describes `state_memory`, `distill` and `align`.
+
+### Notes
+- Every example's output is unchanged; the AMP fix only matters on CUDA.
+- **Not yet run on a GPU or a real LLM:** `--mode sft` on ultrachat with a distilled Qwen student ran only in the smoke test (tiny random Qwen3.5, held-out NLL 5.15 → 4.22).
+
 ## [4.3.0] — 2026-12-16
 
 ### Added
