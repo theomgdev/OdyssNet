@@ -4,11 +4,12 @@ OdyssNet is a PyTorch-based library that implements **Zero-Hidden Layer** neural
 
 ## Core Modules
 
-The library is organized into four primary modules:
+The library is organized into five primary modules:
 1.  **`odyssnet.core.network`**: The recurrent core architecture and update dynamics.
 2.  **`odyssnet.training.trainer`**: Optimization engine built around **ChaosGrad** with bio-inspired regularization.
 3.  **`odyssnet.utils`**: Data utilities, model persistence (`odyssstore`), and dynamic expansion (`neurogenesis`).
-4.  **`odyssnet.state_memory`**: Optional tiered state memory (**StateVault**) — content-addressable recall across VRAM, pinned host RAM and memory-mapped NVMe shards.
+4.  **`odyssnet.state_memory`**: Optional tiered state memory: **StateVault** (content-addressable recall) and **knowledge tables** (context-addressed rows across VRAM, pinned host RAM and memory-mapped disk).
+5.  **`odyssnet.distill`**: Distillation from a teacher LLM: top-k cache, state harvesting into a knowledge table, sparse KD training.
 
 ---
 
@@ -248,7 +249,7 @@ Returns the **effective** trainable parameter count of the network. It accounts 
 #### `model.compile()`
 Optimizes the model using `torch.compile` (PyTorch 2.0+) for faster execution. Returns the compiled model.
 
-#### `model.forward(x_input, steps=1, current_state=None, return_sequence=True)`
+#### `model.forward(x_input, steps=1, current_state=None, return_sequence=True, x_extra=None)`
 Runs the dynamic system.
 *   `x_input`: Input tensor. Can be a single pulse or a sequence (index-based or dense).
 *   `steps`: **Thinking Time**. How many times the signal reverberates in the echo chamber.
@@ -256,6 +257,7 @@ Runs the dynamic system.
 *   `return_sequence` (bool, default `True`): Controls output allocation strategy.
     *   `True`: Collects the full output sequence and returns `all_states` of shape `(Batch, Steps, Neurons)`. Required when loss is computed over all time steps (`full_sequence=True` in the trainer).
     *   `False`: Skips building the `(Batch, Steps, Neurons)` tensor entirely and returns only the final step as `(Batch, 1, Neurons)`. Saves VRAM proportional to `thinking_steps` — use this whenever only the last output matters (e.g., classification, pulse-mode inference).
+*   `x_extra` (vocab mode): Optional `(Batch, Seq, len(input_ids))` added to each token's embedded vector; the channel `KnowledgeOdyssWrapper` reads a table through. `None` leaves the forward untouched.
 *   **Returns**: `(all_states, final_state)`
     *   `all_states`: Shape `(Batch, Steps, Neurons)` when `return_sequence=True`; shape `(Batch, 1, Neurons)` when `False`.
     *   `final_state`: Tensor of shape `(Batch, Neurons)` — the last hidden state, regardless of `return_sequence`.
@@ -591,6 +593,54 @@ the state contract, the `.ostate` shard layout, and why prefetching is a
 caller's tool rather than the wrapper's: a prefetch only warms L1, so it can
 never change an answer, and the wrapper's only guess — the state a call starts
 with — is not the key the next recall uses.
+
+---
+
+## Knowledge Tables and Distillation (`odyssnet.state_memory`, `odyssnet.distill`)
+
+A small core reasons; a large table knows. Each token reads `M` table rows
+addressed by a hash of its last few tokens, so the rows a chunk needs are known
+before it runs and are gathered from RAM or disk while the previous chunk
+computes. Distillation runs a teacher LLM once, records its top-k predictions,
+folds its hidden states into the rows its contexts address, and trains the
+student to match the teacher and read the table.
+
+```python
+from odyssnet.state_memory import ContextHasher, KnowledgeOdyssWrapper, KnowledgeTable, plan_memory
+from odyssnet.distill import HFTeacher, run_teacher, VocabMap, Distiller
+
+plan = plan_memory(rows=1 << 26, dim=64, device='cuda', root='know/', reserve_vram=6 << 30)
+table = KnowledgeTable(1 << 26, 64, root='know/', device='cuda', **plan.table_kwargs())
+hasher = ContextHasher(table.rows, orders=(2, 3), heads=2)
+
+cache, _ = run_teacher(HFTeacher('Qwen/Qwen3.5-0.8B'), tokens, 'cache/', k=32,
+                       table=table, hasher=hasher)          # one pass, resumable
+vocab = VocabMap.from_counts(np.load('cache/counts.npy'), 16384)
+student = KnowledgeOdyssWrapper(core, table, hasher, token_map=vocab.to_teacher)
+d = Distiller(student, cache, vocab=vocab, seq_len=64, batch_size=32, think_gap=1)
+d.train(seconds=2 * 3600, eval_every=1000, checkpoint='run/')
+```
+
+| piece | what it does |
+|---|---|
+| `ContextHasher` | `(B, T)` tokens -> `(B, T, M)` addresses; chunked calls with a prefix match one whole call |
+| `KnowledgeTable` | rows over L1 VRAM / L2 pinned RAM / L3 memmap; `prefetch`, `assemble`, row-wise Adagrad `step`, `accumulate`, `place`, `save`/`open`, `export` (fp16, frozen), `merge` (count-weighted) |
+| `KnowledgeOdyssWrapper` | core + table + reader; `knowledge_step()` after each backward, `queue()` for a prefetched batch |
+| `plan_memory` | splits a table across this machine's free VRAM, RAM and disk |
+| `HFTeacher`, `FunctionTeacher` | `(tokens, k) -> (top-k ids, top-k log p, hidden)` |
+| `run_teacher` | the teacher pass: `TeacherCache` + harvest through `KnowledgeProjector` |
+| `VocabMap` | teacher ids -> a student vocabulary of the most frequent ids + one unknown |
+| `SparseKDLoss` | cross-entropy to the renormalised top-k, plus an optional hard-label weight |
+| `Distiller` | stream readers, prefetching loader, `train`, `evaluate` (KL, PPL, agreement), `generate`, `save`/`load` |
+
+Measured on CPU with `examples/advanced/convergence_knowledge_transfer.py`: a
+student trained on facts about half of 400 subjects recalls **79.5%** of the
+facts about the other half when its table was harvested from a teacher that
+read them, against 0.1-0.3% for the same core without a table, with a table
+trained from zero, or 5x wider (chance 0.5%). `examples/advanced/experiment_distill.py`
+is the end-to-end script (`--mode smoke` runs the whole loop on CPU with a tiny
+Qwen3.5-architecture teacher). `docs/KNOWLEDGE.md` covers the tiers, the
+pipeline's exactness guarantee and what is not yet measured.
 
 ---
 

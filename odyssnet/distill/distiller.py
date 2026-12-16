@@ -110,7 +110,7 @@ class Distiller:
 
     def __init__(self, model, cache, vocab=None, trainer=None, seq_len=128,
                  batch_size=16, think_gap=0, temperature=1.0, hard_weight=0.0,
-                 lr=1e-3, eval_tokens=1 << 16, eval_batch=8, cold_start_every=0,
+                 lr=None, eval_tokens=1 << 16, eval_batch=8, cold_start_every=0,
                  prefetch=2, log=print):
         self.model, self.cache = model, cache
         self.arrays = cache.arrays()
@@ -125,7 +125,7 @@ class Distiller:
         self.loss_fn = SparseKDLoss(temperature, hard_weight)
         self.trainer = trainer or OdyssNetTrainer(model, lr=lr, device=model.device)
         self.trainer.loss_fn = self.loss_fn
-        self.eval_tokens = min(int(eval_tokens), n // 10)
+        self.eval_tokens = min(int(eval_tokens), n // 2)
         self.eval_batch = int(eval_batch)
         context = model.hasher.context if self.knowledge else 0
         if self.knowledge and model.token_map is None:

@@ -510,8 +510,8 @@ class OdyssNet(nn.Module):
         Runs the dynamic system for `steps` timesteps.
 
         `x_extra` (vocab mode only), shaped `(B, Seq, len(input_ids))`, is
-        added to each token's embedded vector before input scaling — the
-        channel a knowledge table reads through.
+        added to each token's embedded vector before the encoder activation
+        and input scaling: the channel a knowledge table reads through.
         """
         if (self.attn is not None and torch.compiler.is_compiling()
                 and not torch.is_grad_enabled()):

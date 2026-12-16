@@ -42,6 +42,7 @@ OdyssNet verimliliğini **Uzay-Zaman Takası** (Space-Time Trade-off) ile sağla
 *   **Zamansal Dikkat (3.0):** Çekirdeğin *kendi durum geçmişi* üzerinde isteğe bağlı çok başlı dikkat (`attn_heads=4`). Arasına dikkat yerleştirilecek katman olmadığı için zaman ekseninde çalışır. Baştan sona modern KV önbellekleme: gruplanmış sorgu başlıkları, RoPE, kayan pencere ve tahsis yapmadan çözümleme (decoding) için önceden ayrılmış halka tampon. Çıkış izdüşümü sıfırdan başlar; yani açmak, eğitim aksine karar verene kadar hiçbir şeyi değiştirmez.
 *   **Heterojen Sinaptik Plastisitesi:** İsteğe bağlı çevrimiçi Hebbian öğrenmesi (`hebb_type='temporal'|'spatial'|'both'`, `hebb_res='neuron'|'global'`): ağ korelasyonları *örnek başına* biriktirir ve global veya nöron başına çözünürlükte tamamen türevlenebilir logit parametreleri (`t_hebb_factor`, `s_hebb_decay`, vb.) aracılığıyla *ne kadar hızlı öğreneceğini* öğrenir. Plastik katkı sıfırdan başlayan öğrenilebilir bir kazançla ölçeklenir; yani plastisiteyi açmak, eğitim aksine karar verene dek hiçbir şeyi değiştirmez; bu da `hebb_type`'ı tam bir kontrol hâline getirir. İz, bir matris olarak değil kendisini oluşturan yazımlar olarak tutulur; maliyeti `adım x batch x N`'dir ve matris hiç kurulmaz. Ablasyonunu yapın: ölçümlerde ardışık görevlerde kazandırıyor, attention'ın zaten kapladığı yerde kaybettiriyor.
 *   **Bedenler Arası Kolektif Bellek:** Kalıcı Hebbian tamponu, canlı izlerin batch ortalamasını tutar ve bir sonraki çağrıda her satıra geri verir; yani bir batch *koloni* olarak koşulabilir: özel girdi ve çıktıları olan bağımsız bedenler, çekirdeğin üzerinde duran tek bir ortak bellek. Bir bedenin çalışma anında öğrendiğini (gradyan yok, ağırlık güncellemesi yok) diğer bütün bedenler okuyabilir; sonradan inşa edilmiş bir beden dahil. `convergence_hive_mind.py` içinde ölçülüyor.
+*   **Bilgi Tabloları ve Damıtma:** Çekirdek akıl yürütür, tablo bilir. Her token, son birkaç tokenının hash'iyle adreslenen satırları okur; bir parçanın satırları o parça koşmadan bilindiği için önceki parça hesaplanırken RAM'den ya da diskten akar ve tablo VRAM'i aşabilir. `odyssnet.distill`, bir öğretmen LLM'i (ör. Qwen3.5-0.8B) bir kez koşturur, gizli durumlarını bu satırlara katlar ve öğrenciyi onları okumaya eğitir. Bkz. `docs/KNOWLEDGE.md`.
 *   **Transplant ile Beceri Transferi:** Öğrenilmiş zamansal beceriler model boyutları arasında taşınabilir ve yeni görevlerde yeniden kullanılabilir.
 *   **Canlı Dinamikler:** **İrade** (Mandal), **Ritim** (Kronometre) ve **Rezonans** (Sinüs Dalgası) gösterir.
 
@@ -64,6 +65,7 @@ Bu testlerde Giriş Katmanı doğrudan Çıkış Katmanına (ve kendisine) bağl
 | **Dedektif**| Bellek Gerekir | **Bilişsel Sessizlik** (Akıl Yürütme) | **Mükemmel Tespit**| `convergence_detective_thinking.py` |
 | **Beceri Transferi**| Baştan Eğitim Gerekir | **Toplama -> Çarpma Transplantı** | **3.6x Daha Hızlı** | `convergence_skill_transfer.py` |
 | **Kovan Zihni**| Paylaşmak İçin Baştan Eğitim Gerekir | **Havuzlanmış Plastik İz** (Kolektif Bellek) | **Hiçbir Bedenin Görmediği Bilgide 1.000** (şans 0.125) | `convergence_hive_mind.py` |
+| **Bilgi Aktarımı** | Bilgi Ağırlıklarda Yaşamalı | **Hasat Edilmiş Öğretmen Durumları** (bilgi tablosu) | **Hiç Eğitilmediği Bilgide %79.5** (şans %0.5) | `convergence_knowledge_transfer.py` |
 | **Görüntü Difüzyonu** | UNet + VAE Gerekir | **573k-Param Gürültü Giderici** (yörünge belleği) | **15 dakikada ~%86 Sınıf Sadakati** | `experiment_diffusion.py` |
 
 ### MNIST Sıfır-Gizli Mucizesi
@@ -595,6 +597,21 @@ OdyssNet'in görme yeteneğini dört koşulda test ettik: tam ölçek, sürekli 
 
 *   **Script:** `examples/advanced/experiment_diffusion.py`
 *   **Çıkarım:** Difüzyon zaman üzerinde bir döngüdür, OdyssNet ise derinliği *zaman olan* bir ağdır; dolayısıyla gürültü giderme yörüngesi ile düşünme yörüngesi aynı nesnedir ve onu taşımak, aynı parametre sayısında belleksiz bir gürültü gidericiye göre koşullama sadakatini rastlantı seviyesinden %83.6'ya çıkarır. Örnek, mimarinin **yapamadığını** da gösterir: çıktı, görüntünün rank-`n_out` boyutlu bir izdüşümüdür, bu yüzden epsilon tahmini yapısal olarak imkânsızdır: beyaz gürültü tam ranklıdır ve ölçülen 0.791, bu rankın dayattığı 0.755 tabanında oturur. Bunun yerine x₀ tahmin etmek varyansın %3.4'üne mal olur ve kaybı sekiz katı azaltır. Ayrıca sabit `K*E` hesap bütçesinde, bu bütçeyi gürültü giderme adımları yerine yankı derinliğine harcamak sadakati %73.0'ten **%95.0**'e çıkarır; bunu ancak derinliği zaman olan bir mimari sorabilir.
+
+### O. Bilgi Aktarımı (Damıtılmış Durumlar)
+*   **Hedef:** Öğrencinin hiç eğitilmediği bilgileri yalnızca öğretmenin durumlarından hatırlaması.
+*   **Kurulum:** 400 özne x 8 ilişki -> 200 nesne, cümleler hâlinde. Kâhin bir öğretmen her cümleyi okur; öğrenci yalnızca 0-199 numaralı öznelerle ilgili cümlelerden damıtılır ve 200-399 hakkında sorgulanır.
+*   **Sonuç (CPU, 400 adım):**
+
+    | kol | parametre | görülen özneler | dışarıda tutulan özneler |
+    | :--- | :--- | :--- | :--- |
+    | çekirdek | 43,312 | %1.1 | %0.3 |
+    | çekirdek + sıfırdan eğitilen tablo | 43,312 | %99.1 | %0.1 |
+    | **çekirdek + hasat edilmiş tablo** | **43,312** | **%99.5** | **%79.5** |
+    | 5 kat geniş çekirdek | 222,400 | %1.8 | %0.3 |
+
+*   **Script:** `examples/advanced/convergence_knowledge_transfer.py`
+*   **Çıkarım:** Dışarıda tutulan bilgiler öğrencinin eğitim metninin hiçbir yerinde yok. Ona ulaşmalarının sebebi, `run_teacher`'ın öğretmenin gizli durumlarını bu bağlamların adreslediği tablo satırlarına katlaması; çekirdeğin öğrenmesi gereken tek şey satırları *okumak*. Bilgi ile akıl yürütme ayrışıyor: tablo diskte büyüyebilir, çekirdek küçük kalır. Deneydeki bilgiler iki tokenlık bir bağlamla adreslenebiliyor; gerçek bir LLM'in ne kadarının tabloya taşındığını GPU'da `experiment_distill.py` ölçer.
 
 ---
 
