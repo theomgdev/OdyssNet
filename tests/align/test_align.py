@@ -1,4 +1,5 @@
 import math
+import os
 
 import pytest
 import torch
@@ -158,3 +159,76 @@ def test_teacher_reward_scores_answer_tokens():
     assert r([1, 2], [5]) < r([1, 2], [4])
     unk = TeacherReward(FunctionTeacher(fn, V, 2), vocab=VocabMap.identity(V), k=2, floor=-30.0)
     assert unk([1], [4]) == pytest.approx(0.0, abs=1e-6)
+
+
+def _copy_examples(n=48, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    out = []
+    for _ in range(n):
+        p = torch.randint(1, V, (3,), generator=g).tolist()
+        out.append((p, p[::-1]))
+    return out
+
+
+def test_sft_evaluate_reports_held_out_nll_and_improves():
+    m = core()
+    ex = _copy_examples(64)
+    sft = SFTTrainer(m, ex[8:], batch_size=8, eval_examples=ex[:8], log=None)
+    before = sft.evaluate()
+    assert set(before) == {'nll', 'ppl', 'acc', 'tokens'}
+    assert before['tokens'] == 8 * 3
+    assert before['ppl'] == pytest.approx(math.exp(before['nll']), rel=1e-6)
+    assert 0.0 <= before['acc'] <= 1.0
+    m.train()
+    sft.train(150, log_every=0)
+    assert m.training   # evaluate leaves the mode as it found it
+    assert sft.evaluate()['nll'] < before['nll']
+    assert sft.evaluate('train')['tokens'] == 56 * 3
+
+
+def test_sft_evaluate_without_held_out_examples_raises():
+    with pytest.raises(ValueError):
+        SFTTrainer(core(), _copy_examples(4), log=None).evaluate()
+
+
+def test_save_round_trips_the_weights(tmp_path):
+    m = core()
+    sft = SFTTrainer(m, _copy_examples(8), batch_size=4, log=None)
+    sft.train(5, log_every=0)
+    path = str(tmp_path / 'sub' / 'aligned.pt')
+    sft.save(path)
+    fresh = core()
+    fresh.load_state_dict(torch.load(path))
+    for k, v in m.state_dict().items():
+        assert torch.equal(v, fresh.state_dict()[k]), k
+    assert not os.path.exists(path + '.tmp')
+
+
+def test_save_writes_a_trained_table_to_its_root(tmp_path):
+    table = KnowledgeTable(256, 8, root=str(tmp_path / 't'), l1_bytes=256 * 9 * 4)
+    m = KnowledgeOdyssWrapper(core(), table, ContextHasher(256, orders=(2,), heads=1))
+    sft = SFTTrainer(m, _copy_examples(8), batch_size=4, train_table=True, log=None)
+    sft.train(3, log_every=0)
+    sft.save(str(tmp_path / 'w.pt'))
+    again = KnowledgeTable.open(str(tmp_path / 't'))
+    ids = torch.arange(256)
+    assert torch.allclose(again.read(ids), table.read(ids))
+
+
+@pytest.mark.parametrize('make', [
+    lambda m: SFTTrainer(m, [], log=None),
+    lambda m: DPOTrainer(m, [], log=None),
+    lambda m: GRPOTrainer(m, [], lambda p, a: 0.0, log=None),
+    lambda m: GRPOTrainer(m, [[1, 2]], lambda p, a: 0.0, group=1, log=None),
+])
+def test_empty_or_degenerate_inputs_raise(make):
+    with pytest.raises(ValueError):
+        make(core())
+
+
+def test_grpo_kl_stays_finite_when_the_policy_rules_a_token_out():
+    logits = torch.zeros(1, 2, V)
+    logits[0, :, 5] = -1e4   # the policy has all but ruled out token 5
+    target = torch.tensor([[[5, 1, 1.0, 0.0], [5, 1, 1.0, 0.0]]])
+    loss = GRPOLoss(beta=0.04)(logits, target)
+    assert torch.isfinite(loss)

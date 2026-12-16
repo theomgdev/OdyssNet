@@ -3,6 +3,7 @@
 import contextlib
 import copy
 import math
+import os
 import random
 
 import torch
@@ -10,7 +11,7 @@ import torch
 from ..state_memory import KnowledgeOdyssWrapper
 from ..training.trainer import OdyssNetTrainer
 from .loss import DPOLoss, GRPOLoss, SFTLoss
-from .sequences import pack, sample, sequence_logprobs
+from .sequences import pack, sample, sequence_logprobs, token_logprobs
 
 
 class _Tuner:
@@ -64,18 +65,68 @@ class _Tuner:
                            self.batch_size):
                 yield order[s:s + self.batch_size]
 
+    def save(self, path):
+        """
+        The model's `state_dict` to `path` (what `experiment_distill.py
+        --weights` loads). A table that was trained here saves at its own root.
+        """
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        torch.save(self.model.state_dict(), path + '.tmp')
+        os.replace(path + '.tmp', path)
+        if self.knowledge and self.train_table and self.model.table.root:
+            self.model.table.save()
+
+
+def _require(items, what):
+    items = list(items)
+    if not items:
+        raise ValueError(f"no {what} given")
+    return items
+
 
 class SFTTrainer(_Tuner):
     """
     Supervised fine-tuning on `(prompt, answer)` pairs of token ids: the
     usual first stage before DPO or GRPO. Loss is the answer tokens' NLL.
+    `eval_examples` are held out for `evaluate`.
     """
 
     def __init__(self, model, examples, batch_size=16, think_gap=0, lr=None,
-                 trainer=None, train_table=False, pad_id=0, seed=0, log=print):
+                 trainer=None, eval_examples=None, train_table=False, pad_id=0, seed=0,
+                 log=print):
         super().__init__(model, SFTLoss(), trainer, lr, think_gap, batch_size,
                          train_table, pad_id, seed, log)
-        self.examples = list(examples)
+        self.examples = _require(examples, 'examples')
+        self.eval_examples = list(eval_examples or [])
+
+    @torch.no_grad()
+    def evaluate(self, split='eval', batch_size=32):
+        """
+        Answer-token NLL, perplexity and top-1 accuracy on `eval_examples` (or
+        `split='train'`), each example from a cold state, in eval mode.
+        """
+        examples = self.examples if split == 'train' else self.eval_examples
+        if not examples:
+            raise ValueError("no eval_examples were given")
+        was = self.model.training
+        self.model.eval()
+        nll = hit = n = 0.0
+        try:
+            for s in range(0, len(examples), batch_size):
+                part = examples[s:s + batch_size]
+                x, nxt, mask = pack([p for p, _ in part], [a for _, a in part], self.pad_id)
+                self.model.reset_state(x.shape[0])
+                logits, _ = self.model(x.to(self.model.device),
+                                       steps=x.shape[1] * (self.think_gap + 1))
+                nxt, mask = nxt.to(logits.device), mask.to(logits.device)
+                nll -= float((token_logprobs(logits, nxt) * mask).sum())
+                hit += float(((logits.argmax(-1) == nxt).float() * mask).sum())
+                n += float(mask.sum())
+        finally:
+            self.model.train(was)
+        n = max(n, 1.0)
+        return {'nll': nll / n, 'ppl': math.exp(min(nll / n, 30.0)), 'acc': hit / n,
+                'tokens': int(n)}
 
     def train(self, steps, log_every=50):
         it = self._batches(len(self.examples))
@@ -110,7 +161,7 @@ class DPOTrainer(_Tuner):
                  log=print):
         super().__init__(model, DPOLoss(beta, kind, label_smoothing, normalize, sft_weight), trainer,
                          lr, think_gap, batch_size, train_table, pad_id, seed, log)
-        self.pairs = list(pairs)
+        self.pairs = _require(pairs, 'pairs')
         self.eval_pairs = list(eval_pairs or [])
         ref = reference or model
         self.ref = self.reference_logprobs(self.pairs, ref)
@@ -201,7 +252,9 @@ class GRPOTrainer(_Tuner):
                  pad_id=0, seed=0, log=print):
         super().__init__(model, GRPOLoss(beta), trainer, lr, think_gap,
                          prompts_per_step, train_table, pad_id, seed, log)
-        self.prompts = [list(p) for p in prompts]
+        self.prompts = _require((list(p) for p in prompts), 'prompts')
+        if int(group) < 2:
+            raise ValueError("group needs at least 2 answers: the group mean is the baseline")
         self.reward_fn = reward_fn
         self.group, self.max_new = int(group), int(max_new)
         self.temperature, self.top_k, self.eos_id = float(temperature), int(top_k), eos_id

@@ -289,33 +289,41 @@ class Distiller:
     # -- generation --------------------------------------------------------- #
 
     @torch.no_grad()
-    def generate(self, prompt, length=64, temperature=0.8, top_k=40):
+    @torch.no_grad()
+    def generate(self, prompt, length=64, temperature=0.8, top_k=40, allow_unknown=False):
         """
-        Continue `prompt` (teacher ids) by `length` tokens; returns teacher ids
-        (`-1` for the student's unknown id).
+        Continue `prompt` (teacher ids) by `length` tokens; returns teacher ids.
+        The student's unknown id stands for every token it dropped, so it is
+        not sampled unless `allow_unknown` (then it comes back as `-1`).
         """
         was = self.model.training
         self.model.eval()
         dev = self.model.device
         gap = self.steps_per_chunk // self.seq_len
         ids = self.vocab(torch.as_tensor(prompt).long().view(1, -1))
-        self.model.reset_state(1)
-        logits, _ = self.model(ids.to(dev), steps=ids.shape[1] * gap)
+        if ids.shape[1] == 0:
+            raise ValueError("generate needs at least one prompt token")
         out = []
-        for _ in range(length):
-            z = logits[0, -1].float()
-            if temperature > 0:
-                z = z / temperature
-                if top_k:
-                    kth = torch.topk(z, min(top_k, z.numel())).values[-1]
-                    z = z.masked_fill(z < kth, float('-inf'))
-                nxt = int(torch.multinomial(torch.softmax(z, -1), 1))
-            else:
-                nxt = int(z.argmax())
-            out.append(nxt)
-            logits, _ = self.model(torch.tensor([[nxt]], device=dev), steps=gap)
-        self.model.train(was)
-        return self.vocab.to_teacher(torch.tensor(out)).tolist()
+        try:
+            self.model.reset_state(1)
+            logits, _ = self.model(ids.to(dev), steps=ids.shape[1] * gap)
+            for _ in range(length):
+                z = logits[0, -1].float()
+                if not allow_unknown and self.vocab.unk < z.numel():
+                    z[self.vocab.unk] = float('-inf')
+                if temperature > 0:
+                    z = z / temperature
+                    if top_k:
+                        kth = torch.topk(z, min(top_k, z.numel())).values[-1]
+                        z = z.masked_fill(z < kth, float('-inf'))
+                    nxt = int(torch.multinomial(torch.softmax(z, -1), 1))
+                else:
+                    nxt = int(z.argmax())
+                out.append(nxt)
+                logits, _ = self.model(torch.tensor([[nxt]], device=dev), steps=gap)
+        finally:
+            self.model.train(was)
+        return self.vocab.to_teacher(torch.tensor(out, dtype=torch.long)).tolist()
 
     # -- persistence -------------------------------------------------------- #
 

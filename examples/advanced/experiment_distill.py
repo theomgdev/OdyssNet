@@ -16,8 +16,10 @@ knowledge table spread over VRAM, RAM and disk.
     python experiment_distill.py --mode eval --run runs/qwen
     python experiment_distill.py --mode gen  --run runs/qwen --prompt "Once upon a time"
 
-    # 5. align it (optional): preference pairs, or the teacher as the judge
-    python experiment_distill.py --mode dpo  --run runs/qwen \\
+    # 5. align it (optional): instructions, preference pairs, the teacher as judge
+    python experiment_distill.py --mode sft  --run runs/qwen \\
+        --sft-data HuggingFaceH4/ultrachat_200k --split train_sft --steps 3000
+    python experiment_distill.py --mode dpo  --run runs/qwen --weights runs/qwen/aligned_sft.pt \\
         --pairs trl-lib/ultrafeedback_binarized --steps 2000
     python experiment_distill.py --mode grpo --run runs/qwen --steps 300
     python experiment_distill.py --mode gen  --run runs/qwen --weights runs/qwen/aligned_dpo.pt
@@ -42,7 +44,7 @@ import numpy as np
 import torch
 
 from odyssnet import OdyssNet, OdyssNetTrainer, set_seed
-from odyssnet.align import DPOTrainer, GRPOTrainer, TeacherReward
+from odyssnet.align import DPOTrainer, GRPOTrainer, SFTTrainer, TeacherReward
 from odyssnet.distill import (Distiller, FunctionTeacher, HFTeacher, TeacherCache,
                               VocabMap, run_teacher)
 from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper,
@@ -234,32 +236,106 @@ def as_text(value):
     """A dataset field as text: plain, or the last turn of a chat transcript."""
     if isinstance(value, list):
         if value and isinstance(value[-1], dict):
-            return value[-1].get('content', '')
+            return as_text(value[-1].get('content', ''))
         return ' '.join(map(str, value))
-    return str(value)
+    return '' if value is None else str(value)
 
 
-def load_pairs(args, encode, vocab):
-    """(prompt, chosen, rejected) in student ids, from a dataset or a JSONL file."""
-    if os.path.exists(args.pairs):
-        with open(args.pairs, encoding='utf-8') as f:
-            rows = [json.loads(line) for line in f if line.strip()]
-    else:
-        import datasets
-        name, _, config = args.pairs.partition(':')
-        rows = datasets.load_dataset(name, config or None, split=args.split, streaming=True)
-    student = lambda ids: vocab(torch.tensor(ids, dtype=torch.long)).tolist() if ids else []
+def is_chat(value):
+    return isinstance(value, list) and bool(value) and isinstance(value[0], dict)
+
+
+class ChatFormat:
+    """
+    How prompts and answers become text. SFT and DPO share it, so a model
+    aligned in two stages sees one prompt layout. A chat transcript becomes
+    "role: content" lines ending in "assistant:", made of words the student
+    saw while distilling; `template=True` uses the teacher's chat template
+    instead, whose special tokens the student only knows if the corpus had them.
+    """
+
+    def __init__(self, tokenizer=None, template=False):
+        self.tok = tokenizer
+        self.template = bool(template and getattr(tokenizer, 'chat_template', None))
+
+    def example(self, prompt, answer):
+        """(prompt, answer) text; a transcript in `answer` carries its own prompt."""
+        if is_chat(answer) and len(answer) > 1:
+            prompt = answer[:-1]
+        if not is_chat(prompt):
+            return as_text(prompt), as_text(answer)
+        if self.template:
+            text = self.tok.apply_chat_template(prompt, tokenize=False, add_generation_prompt=True)
+            return text, as_text(answer)
+        lines = ''.join(f"{t.get('role', 'user')}: {as_text(t.get('content', ''))}\n"
+                        for t in prompt)
+        return lines + 'assistant:', ' ' + as_text(answer).lstrip()
+
+
+def text_encoder(cfg, args):
+    """Teacher-token encoder and chat format for this run's teacher."""
+    import transformers
+    tok = transformers.AutoTokenizer.from_pretrained(cfg['teacher'])
+    encode = lambda s: tok(s, add_special_tokens=False)['input_ids'] if s else []
+    return encode, ChatFormat(tok, template=args.chat_template)
+
+
+def iter_rows(source, split):
+    """Rows of a JSONL file, or of a streamed Hugging Face dataset `name[:config]`."""
+    if os.path.exists(source):
+        with open(source, encoding='utf-8') as f:
+            return [json.loads(line) for line in f if line.strip()]
+    import datasets
+    name, _, config = source.partition(':')
+    return datasets.load_dataset(name, config or None, split=split, streaming=True)
+
+
+def shuffled(items, seed=0):
+    """A fixed shuffle, so the held-out slice is not just the file's first rows."""
+    order = np.random.default_rng(seed).permutation(len(items))
+    return [items[i] for i in order]
+
+
+def student_ids(vocab):
+    return lambda ids: vocab(torch.tensor(ids, dtype=torch.long)).tolist() if ids else []
+
+
+def load_examples(args, encode, vocab, fmt):
+    """
+    (prompt, answer) in student ids for SFT. A row is either `prompt` plus
+    `completion` (text, or chat turns), or one chat transcript (`messages`)
+    whose last turn is the answer.
+    """
+    student = student_ids(vocab)
     out = []
-    for row in rows:
-        chosen, rejected = row[args.chosen_field], row[args.rejected_field]
-        if args.prompt_field in row:
-            prompt = as_text(row[args.prompt_field])
-        else:   # chat transcripts that carry the prompt as their first turns
-            prompt = ' '.join(t.get('content', '') for t in chosen[:-1]) \
-                if isinstance(chosen, list) else ''
+    for row in iter_rows(args.sft_data, args.split):
+        if args.answer_field in row:
+            answer = row[args.answer_field]
+        elif args.messages_field in row:
+            answer = row[args.messages_field]
+        else:
+            continue
+        if is_chat(answer) and answer[-1].get('role', 'assistant') != 'assistant':
+            continue   # a transcript that ends on the user's turn has no answer to learn
+        prompt, answer = fmt.example(row.get(args.prompt_field), answer)
         p = encode(prompt)[-args.max_prompt:]
-        c = encode(as_text(chosen))[:args.max_answer]
-        r = encode(as_text(rejected))[:args.max_answer]
+        a = encode(answer)[:args.max_answer]
+        if p and a:
+            out.append((student(p), student(a)))
+        if len(out) >= args.pairs_limit:
+            break
+    return out
+
+
+def load_pairs(args, encode, vocab, fmt):
+    """(prompt, chosen, rejected) in student ids, from a dataset or a JSONL file."""
+    student = student_ids(vocab)
+    out = []
+    for row in iter_rows(args.pairs, args.split):
+        prompt = row.get(args.prompt_field)
+        p, c = fmt.example(prompt, row[args.chosen_field])
+        _, r = fmt.example(prompt, row[args.rejected_field])
+        p, c, r = encode(p)[-args.max_prompt:], encode(c)[:args.max_answer], encode(r)[:args.max_answer]
         if p and c and r and c != r:
             out.append((student(p), student(c), student(r)))
         if len(out) >= args.pairs_limit:
@@ -267,23 +343,55 @@ def load_pairs(args, encode, vocab):
     return out
 
 
+def held_out(items, what):
+    if len(items) < 2:
+        sys.exit(f"need at least 2 {what} (one is held out), got {len(items)}")
+    items = shuffled(items)
+    held = max(1, len(items) // 20)
+    return items[held:], items[:held]
+
+
+def mode_sft(args, examples=None):
+    """Supervised fine-tuning on prompt/answer data, the usual stage before DPO."""
+    cfg, d = open_run(args.run, args.device, weights=args.weights)
+    if examples is None:
+        encode, fmt = text_encoder(cfg, args)
+        examples = load_examples(args, encode, d.vocab, fmt)
+    print(f"sft examples: {len(examples):,}")
+    train, held = held_out(examples, 'examples')
+    sft = SFTTrainer(d.model, train, batch_size=args.align_batch, think_gap=cfg['think_gap'],
+                     eval_examples=held,
+                     trainer=OdyssNetTrainer(d.model, device=d.model.device))
+    before = sft.evaluate()
+    print(f"before: {fmt_eval(before)}")
+    sft.train(args.steps, log_every=max(1, args.steps // 20))
+    after = sft.evaluate()
+    print(f"after:  {fmt_eval(after)}")
+    path = os.path.join(args.run, 'aligned_sft.pt')
+    sft.save(path)
+    print(f"saved {path}")
+    return sft, before, after
+
+
+def fmt_eval(r):
+    return '  '.join(f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v}" for k, v in r.items())
+
+
 def mode_dpo(args, pairs=None):
     cfg, d = open_run(args.run, args.device, weights=args.weights)
     if pairs is None:
-        import transformers
-        tok = transformers.AutoTokenizer.from_pretrained(cfg['teacher'])
-        encode = lambda s: tok(s, add_special_tokens=False)['input_ids']
-        pairs = load_pairs(args, encode, d.vocab)
+        encode, fmt = text_encoder(cfg, args)
+        pairs = load_pairs(args, encode, d.vocab, fmt)
     print(f"preference pairs: {len(pairs):,}")
-    held = max(1, len(pairs) // 20)
-    dpo = DPOTrainer(d.model, pairs[held:], beta=args.beta, batch_size=args.align_batch,
-                     think_gap=cfg['think_gap'], eval_pairs=pairs[:held],
+    train, held = held_out(pairs, 'pairs')
+    dpo = DPOTrainer(d.model, train, beta=args.beta, batch_size=args.align_batch,
+                     think_gap=cfg['think_gap'], eval_pairs=held,
                      trainer=OdyssNetTrainer(d.model, device=d.model.device))
-    print(f"before: {dpo.evaluate()}")
+    print(f"before: {fmt_eval(dpo.evaluate())}")
     dpo.train(args.steps, log_every=max(1, args.steps // 20))
-    print(f"after:  {dpo.evaluate()}")
+    print(f"after:  {fmt_eval(dpo.evaluate())}")
     path = os.path.join(args.run, 'aligned_dpo.pt')
-    torch.save(d.model.state_dict(), path)
+    dpo.save(path)
     print(f"saved {path}")
     return dpo
 
@@ -308,7 +416,7 @@ def mode_grpo(args, teacher=None):
     grpo.train(args.steps, log_every=max(1, args.steps // 20))
     print(f"after:  mean teacher log-prob {grpo.evaluate(prompts[:16], samples=4):.3f}")
     path = os.path.join(args.run, 'aligned_grpo.pt')
-    torch.save(d.model.state_dict(), path)
+    grpo.save(path)
     print(f"saved {path}")
     return grpo
 
@@ -353,6 +461,10 @@ def mode_smoke(args):
             pairs.append((sid(tokens[s:s + 6]), sid(c), sid(c[torch.randperm(6, generator=g)])))
         align = argparse.Namespace(**{**vars(smoke), 'steps': 30, 'beta': 0.1,
                                       'align_batch': 8, 'weights': None})
+        examples = [(p, c) for p, c, _ in pairs]
+        _, before, after = mode_sft(align, examples=examples)
+        assert after['nll'] < before['nll'], (before, after)
+        align.weights = os.path.join(run, 'aligned_sft.pt')
         dpo = mode_dpo(align, pairs=pairs)
         assert dpo.evaluate()['pref_acc'] > 0.5
         align.weights, align.steps, align.length = os.path.join(run, 'aligned_dpo.pt'), 4, 6
@@ -367,7 +479,8 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--mode', default='smoke',
-                   choices=['plan', 'teach', 'train', 'eval', 'gen', 'dpo', 'grpo', 'smoke'])
+                   choices=['plan', 'teach', 'train', 'eval', 'gen', 'sft', 'dpo', 'grpo',
+                            'smoke'])
     p.add_argument('--run', default=None, help='run directory')
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     g = p.add_argument_group('teacher pass')
@@ -391,19 +504,27 @@ def parse_args():
     g.add_argument('--minutes', type=float, default=0)
     g.add_argument('--eval-every', type=int, default=1000)
     g.add_argument('--eval-chunks', type=int, default=64)
-    g = p.add_argument_group('alignment (dpo, grpo)')
+    g = p.add_argument_group('alignment (sft, dpo, grpo)')
     g.add_argument('--weights', default=None,
                    help='student weights to load over student.pt (e.g. an aligned_*.pt)')
+    g.add_argument('--sft-data', default=None,
+                   help='SFT examples: HF dataset name[:config] or a JSONL file')
     g.add_argument('--pairs', default=None,
                    help='preference pairs: HF dataset name[:config] or a JSONL file')
     g.add_argument('--prompt-field', default='prompt')
+    g.add_argument('--answer-field', default='completion', help='SFT answer field')
+    g.add_argument('--messages-field', default='messages',
+                   help='SFT chat transcript field, used when a row has no answer field')
+    g.add_argument('--chat-template', action='store_true',
+                   help="format chat turns with the teacher's chat template "
+                        "(default: plain 'role: content' lines)")
     g.add_argument('--chosen-field', default='chosen')
     g.add_argument('--rejected-field', default='rejected')
-    g.add_argument('--pairs-limit', type=int, default=20000)
+    g.add_argument('--pairs-limit', type=int, default=20000, help='SFT examples or pairs read')
     g.add_argument('--max-prompt', type=int, default=128, help='prompt tokens kept (tail)')
     g.add_argument('--max-answer', type=int, default=128, help='answer tokens kept (head)')
     g.add_argument('--beta', type=float, default=0.1)
-    g.add_argument('--align-batch', type=int, default=8, help='pairs, or prompts for GRPO')
+    g.add_argument('--align-batch', type=int, default=8, help='examples, pairs, or GRPO prompts per step')
     g.add_argument('--group', type=int, default=8, help='GRPO answers per prompt')
     g.add_argument('--prompts', type=int, default=2000, help='GRPO prompts cut from the corpus')
     g = p.add_argument_group('generation')
@@ -415,8 +536,10 @@ def parse_args():
         p.error('--run is required')
     if args.mode == 'train' and not args.steps and not args.minutes:
         p.error('give --steps or --minutes')
-    if args.mode in ('dpo', 'grpo') and not args.steps:
+    if args.mode in ('sft', 'dpo', 'grpo') and not args.steps:
         p.error('give --steps')
+    if args.mode == 'sft' and not args.sft_data:
+        p.error('give --sft-data')
     if args.mode == 'dpo' and not args.pairs:
         p.error('give --pairs')
     return args
@@ -426,7 +549,7 @@ def main():
     set_seed(42)
     args = parse_args()
     {'plan': mode_plan, 'teach': mode_teach, 'train': mode_train, 'eval': mode_eval,
-     'gen': mode_gen, 'dpo': mode_dpo, 'grpo': mode_grpo,
+     'gen': mode_gen, 'sft': mode_sft, 'dpo': mode_dpo, 'grpo': mode_grpo,
      'smoke': mode_smoke}[args.mode](args)
 
 
