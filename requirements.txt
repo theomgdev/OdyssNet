@@ -7,4 +7,6 @@ requests
 scikit-learn
 tokenizers
 tiktoken
+transformers
+psutil
 

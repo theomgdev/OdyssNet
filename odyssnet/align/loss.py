@@ -95,7 +95,8 @@ class GRPOLoss(nn.Module):
         adv = target[..., 2]
         n = mask.sum().clamp_min(1.0)
         pg = -(adv * lp * mask).sum() / n
-        r = (target[..., 3] - lp) * mask
+        # Clamped so a token the policy has all but ruled out cannot overflow exp.
+        r = ((target[..., 3] - lp) * mask).clamp(max=20.0)
         kl = ((torch.exp(r) - r - 1.0) * mask).sum() / n
         self.last = {'kl': kl.detach()}
         return pg + self.beta * kl

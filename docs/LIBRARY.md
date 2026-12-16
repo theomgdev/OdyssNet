@@ -342,9 +342,10 @@ Runs a single custom training step. Useful for custom loops (RL, Generative, etc
 *   `mask` (Tensor, optional): A binary or weighted mask `(Batch, Steps, Out)` to ignore specific steps or outputs during loss calculation. Useful for tasks with "thinking delays" or variable-length sequences.
 *   `output_transform` (Callable, optional): A function to transform the predicted outputs before loss calculation. Useful for reshaping logits (e.g., flatten for CrossEntropy) or applying custom activations.
 *   A step whose gradient norm is not finite is skipped with a `RuntimeWarning`: weights and optimizer state are left as they were.
+*   A `KnowledgeOdyssWrapper` model also gets its table rows stepped after the backward, with the AMP loss scale divided out (`trainer.loss_scale` holds the scale used).
 
 #### `trainer.predict(input_features, thinking_steps, full_sequence=False)`
-Runs inference in evaluation mode. Takes the same inputs as `train_batch`, integer index tensors included.
+Runs inference in evaluation mode from a reset state and puts the model back in the mode it was in. Takes the same inputs as `train_batch`, integer index tensors included.
 *   `full_sequence` (bool): If `True`, returns outputs for all time steps `(Batch, Steps, Out)`.
 
 #### `trainer.regenerate_synapses(threshold=0.01)`
@@ -626,13 +627,13 @@ d.train(seconds=2 * 3600, eval_every=1000, checkpoint='run/')
 |---|---|
 | `ContextHasher` | `(B, T)` tokens -> `(B, T, M)` addresses; chunked calls with a prefix match one whole call |
 | `KnowledgeTable` | rows over L1 VRAM / L2 pinned RAM / L3 memmap; `prefetch`, `assemble`, row-wise Adagrad `step`, `accumulate`, `place`, `save`/`open`, `export` (fp16, frozen), `merge` (count-weighted) |
-| `KnowledgeOdyssWrapper` | core + table + reader; `knowledge_step()` after each backward, `queue()` for a prefetched batch |
+| `KnowledgeOdyssWrapper` | core + table + reader; `train_batch` steps the rows a batch read (custom loops call `knowledge_step(grad_scale)`), `queue()` for a prefetched batch |
 | `plan_memory` | splits a table across this machine's free VRAM, RAM and disk |
 | `HFTeacher`, `FunctionTeacher` | `(tokens, k) -> (top-k ids, top-k log p, hidden)` |
 | `run_teacher` | the teacher pass: `TeacherCache` + harvest through `KnowledgeProjector` |
 | `VocabMap` | teacher ids -> a student vocabulary of the most frequent ids + one unknown |
 | `SparseKDLoss` | cross-entropy to the renormalised top-k, plus an optional hard-label weight |
-| `Distiller` | stream readers, prefetching loader, `train`, `evaluate` (KL, PPL, agreement), `generate`, `save`/`load` |
+| `Distiller` | stream readers, prefetching loader, `train`, `evaluate` (KL, PPL, agreement), `generate` (never samples the unknown id unless `allow_unknown`), `save`/`load` |
 
 Measured on CPU with `examples/advanced/convergence_knowledge_transfer.py`: a
 student trained on facts about half of 400 subjects recalls **79.5%** of the
@@ -656,7 +657,9 @@ are scored, every sequence starts from a cold state, and training runs through
 ```python
 from odyssnet.align import SFTTrainer, DPOTrainer, GRPOTrainer, TeacherReward
 
-SFTTrainer(model, [(prompt, answer), ...], think_gap=1).train(2000)
+sft = SFTTrainer(model, [(prompt, answer), ...], think_gap=1, eval_examples=held_out)
+sft.train(2000); print(sft.evaluate())        # nll, ppl, acc on held-out answers
+sft.save('aligned_sft.pt')                    # every trainer: weights, plus a trained table
 dpo = DPOTrainer(model, [(prompt, chosen, rejected), ...], beta=0.1,
                  think_gap=1, eval_pairs=held_out)
 dpo.train(500); print(dpo.evaluate())        # pref_acc, margin, likelier
@@ -667,7 +670,7 @@ reward_fn = TeacherReward(HFTeacher('Qwen/Qwen3.5-0.8B'), vocab)   # the teacher
 
 | piece | what it does |
 |---|---|
-| `SFTTrainer` / `SFTLoss` | answer-token NLL; the usual first stage |
+| `SFTTrainer` / `SFTLoss` | answer-token NLL; the usual first stage; `evaluate()` gives held-out NLL, perplexity and top-1 accuracy |
 | `DPOTrainer` / `DPOLoss` | Direct Preference Optimization (`kind='sigmoid'`) or IPO (`'ipo'`); reference log-probs scored once up front, so one model in memory; `sft_weight` (trainer default 1.0) adds the chosen answer's NLL |
 | `GRPOTrainer` / `GRPOLoss` | `group` sampled answers per prompt, advantage = reward against the group mean; KL to a frozen copy of the starting model weighted by `beta` |
 | `TeacherReward` | a distillation teacher's mean log-probability of the answer, as the reward |
@@ -685,9 +688,15 @@ base model that copies or reverses `? a b c` about equally (46.9% / 46.6%) is
 told that reversing is better on 700 prompts; on 200 prompts never seen in any
 stage it reverses **93.4%** after DPO and **94.1%** after GRPO, while pure DPO
 (`sft_weight=0`) produces neither answer 96.2% of the time.
-`experiment_distill.py --mode dpo|grpo` runs both on a distilled student, from
-a preference dataset (`--pairs`, e.g. `trl-lib/ultrafeedback_binarized`) or with
-the teacher as the judge.
+`experiment_distill.py --mode sft|dpo|grpo` runs the three stages on a distilled
+student: SFT from prompt/completion rows or chat transcripts (`--sft-data`,
+e.g. `HuggingFaceH4/ultrachat_200k`), DPO from a preference dataset (`--pairs`,
+e.g. `trl-lib/ultrafeedback_binarized`), GRPO with the teacher as the judge.
+SFT and DPO share one chat layout, plain `role: content` lines in the words the
+student was distilled on (`--chat-template` uses the teacher's template instead).
+
+Empty example, pair or prompt lists, a GRPO prompt without tokens and a GRPO
+`group` below 2 raise `ValueError` rather than looping or learning nothing.
 
 ---
 
@@ -951,17 +960,18 @@ The `odyssstore` module provides checkpoint management utilities, including a un
 ### Functions
 
 #### `save_checkpoint(model, optimizer, epoch, loss, path, extra_data=None, trainer_state=None)`
-Saves a training checkpoint to disk. Pass `trainer_state=trainer.state_dict()` to also persist the trainer's runtime state (step counter, scaler, persistent gradients). The file is written beside `path` and renamed over it, so an interrupted save leaves the previous checkpoint intact.
+Saves a training checkpoint to disk; `optimizer=None` saves the weights only. Pass `trainer_state=trainer.state_dict()` to also persist the trainer's runtime state (step counter, scaler, persistent gradients). The file is written beside `path` and renamed over it, so an interrupted save leaves the previous checkpoint intact.
 
 #### `load_checkpoint(model, optimizer, path, device='cpu', strict=True, lr=None, trainer=None)`
 Loads a checkpoint. Set `strict=False` to skip missing or unexpected keys; a size mismatch raises either way, so use `transplant_weights` to load across sizes. Pass `lr` to overwrite the saved learning rate after loading. Pass `trainer` (an `OdyssNetTrainer` instance) to restore runtime trainer state (step counter, scaler, persistent gradients).
 
-#### `transplant_weights(model, checkpoint_path, device='cpu', verbose=True)`
+#### `transplant_weights(model, checkpoint_path, device='cpu', verbose=True, init_new='micro_quiet_warm')`
 🧬 **Weight Transplantation**: Transfers learned weights from a checkpoint to a model, **even if the number of neurons is different**.
 
 *   **Scaling Up**: Start a 512-neuron model with knowledge from a 256-neuron model. The overlapping 256×256 region is copied, the rest stays initialized.
-*   **Scaling Down**: Compress a 1024-neuron model into a 256-neuron model. The most "central" 256×256 weights are preserved.
+*   **Scaling Down**: Compress a 1024-neuron model into a 256-neuron model. The first 256×256 block (neurons 0–255) is kept.
 *   **Warm Starts**: Any learned weights are better than random. Gradients will find their way faster.
+*   **New regions**: the non-overlapping part of `W` and the core projections is filled with the `init_new` strategy.
 
 ```python
 from odyssnet import OdyssNet, transplant_weights
@@ -976,7 +986,7 @@ transplant_weights(big_model, 'small_model_checkpoint.pth')
 ```
 
 #### `get_checkpoint_info(path, device='cpu')`
-Reads checkpoint metadata (epoch, loss, num_neurons) without loading into a model.
+Reads checkpoint metadata (epoch, loss, num_neurons, total_params, keys) without loading into a model. A wrapped core (`model.W`) is read too.
 
 ---
 
@@ -988,6 +998,7 @@ OdyssNet supports dynamic growth, allowing you to add neurons to a live network 
 Dynamically adds `amount` empty neurons to the model.
 *   **Continuity**: Optimizers are migrated, so momentum and history are preserved.
 *   **State**: The training state is preserved.
+*   **Wrappers**: on a `KnowledgeOdyssWrapper` the core grows and the reader keeps its optimizer state.
 
 ```python
 # Add 1 neuron if loss stagnates

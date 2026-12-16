@@ -301,6 +301,16 @@ class TestPredict:
         pred = t.predict(x, thinking_steps=5, full_sequence=True)
         assert pred.shape == (4, 5, 2)
 
+    def test_predict_restores_the_model_mode(self):
+        model = _model()
+        t = _trainer(model)
+        model.train()
+        t.predict(_batch(), thinking_steps=3)
+        assert model.training
+        model.eval()
+        t.predict(_batch(), thinking_steps=3)
+        assert not model.training
+
     def test_predict_is_deterministic_in_eval(self):
         model = _model()
         t = _trainer(model)

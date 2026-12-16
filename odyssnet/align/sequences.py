@@ -64,6 +64,8 @@ def sample(model, prompt, n=1, max_new=32, think_gap=0, temperature=1.0, top_k=0
     prompt into each new token, so this is the same distribution the trainers
     score in one pass. An answer stops after `eos_id`, which it keeps.
     """
+    if not len(prompt):
+        raise ValueError("sample needs at least one prompt token")
     was = model.training
     model.eval()
     gap = int(think_gap) + 1

@@ -21,7 +21,9 @@ What this buys:
   token; the core does the same work whether the table holds a million rows or
   a billion.
 - **Rows are not parameters.** The optimizer never sees them. They train by
-  row-wise Adagrad in `knowledge_step()`, on the rows a batch touched only.
+  row-wise Adagrad on the rows a batch touched only. `OdyssNetTrainer.train_batch`
+  applies it after each backward, dividing out the AMP loss scale; a custom
+  loop calls `knowledge_step(grad_scale)` itself.
 - **The core is unchanged until the table holds something.** A zero row reads
   as zero input and the reader is built under a forked RNG, so a wrapped core
   at a given seed is the bare core.
@@ -38,7 +40,7 @@ table = KnowledgeTable(1 << 26, 64, root='know/', device='cuda',
 model = KnowledgeOdyssWrapper(core, table, ContextHasher(table.rows))
 
 logits, h = model(tokens, steps=T)             # hash, gather, read, step
-trainer.train_batch(...); model.knowledge_step()
+trainer.train_batch(...)                      # also steps the rows it read
 ```
 
 Streaming works without help: a call with no `knowledge=` hashes its tokens
@@ -93,19 +95,21 @@ TeacherCache ──► Distiller ──► student core + reader + table rows
    prefetches its rows. The loss is `SparseKDLoss`: cross-entropy to the
    teacher's renormalised top-k, plus `hard_weight` of the corpus's next token.
    `evaluate()` reports held-out KL, perplexity and top-1 agreement with the
-   teacher; `generate()` samples; `save()`/`load()` resume.
+   teacher; `generate()` samples (never the unknown id unless
+   `allow_unknown=True`); `save()`/`load()` resume.
 
 `HFTeacher` wraps any Hugging Face causal LM, including image-text-to-text
 checkpoints whose text decoder `AutoModelForCausalLM` does not map
 (Qwen3.5). `FunctionTeacher` wraps any callable, which is how the tests and the
 knowledge probe use oracles. The end-to-end script is
 `examples/advanced/experiment_distill.py` (`--mode plan|teach|train|eval|gen`,
-and `--mode smoke` for the whole loop on CPU).
+`--mode sft|dpo|grpo` to align the student afterwards, and `--mode smoke` for
+the whole loop on CPU).
 
 ## Managing tables
 
 - `table.save(extra)` / `KnowledgeTable.open(root, ...)` reopen in place; rows
-  are not copied.
+  are not copied. A later `save()` without `extra` keeps the stored one.
 - `table.export(root, dtype=torch.float16)` writes a frozen copy without the
   Adagrad column, at half the bytes, for inference.
 - `table.merge(other)` folds another table with the same hasher in, row by row,

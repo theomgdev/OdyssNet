@@ -12,7 +12,10 @@ class Neurogenesis:
         Dynamically adds neurons to the network while preserving state and memory.
         
         Args:
-            model (OdyssNet): The model to expand.
+            model (OdyssNet): The model to expand. A wrapper that holds its
+                core as `.model` (e.g. KnowledgeOdyssWrapper) grows that core;
+                the new optimizer covers the whole wrapper and its own
+                parameters keep their optimizer state.
             optimizer (torch.optim.Optimizer): The current optimizer.
             amount (int): Number of neurons to add.
             verbose (bool): Whether to print status.
@@ -20,6 +23,10 @@ class Neurogenesis:
         Returns:
             torch.optim.Optimizer: The new optimizer instance.
         """
+        owner = model
+        if not hasattr(model, 'B') and isinstance(getattr(model, 'model', None), nn.Module):
+            model = model.model
+
         if verbose:
             print(f"\nNeurogenesis: Growing Network {model.num_neurons} -> {model.num_neurons + amount} Neurons")
         
@@ -275,7 +282,7 @@ class Neurogenesis:
             # forwarded explicitly or a customized brake is silently lost the
             # moment the network grows.
             new_opt = ChaosGrad.from_model(
-                model,
+                owner,
                 lr=group.get('lr'),
                 betas=group.get('betas', (0.9, 0.999)),
                 beta3=group.get('beta3'),
@@ -309,7 +316,7 @@ class Neurogenesis:
         else:
             try:
                 new_opt = optimizer_cls(
-                    model.parameters(),
+                    owner.parameters(),
                     lr=group.get('lr', 0.001),
                     weight_decay=group.get('weight_decay', 0),
                     betas=group.get('betas', (0.9, 0.999)),
@@ -317,7 +324,7 @@ class Neurogenesis:
                 )
             except Exception as e:
                 print(f"WARNING: Optimizer re-init failed: {e}. Falling back to standard AdamW.")
-                new_opt = torch.optim.AdamW(model.parameters(), lr=group.get('lr', 0.001))
+                new_opt = torch.optim.AdamW(owner.parameters(), lr=group.get('lr', 0.001))
 
         # Migrate internal optimizer state
         def transfer_state(old_p, new_p, is_matrix=False):
@@ -411,6 +418,13 @@ class Neurogenesis:
                 transfer_state(old_proj_param, model.proj.weight, is_matrix=True)
             if old_decoder_param is not None and hasattr(model, 'output_decoder') and model.output_decoder is not None:
                 transfer_state(old_decoder_param, model.output_decoder.weight, is_matrix=True)
+            if owner is not model:
+                # The wrapper's own parameters did not change: same tensors,
+                # same state.
+                core = {id(p) for p in model.parameters()}
+                for p in owner.parameters():
+                    if id(p) not in core and p in old_opt.state:
+                        new_opt.state[p] = old_opt.state[p]
 
             if verbose:
                 print("   OK: Optimizer state transferred (momentum preserved)")

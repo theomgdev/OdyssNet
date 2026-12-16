@@ -372,17 +372,23 @@ class KnowledgeTable:
             m.flush()
 
     def save(self, extra=None):
-        """Flush and write `manifest.json`; `extra` carries the caller's config."""
+        """
+        Flush and write `manifest.json`; `extra` carries the caller's config.
+        Without `extra`, the config of the last save or `open` is kept.
+        """
         if self.root is None:
             raise ValueError("an in-memory table has no root to save to")
         self.flush()
+        if extra is None:
+            extra = getattr(self, 'manifest', {}).get('extra', {})
         manifest = {'format': 1, 'rows': self.rows, 'dim': self.dim,
                     'dtype': _NAMES[self.dtype], 'trainable': self.trainable,
-                    'lr': self.lr, 'extra': extra or {}}
+                    'lr': self.lr, 'extra': extra}
         tmp = os.path.join(self.root, 'manifest.json.tmp')
         with open(tmp, 'w') as f:
             json.dump(manifest, f, indent=1)
         os.replace(tmp, os.path.join(self.root, 'manifest.json'))
+        self.manifest = manifest
 
     @classmethod
     def open(cls, root, device='cpu', l1_bytes=0, l2_bytes=0, lr=None,
@@ -423,6 +429,9 @@ class KnowledgeTable:
             raise ValueError("tables differ in rows or dim")
         self.flush()
         other.flush()
+        # L3 now holds every row; drop the resident copies so `place` below
+        # reloads the merged rows instead of writing the stale ones back.
+        self._l1_ids = self._l2_ids = torch.zeros(0, dtype=torch.long)
         for s in range(0, self.rows, chunk):
             ca = self.counts[s:s + chunk].unsqueeze(1)
             cb = other.counts[s:s + chunk].unsqueeze(1)
@@ -485,7 +494,7 @@ class KnowledgeOdyssWrapper(nn.Module):
         table = KnowledgeTable(rows=1 << 22, dim=64, root='know/', device=dev)
         model = KnowledgeOdyssWrapper(core, table, ContextHasher(table.rows))
         logits, h = model(tokens, steps=T)   # lookup, read, step
-        trainer.train_batch(...); model.knowledge_step()
+        trainer.train_batch(...)   # also steps the rows the batch read
 
     Without `knowledge=`, a call hashes its own tokens against the tail of the
     previous call, so chunked streaming and one-token generation address the
@@ -498,7 +507,9 @@ class KnowledgeOdyssWrapper(nn.Module):
     is keyed on the teacher's vocabulary so that it outlives any one student.
 
     Table rows are not parameters: the optimizer never sees them.
-    `knowledge_step()` applies their gradients after each backward.
+    `knowledge_step(grad_scale)` applies their gradients; `OdyssNetTrainer.
+    train_batch` calls it after each backward with the AMP loss scale it used.
+    A custom loop calls it itself, dividing out its own loss scale.
     """
 
     _PROXIED = ('num_neurons', 'input_ids', 'output_ids', 'vocab_size',

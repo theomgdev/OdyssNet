@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "odyssnet"
-version = "4.3.0"
+version = "4.4.0"
 description = "Temporal Depth replaces Spatial Depth — zero-hidden-layer neural networks via trainable chaos dynamics"
 readme = "README.md"
 license = {text = "MIT"}
@@ -30,6 +30,12 @@ dependencies = [
     "matplotlib",
 ]
 
+[project.urls]
+Homepage = "https://github.com/theomgdev/OdyssNet"
+Repository = "https://github.com/theomgdev/OdyssNet"
+Issues = "https://github.com/theomgdev/OdyssNet/issues"
+Changelog = "https://github.com/theomgdev/OdyssNet/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
 dev = [
     "pytest",
@@ -44,6 +50,7 @@ llm = [
 ]
 distill = [
     "transformers",
+    "datasets",
     "psutil",
 ]
 all = [

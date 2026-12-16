@@ -2,6 +2,9 @@
 
 **OdyssNet is the proof that Time is the ultimate Hidden Layer.**
 
+**English** | [Türkçe](README_TR.md)
+
+[![CI](https://github.com/theomgdev/OdyssNet/actions/workflows/ci.yml/badge.svg)](https://github.com/theomgdev/OdyssNet/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![follows Keel](https://img.shields.io/badge/follows-Keel-1f6feb)](https://github.com/theomgdev/keel)
@@ -43,7 +46,7 @@ OdyssNet achieves its efficiency through **Space-Time Trade-off**. Instead of ad
 *   **Heterogeneous Synaptic Plasticity:** Optional online Hebbian learning (`hebb_type='temporal'|'spatial'|'both'`, `hebb_res='neuron'|'global'`): the network accumulates correlations *per example* and learns *how fast to learn* via fully differentiable logit parameters (`t_hebb_factor`, `s_hebb_decay`, etc.). The plastic contribution is scaled by a zero-initialized gain, so switching it on changes nothing until training decides otherwise, which makes `hebb_type` an exact control. The trace is kept as the writes it is made of rather than as a matrix, so it costs `steps x batch x N` and never assembles one. Ablate it: measured, it helps on sequential tasks and hurts where attention already covers the same ground.
 *   **Collective Memory Across Bodies:** The persistent Hebbian buffer holds the batch mean of the live traces and is handed back to every row on the next call, so a batch can be run as a *colony*: independent bodies with private inputs and outputs, one shared memory living on the core. What one body learns at run time (no gradient, no weight update) every other body can read, including a body built after the fact. Measured in `convergence_hive_mind.py`.
 *   **Knowledge Tables and Distillation:** The core reasons; a table knows. Each token reads rows addressed by a hash of its last few tokens, so a chunk's rows are known before it runs and stream in from RAM or disk while the previous chunk computes, which lets the table outgrow VRAM. `odyssnet.distill` runs a teacher LLM (e.g. Qwen3.5-0.8B) once, folds its hidden states into those rows and trains the student to read them. See `docs/KNOWLEDGE.md`.
-*   **Alignment (SFT, DPO, GRPO):** `odyssnet.align` tunes a pretrained or distilled core toward preference pairs or a reward, with the distillation teacher available as the judge. Knowledge tables stay frozen while aligning, so behaviour changes and the facts do not.
+*   **Alignment (SFT, DPO, GRPO):** `odyssnet.align` tunes a pretrained or distilled core on instruction data, preference pairs or a reward, with the distillation teacher available as the judge. Knowledge tables stay frozen while aligning, so behaviour changes and the facts do not.
 *   **Skill Transfer via Transplantation:** Learned temporal skills can be transplanted across model sizes and re-used in new tasks.
 *   **Living Dynamics:** Demonstrates **Willpower** (Latch), **Rhythm** (Stopwatch), and **Resonance** (Sine Wave).
 
@@ -111,8 +114,8 @@ pip install -e .
 pip install -r requirements.txt
 ```
 
-> **Note on CUDA:** The `requirements.txt` points to CUDA 11.8 compatible PyTorch. If you have a newer GPU (RTX 4000/5000), you might need to install PyTorch manually:
-> `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121`
+> **Note on CUDA:** The `requirements.txt` points to CUDA 11.8 compatible PyTorch. A newer GPU needs a newer build, installed manually (RTX 5000 series: CUDA 12.8 or later):
+> `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128`
 
 ### Quick Start
 

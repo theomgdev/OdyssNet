@@ -247,6 +247,12 @@ OdyssNet is a research library for a non-layered recurrent architecture: a singl
 
 **`odyssnet/utils/neurogenesis.py`**: grows the network in place (pads W/B/buffers/Hebbian state top-left) and migrates the optimizer — ChaosGrad gets rebuilt via `from_model` with its per-family `d` estimates carried over; per-param state tensors are padded by `transfer_state` (which distinguishes param-shaped tensors from 0-dim metadata — a shape-comparison bug here once silently corrupted post-expansion training).
 
+**`odyssnet/state_memory/`**: `StateVault` (content-addressed state memory, see `docs/STATE_VAULT.md`) and knowledge tables (`docs/KNOWLEDGE.md`). A `KnowledgeTable` row is addressed by a hash of the last few tokens (`ContextHasher`), so a chunk's rows are known before it runs and are gathered from VRAM/RAM/disk ahead of time. Rows are not parameters: they take a row-wise Adagrad step in `knowledge_step(grad_scale)`, which `OdyssNetTrainer.train_batch` calls after each backward with the AMP loss scale it used; a hand-written loop must divide its own scale out. A zero row reads as zero input and the reader is built under a forked RNG, so a wrapped core at a seed is the bare core.
+
+**`odyssnet/distill/`**: `run_teacher` records a teacher's top-k log-probs once (`TeacherCache`) and harvests its hidden states into the table; `Distiller` trains the student from the cache. Tables stay keyed on teacher ids (`token_map=vocab.to_teacher`), so one table outlives any student vocabulary.
+
+**`odyssnet/align/`**: SFT, DPO and GRPO over packed float targets (`[next, mask, ...]`), every sequence from a cold state. `sample()` must stay equal to one-pass `sequence_logprobs` (tested), or GRPO stops being on-policy. A knowledge table is frozen while aligning unless `train_table=True`; the GRPO reference shares it. `DPOTrainer` keeps `sft_weight=1.0` by default because pure DPO collapses when chosen and rejected share tokens (`convergence_alignment.py`).
+
 **`odyssnet/utils/odyssstore.py`**: checkpointing plus `transplant_weights` (loads a smaller trained model into the top-left corner of a bigger one — the skill-transfer experiments depend on this).
 
 ### Conventions (from CONTRIBUTING.md)
@@ -263,7 +269,7 @@ OdyssNet is a research library for a non-layered recurrent architecture: a singl
 
 ### CI
 
-GitHub Actions runs `python -m pytest tests/ -v` on Python 3.10–3.12 (CPU). Tests must stay CPU-safe and fast; anything CUDA-dependent needs a skip guard.
+GitHub Actions runs `python -m pytest tests/ -v` on Python 3.10–3.13 (CPU). Tests must stay CPU-safe and fast; anything CUDA-dependent needs a skip guard.
 
 ## Is this working?
 

@@ -151,3 +151,39 @@ def test_hf_teacher_top_k_matches_the_full_logits():
     assert torch.equal(ids, ref_ids)
     assert torch.allclose(logp, ref, atol=1e-5)
     assert hidden.shape == (2, 9, t.hidden_size) and t.vocab_size == 120
+
+
+def test_generate_skips_the_unknown_id_and_restores_mode(tmp_path):
+    toks, teacher, _ = world(2000)
+    cache, _ = run_teacher(teacher, toks, str(tmp_path / 'c'), k=4, window=200, log_every=0)
+    vocab = VocabMap.from_counts(np.load(str(tmp_path / 'c' / 'counts.npy')), 6)
+    set_seed(0)
+    student = OdyssNet(24, input_ids=list(range(6)), output_ids=list(range(6, 12)),
+                       vocab_size=vocab.size)
+    d = Distiller(student, cache, vocab=vocab, seq_len=16, batch_size=4, log=None)
+    plain = student.forward
+
+    def unknown_first(*a, **kw):   # make the unknown id the likeliest output
+        logits, state = plain(*a, **kw)
+        logits = logits.clone()
+        logits[..., vocab.unk] += 100.0
+        return logits, state
+    student.forward = unknown_first
+    student.train()
+    out = d.generate(toks[:4].tolist(), length=8, temperature=0)
+    assert -1 not in out and len(out) == 8
+    assert student.training
+    assert d.generate(toks[:4].tolist(), length=3, temperature=0, allow_unknown=True) == [-1] * 3
+    with pytest.raises(ValueError):
+        d.generate([], length=3)
+
+
+def test_evaluate_without_held_out_chunks_raises(tmp_path):
+    toks, teacher, _ = world(2000)
+    cache, _ = run_teacher(teacher, toks, str(tmp_path / 'c'), k=4, window=200, log_every=0)
+    set_seed(0)
+    student = OdyssNet(24, input_ids=list(range(6)), output_ids=list(range(6, 12)),
+                       vocab_size=V)
+    d = Distiller(student, cache, seq_len=16, batch_size=4, eval_tokens=10, log=None)
+    with pytest.raises(ValueError):
+        d.evaluate()
