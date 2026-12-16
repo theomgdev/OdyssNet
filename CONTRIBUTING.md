@@ -36,6 +36,7 @@ odyssnet/              # Library source code
   utils/               # Data, checkpointing, neurogenesis, history
   state_memory/        # StateVault and knowledge tables (VRAM/RAM/disk)
   distill/             # Teacher caches, harvesting, KD loss, Distiller
+  align/               # SFT, DPO, GRPO
 tests/                 # Test suite (mirrors odyssnet/ structure)
 examples/              # Core validation scripts (identity, XOR, MNIST)
   advanced/            # Complex experiments (reasoning, generation, transfer)
@@ -564,7 +565,7 @@ When modifying the library itself (not examples), follow these additional rules:
 
 ### Tests
 - Every change to a public interface must have a corresponding test update under `tests/`.
-- The test suite mirrors `odyssnet/`: `tests/core/`, `tests/training/`, `tests/utils/`, `tests/state_memory/`, `tests/distill/`. Place new tests in the matching subdirectory.
+- The test suite mirrors `odyssnet/`: `tests/core/`, `tests/training/`, `tests/utils/`, `tests/state_memory/`, `tests/distill/`, `tests/align/`. Place new tests in the matching subdirectory.
 - New behavior requires new test cases. Changed signatures require updated tests. Deleted code requires removed orphaned tests.
 - Run `python -m pytest tests/` or just `pytest tests/`(but not recommended as it will not see your env setup) after every change to confirm the suite stays green.
 
