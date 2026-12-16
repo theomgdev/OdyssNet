@@ -16,6 +16,12 @@ knowledge table spread over VRAM, RAM and disk.
     python experiment_distill.py --mode eval --run runs/qwen
     python experiment_distill.py --mode gen  --run runs/qwen --prompt "Once upon a time"
 
+    # 5. align it (optional): preference pairs, or the teacher as the judge
+    python experiment_distill.py --mode dpo  --run runs/qwen \\
+        --pairs trl-lib/ultrafeedback_binarized --steps 2000
+    python experiment_distill.py --mode grpo --run runs/qwen --steps 300
+    python experiment_distill.py --mode gen  --run runs/qwen --weights runs/qwen/aligned_dpo.pt
+
     # the whole loop on CPU with a tiny random teacher, in a minute
     python experiment_distill.py --mode smoke
 
@@ -35,7 +41,8 @@ import tempfile
 import numpy as np
 import torch
 
-from odyssnet import OdyssNet, set_seed
+from odyssnet import OdyssNet, OdyssNetTrainer, set_seed
+from odyssnet.align import DPOTrainer, GRPOTrainer, TeacherReward
 from odyssnet.distill import (Distiller, FunctionTeacher, HFTeacher, TeacherCache,
                               VocabMap, run_teacher)
 from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper,
@@ -129,7 +136,7 @@ def student_for(cfg, vocab_size, device):
     return core
 
 
-def open_run(run, device, table_mode='r'):
+def open_run(run, device, table_mode='r', weights=None):
     with open(os.path.join(run, 'config.json')) as f:
         cfg = json.load(f)
     vocab = VocabMap.load(os.path.join(run, 'vocab.npz'))
@@ -146,6 +153,9 @@ def open_run(run, device, table_mode='r'):
     if os.path.exists(os.path.join(run, 'student.pt')):
         d.load(run)
         print(f"resumed at step {d.step:,} ({d.tokens_seen:,} tokens)")
+    if weights:
+        model.load_state_dict(torch.load(weights, map_location=device))
+        print(f"weights: {weights}")
     return cfg, d
 
 
@@ -202,12 +212,12 @@ def mode_train(args):
 
 
 def mode_eval(args):
-    _, d = open_run(args.run, args.device)
+    _, d = open_run(args.run, args.device, weights=args.weights)
     print(json.dumps(d.evaluate(max_chunks=args.eval_chunks), indent=1))
 
 
 def mode_gen(args, decode=None, encode=None):
-    cfg, d = open_run(args.run, args.device)
+    cfg, d = open_run(args.run, args.device, weights=args.weights)
     if encode is None:
         import transformers
         tok = transformers.AutoTokenizer.from_pretrained(cfg['teacher'])
@@ -216,6 +226,91 @@ def mode_gen(args, decode=None, encode=None):
     ids = d.generate(encode(args.prompt), length=args.length,
                      temperature=args.sample_temperature)
     print(args.prompt + decode(ids))
+
+
+# -- alignment ------------------------------------------------------------------- #
+
+def as_text(value):
+    """A dataset field as text: plain, or the last turn of a chat transcript."""
+    if isinstance(value, list):
+        if value and isinstance(value[-1], dict):
+            return value[-1].get('content', '')
+        return ' '.join(map(str, value))
+    return str(value)
+
+
+def load_pairs(args, encode, vocab):
+    """(prompt, chosen, rejected) in student ids, from a dataset or a JSONL file."""
+    if os.path.exists(args.pairs):
+        with open(args.pairs, encoding='utf-8') as f:
+            rows = [json.loads(line) for line in f if line.strip()]
+    else:
+        import datasets
+        name, _, config = args.pairs.partition(':')
+        rows = datasets.load_dataset(name, config or None, split=args.split, streaming=True)
+    student = lambda ids: vocab(torch.tensor(ids, dtype=torch.long)).tolist() if ids else []
+    out = []
+    for row in rows:
+        chosen, rejected = row[args.chosen_field], row[args.rejected_field]
+        if args.prompt_field in row:
+            prompt = as_text(row[args.prompt_field])
+        else:   # chat transcripts that carry the prompt as their first turns
+            prompt = ' '.join(t.get('content', '') for t in chosen[:-1]) \
+                if isinstance(chosen, list) else ''
+        p = encode(prompt)[-args.max_prompt:]
+        c = encode(as_text(chosen))[:args.max_answer]
+        r = encode(as_text(rejected))[:args.max_answer]
+        if p and c and r and c != r:
+            out.append((student(p), student(c), student(r)))
+        if len(out) >= args.pairs_limit:
+            break
+    return out
+
+
+def mode_dpo(args, pairs=None):
+    cfg, d = open_run(args.run, args.device, weights=args.weights)
+    if pairs is None:
+        import transformers
+        tok = transformers.AutoTokenizer.from_pretrained(cfg['teacher'])
+        encode = lambda s: tok(s, add_special_tokens=False)['input_ids']
+        pairs = load_pairs(args, encode, d.vocab)
+    print(f"preference pairs: {len(pairs):,}")
+    held = max(1, len(pairs) // 20)
+    dpo = DPOTrainer(d.model, pairs[held:], beta=args.beta, batch_size=args.align_batch,
+                     think_gap=cfg['think_gap'], eval_pairs=pairs[:held],
+                     trainer=OdyssNetTrainer(d.model, device=d.model.device))
+    print(f"before: {dpo.evaluate()}")
+    dpo.train(args.steps, log_every=max(1, args.steps // 20))
+    print(f"after:  {dpo.evaluate()}")
+    path = os.path.join(args.run, 'aligned_dpo.pt')
+    torch.save(d.model.state_dict(), path)
+    print(f"saved {path}")
+    return dpo
+
+
+def mode_grpo(args, teacher=None):
+    """GRPO with the teacher as the judge, on prompts cut from the corpus."""
+    cfg, d = open_run(args.run, args.device, weights=args.weights)
+    if teacher is None:
+        teacher = HFTeacher(cfg['teacher'], device=args.device,
+                            dtype=torch.bfloat16 if 'cuda' in args.device else torch.float32)
+    tokens = d.arrays[0]
+    g = np.random.default_rng(0)
+    starts = g.integers(0, len(tokens) - args.max_prompt, size=args.prompts)
+    prompts = [d.vocab(torch.as_tensor(tokens[s:s + args.max_prompt].astype(np.int64))).tolist()
+               for s in starts]
+    reward = TeacherReward(teacher, d.vocab, k=64)
+    grpo = GRPOTrainer(d.model, prompts, reward, group=args.group,
+                       prompts_per_step=args.align_batch, max_new=args.length,
+                       temperature=args.sample_temperature, think_gap=cfg['think_gap'],
+                       trainer=OdyssNetTrainer(d.model, device=d.model.device))
+    print(f"before: mean teacher log-prob {grpo.evaluate(prompts[:16], samples=4):.3f}")
+    grpo.train(args.steps, log_every=max(1, args.steps // 20))
+    print(f"after:  mean teacher log-prob {grpo.evaluate(prompts[:16], samples=4):.3f}")
+    path = os.path.join(args.run, 'aligned_grpo.pt')
+    torch.save(d.model.state_dict(), path)
+    print(f"saved {path}")
+    return grpo
 
 
 def mode_smoke(args):
@@ -248,6 +343,21 @@ def mode_smoke(args):
         mode_train(smoke)
         mode_gen(smoke, encode=lambda s: tokens[:6].tolist(),
                  decode=lambda ids: ' ' + ' '.join(map(str, ids)))
+        # Alignment: prefer the corpus's own continuation over a shuffled one.
+        vocab = VocabMap.load(os.path.join(run, 'vocab.npz'))
+        sid = lambda t: vocab(t.long()).tolist()
+        pairs = []
+        for i in range(64):
+            s = 7 * i
+            c = tokens[s + 6:s + 12]
+            pairs.append((sid(tokens[s:s + 6]), sid(c), sid(c[torch.randperm(6, generator=g)])))
+        align = argparse.Namespace(**{**vars(smoke), 'steps': 30, 'beta': 0.1,
+                                      'align_batch': 8, 'weights': None})
+        dpo = mode_dpo(align, pairs=pairs)
+        assert dpo.evaluate()['pref_acc'] > 0.5
+        align.weights, align.steps, align.length = os.path.join(run, 'aligned_dpo.pt'), 4, 6
+        align.prompts, align.group = 16, 4
+        mode_grpo(align, teacher=teacher)
         print("✅ smoke run finished")
     finally:
         shutil.rmtree(run, ignore_errors=True)
@@ -257,7 +367,7 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--mode', default='smoke',
-                   choices=['plan', 'teach', 'train', 'eval', 'gen', 'smoke'])
+                   choices=['plan', 'teach', 'train', 'eval', 'gen', 'dpo', 'grpo', 'smoke'])
     p.add_argument('--run', default=None, help='run directory')
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     g = p.add_argument_group('teacher pass')
@@ -281,6 +391,21 @@ def parse_args():
     g.add_argument('--minutes', type=float, default=0)
     g.add_argument('--eval-every', type=int, default=1000)
     g.add_argument('--eval-chunks', type=int, default=64)
+    g = p.add_argument_group('alignment (dpo, grpo)')
+    g.add_argument('--weights', default=None,
+                   help='student weights to load over student.pt (e.g. an aligned_*.pt)')
+    g.add_argument('--pairs', default=None,
+                   help='preference pairs: HF dataset name[:config] or a JSONL file')
+    g.add_argument('--prompt-field', default='prompt')
+    g.add_argument('--chosen-field', default='chosen')
+    g.add_argument('--rejected-field', default='rejected')
+    g.add_argument('--pairs-limit', type=int, default=20000)
+    g.add_argument('--max-prompt', type=int, default=128, help='prompt tokens kept (tail)')
+    g.add_argument('--max-answer', type=int, default=128, help='answer tokens kept (head)')
+    g.add_argument('--beta', type=float, default=0.1)
+    g.add_argument('--align-batch', type=int, default=8, help='pairs, or prompts for GRPO')
+    g.add_argument('--group', type=int, default=8, help='GRPO answers per prompt')
+    g.add_argument('--prompts', type=int, default=2000, help='GRPO prompts cut from the corpus')
     g = p.add_argument_group('generation')
     g.add_argument('--prompt', default='Once upon a time')
     g.add_argument('--length', type=int, default=80)
@@ -290,6 +415,10 @@ def parse_args():
         p.error('--run is required')
     if args.mode == 'train' and not args.steps and not args.minutes:
         p.error('give --steps or --minutes')
+    if args.mode in ('dpo', 'grpo') and not args.steps:
+        p.error('give --steps')
+    if args.mode == 'dpo' and not args.pairs:
+        p.error('give --pairs')
     return args
 
 
@@ -297,7 +426,8 @@ def main():
     set_seed(42)
     args = parse_args()
     {'plan': mode_plan, 'teach': mode_teach, 'train': mode_train, 'eval': mode_eval,
-     'gen': mode_gen, 'smoke': mode_smoke}[args.mode](args)
+     'gen': mode_gen, 'dpo': mode_dpo, 'grpo': mode_grpo,
+     'smoke': mode_smoke}[args.mode](args)
 
 
 if __name__ == '__main__':

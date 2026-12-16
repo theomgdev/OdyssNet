@@ -43,6 +43,7 @@ OdyssNet verimliliğini **Uzay-Zaman Takası** (Space-Time Trade-off) ile sağla
 *   **Heterojen Sinaptik Plastisitesi:** İsteğe bağlı çevrimiçi Hebbian öğrenmesi (`hebb_type='temporal'|'spatial'|'both'`, `hebb_res='neuron'|'global'`): ağ korelasyonları *örnek başına* biriktirir ve global veya nöron başına çözünürlükte tamamen türevlenebilir logit parametreleri (`t_hebb_factor`, `s_hebb_decay`, vb.) aracılığıyla *ne kadar hızlı öğreneceğini* öğrenir. Plastik katkı sıfırdan başlayan öğrenilebilir bir kazançla ölçeklenir; yani plastisiteyi açmak, eğitim aksine karar verene dek hiçbir şeyi değiştirmez; bu da `hebb_type`'ı tam bir kontrol hâline getirir. İz, bir matris olarak değil kendisini oluşturan yazımlar olarak tutulur; maliyeti `adım x batch x N`'dir ve matris hiç kurulmaz. Ablasyonunu yapın: ölçümlerde ardışık görevlerde kazandırıyor, attention'ın zaten kapladığı yerde kaybettiriyor.
 *   **Bedenler Arası Kolektif Bellek:** Kalıcı Hebbian tamponu, canlı izlerin batch ortalamasını tutar ve bir sonraki çağrıda her satıra geri verir; yani bir batch *koloni* olarak koşulabilir: özel girdi ve çıktıları olan bağımsız bedenler, çekirdeğin üzerinde duran tek bir ortak bellek. Bir bedenin çalışma anında öğrendiğini (gradyan yok, ağırlık güncellemesi yok) diğer bütün bedenler okuyabilir; sonradan inşa edilmiş bir beden dahil. `convergence_hive_mind.py` içinde ölçülüyor.
 *   **Bilgi Tabloları ve Damıtma:** Çekirdek akıl yürütür, tablo bilir. Her token, son birkaç tokenının hash'iyle adreslenen satırları okur; bir parçanın satırları o parça koşmadan bilindiği için önceki parça hesaplanırken RAM'den ya da diskten akar ve tablo VRAM'i aşabilir. `odyssnet.distill`, bir öğretmen LLM'i (ör. Qwen3.5-0.8B) bir kez koşturur, gizli durumlarını bu satırlara katlar ve öğrenciyi onları okumaya eğitir. Bkz. `docs/KNOWLEDGE.md`.
+*   **Hizalama (SFT, DPO, GRPO):** `odyssnet.align`, önceden eğitilmiş ya da damıtılmış bir çekirdeği tercih çiftlerine veya bir ödüle göre ayarlar; damıtma öğretmeni hakem olarak kullanılabilir. Bilgi tabloları hizalama sırasında dondurulur, böylece davranış değişir, bilgiler değişmez.
 *   **Transplant ile Beceri Transferi:** Öğrenilmiş zamansal beceriler model boyutları arasında taşınabilir ve yeni görevlerde yeniden kullanılabilir.
 *   **Canlı Dinamikler:** **İrade** (Mandal), **Ritim** (Kronometre) ve **Rezonans** (Sinüs Dalgası) gösterir.
 
@@ -66,6 +67,7 @@ Bu testlerde Giriş Katmanı doğrudan Çıkış Katmanına (ve kendisine) bağl
 | **Beceri Transferi**| Baştan Eğitim Gerekir | **Toplama -> Çarpma Transplantı** | **3.6x Daha Hızlı** | `convergence_skill_transfer.py` |
 | **Kovan Zihni**| Paylaşmak İçin Baştan Eğitim Gerekir | **Havuzlanmış Plastik İz** (Kolektif Bellek) | **Hiçbir Bedenin Görmediği Bilgide 1.000** (şans 0.125) | `convergence_hive_mind.py` |
 | **Bilgi Aktarımı** | Bilgi Ağırlıklarda Yaşamalı | **Hasat Edilmiş Öğretmen Durumları** (bilgi tablosu) | **Hiç Eğitilmediği Bilgide %79.5** (şans %0.5) | `convergence_knowledge_transfer.py` |
+| **Hizalama** | Ayrı Ödül Modeli + PPO Gerekir | **Aynı Çekirdekte DPO / GRPO** | **Görülmemiş Promptlarda %93-94 Tercih Edilen Davranış** (temel %47) | `convergence_alignment.py` |
 | **Görüntü Difüzyonu** | UNet + VAE Gerekir | **573k-Param Gürültü Giderici** (yörünge belleği) | **15 dakikada ~%86 Sınıf Sadakati** | `experiment_diffusion.py` |
 
 ### MNIST Sıfır-Gizli Mucizesi
@@ -612,6 +614,21 @@ OdyssNet'in görme yeteneğini dört koşulda test ettik: tam ölçek, sürekli 
 
 *   **Script:** `examples/advanced/convergence_knowledge_transfer.py`
 *   **Çıkarım:** Dışarıda tutulan bilgiler öğrencinin eğitim metninin hiçbir yerinde yok. Ona ulaşmalarının sebebi, `run_teacher`'ın öğretmenin gizli durumlarını bu bağlamların adreslediği tablo satırlarına katlaması; çekirdeğin öğrenmesi gereken tek şey satırları *okumak*. Bilgi ile akıl yürütme ayrışıyor: tablo diskte büyüyebilir, çekirdek küçük kalır. Deneydeki bilgiler iki tokenlık bir bağlamla adreslenebiliyor; gerçek bir LLM'in ne kadarının tabloya taşındığını GPU'da `experiment_distill.py` ölçer.
+
+### P. Hizalama (DPO ve GRPO)
+*   **Hedef:** Modelin davranışını, hiç görmediği promptlarda da tercih edilene kaydırmak.
+*   **Kurulum:** Temel model, `? a b c` sorusuna yaklaşık eşit oranda kopyalayarak (`a b c .`) ya da ters çevirerek (`c b a .`) cevap verecek şekilde ince ayarlanır. Ardından 700 promptta ters çevirmenin daha iyi olduğu tercih çiftleriyle (DPO) ya da bir ödülle (GRPO) öğretilir ve hiçbir aşamada görülmemiş 200 promptta örneklenir.
+*   **Sonuç (CPU, 128 nöron):**
+
+    | kol | ters | kopya | hiçbiri |
+    | :--- | :--- | :--- | :--- |
+    | SFT temel | %46.9 | %46.6 | %6.5 |
+    | **DPO** | **%93.4** | %0.1 | %6.6 |
+    | NLL terimi olmadan DPO | %3.8 | %0.0 | %96.2 |
+    | **GRPO** (ödül = ters) | **%94.1** | %1.8 | %4.2 |
+
+*   **Script:** `examples/advanced/convergence_alignment.py`
+*   **Çıkarım:** İki yöntem de bir ezberi değil bir davranışı değiştiriyor: tercih, hiç görülmemiş promptlara ulaşıyor. Buradaki seçilen ve reddedilen cevaplar aynı tokenlardan oluşuyor; saf DPO aradaki farkı ikisini birden olasılıksız yaparak açıyor ve model cevap vermeyi bırakıyor. Seçilen cevabın NLL'ini tutmak (`sft_weight=1.0`, eğiticinin varsayılanı) bunu önlüyor. Örnekleme durumu tokendan tokena taşıyor ve tek geçişli puanlamayla birebir eşleşiyor, bu yüzden GRPO yazıldığı gibi on-policy.
 
 ---
 

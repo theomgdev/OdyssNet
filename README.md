@@ -43,6 +43,7 @@ OdyssNet achieves its efficiency through **Space-Time Trade-off**. Instead of ad
 *   **Heterogeneous Synaptic Plasticity:** Optional online Hebbian learning (`hebb_type='temporal'|'spatial'|'both'`, `hebb_res='neuron'|'global'`): the network accumulates correlations *per example* and learns *how fast to learn* via fully differentiable logit parameters (`t_hebb_factor`, `s_hebb_decay`, etc.). The plastic contribution is scaled by a zero-initialized gain, so switching it on changes nothing until training decides otherwise, which makes `hebb_type` an exact control. The trace is kept as the writes it is made of rather than as a matrix, so it costs `steps x batch x N` and never assembles one. Ablate it: measured, it helps on sequential tasks and hurts where attention already covers the same ground.
 *   **Collective Memory Across Bodies:** The persistent Hebbian buffer holds the batch mean of the live traces and is handed back to every row on the next call, so a batch can be run as a *colony*: independent bodies with private inputs and outputs, one shared memory living on the core. What one body learns at run time (no gradient, no weight update) every other body can read, including a body built after the fact. Measured in `convergence_hive_mind.py`.
 *   **Knowledge Tables and Distillation:** The core reasons; a table knows. Each token reads rows addressed by a hash of its last few tokens, so a chunk's rows are known before it runs and stream in from RAM or disk while the previous chunk computes, which lets the table outgrow VRAM. `odyssnet.distill` runs a teacher LLM (e.g. Qwen3.5-0.8B) once, folds its hidden states into those rows and trains the student to read them. See `docs/KNOWLEDGE.md`.
+*   **Alignment (SFT, DPO, GRPO):** `odyssnet.align` tunes a pretrained or distilled core toward preference pairs or a reward, with the distillation teacher available as the judge. Knowledge tables stay frozen while aligning, so behaviour changes and the facts do not.
 *   **Skill Transfer via Transplantation:** Learned temporal skills can be transplanted across model sizes and re-used in new tasks.
 *   **Living Dynamics:** Demonstrates **Willpower** (Latch), **Rhythm** (Stopwatch), and **Resonance** (Sine Wave).
 
@@ -66,6 +67,7 @@ In these tests, the Input Layer is directly connected to the Output Layer (and i
 | **Skill Transfer**| Needs Re-Training | **Add -> Multiply Transplant** | **1.7x Lower Final Loss** | `convergence_skill_transfer.py` |
 | **Hive Mind**| Needs Re-Training to Share | **Pooled Plastic Trace** (Collective Memory) | **1.000 on Facts No Body Saw** (chance 0.125) | `convergence_hive_mind.py` |
 | **Knowledge Transfer** | Facts Must Live in Weights | **Harvested Teacher States** (knowledge table) | **79.5% on Facts It Never Trained On** (chance 0.5%) | `convergence_knowledge_transfer.py` |
+| **Alignment** | Needs a Separate Reward Model + PPO | **DPO / GRPO on the Same Core** | **93-94% Preferred Behaviour on Unseen Prompts** (base 47%) | `convergence_alignment.py` |
 | **Image Diffusion** | Needs a UNet + VAE | **573k-Param Denoiser** (trajectory memory) | **~86% Class Fidelity in 15 min** | `experiment_diffusion.py` |
 
 ### The MNIST Zero-Hidden Miracle
@@ -612,6 +614,21 @@ We tested OdyssNet's vision under four conditions: full scale, continuous regene
 
 *   **Script:** `examples/advanced/convergence_knowledge_transfer.py`
 *   **Insight:** The held-out facts are nowhere in the student's training text. They reach it because `run_teacher` folded the teacher's hidden states into the table rows those contexts address, and the core only had to learn to *read* rows. Knowledge and reasoning come apart: the table can grow on disk while the core stays small. The probe's facts are addressable by a two-token context; how much of a real LLM a table carries is what `experiment_distill.py` on a GPU measures.
+
+### P. Alignment (DPO and GRPO)
+*   **Target:** Move a model's behaviour toward what is preferred, on prompts it never saw.
+*   **The Setup:** A base model is fine-tuned to answer `? a b c` by copying (`a b c .`) or reversing (`c b a .`) about equally. It is then told reversing is better on 700 prompts, by preference pairs (DPO) or a reward (GRPO), and sampled on 200 prompts seen in no stage.
+*   **Result (CPU, 128 neurons):**
+
+    | arm | reverse | copy | neither |
+    | :--- | :--- | :--- | :--- |
+    | SFT base | 46.9% | 46.6% | 6.5% |
+    | **DPO** | **93.4%** | 0.1% | 6.6% |
+    | DPO without the NLL term | 3.8% | 0.0% | 96.2% |
+    | **GRPO** (reward = reversed) | **94.1%** | 1.8% | 4.2% |
+
+*   **Script:** `examples/advanced/convergence_alignment.py`
+*   **Insight:** Both methods change a behaviour, not a lookup: the preference reaches prompts that never appeared. Chosen and rejected answers here share every token, so pure DPO widens their gap by making both unlikely and the model stops answering; keeping the chosen answer's NLL (`sft_weight=1.0`, the trainer's default) prevents it. Sampling carries the state token to token and matches one-pass scoring exactly, so GRPO is on-policy as written.
 
 ---
 

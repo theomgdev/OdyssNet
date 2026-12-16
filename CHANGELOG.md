@@ -4,6 +4,19 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.3.0] — 2026-12-16
+
+### Added
+- **`odyssnet.align` — SFT, DPO and GRPO for vocab-mode cores, bare or with a knowledge table.** `SFTTrainer` (answer-token NLL), `DPOTrainer` (Direct Preference Optimization, or IPO with `kind='ipo'`) and `GRPOTrainer` (group-relative policy gradient: `group` sampled answers per prompt, advantage against the group mean, KL to a frozen copy of the starting model) all run through `OdyssNetTrainer`, so AMP, gradient accumulation and zero-config ChaosGrad come with them. Losses read packed targets (`SFTLoss`, `DPOLoss`, `GRPOLoss`) for callers with their own loop. DPO scores its reference once, up front, so training holds a single model. `TeacherReward` turns a distillation teacher into a judge: the reward is its mean log-probability of the answer.
+- **The knowledge table is frozen while aligning** unless `train_table=True`: alignment should change how the core uses what it knows, not the table, and the GRPO reference shares the table, so a frozen one keeps it exact.
+- **`sample()` agrees with one-pass scoring exactly.** It carries the state from the prompt into each new token, and the log-probabilities of its answers match `sequence_logprobs` on the whole sequence to 0.0 at `think_gap` 0 and 1 (pinned by a test), so GRPO's samples come from the distribution it trains.
+- **`examples/advanced/convergence_alignment.py`** — a base model that copies or reverses `? a b c` about equally (46.9% / 46.6%) is told on 700 prompts that reversing is better. On 200 prompts seen in no stage it reverses **93.4%** after DPO and **94.1%** after GRPO; pure DPO produces neither answer 96.2% of the time. CPU, about 35 s.
+- **`experiment_distill.py --mode dpo | grpo`** aligns a distilled student: DPO from a preference dataset or JSONL (`--pairs`, chat transcripts such as `trl-lib/ultrafeedback_binarized` included), GRPO on prompts cut from the run's corpus with the teacher as the judge. `--weights` loads an aligned checkpoint for `eval` and `gen`. `--mode smoke` now runs both.
+
+### Notes
+- **`DPOTrainer` keeps the chosen answer's NLL by default (`sft_weight=1.0`); `DPOLoss` alone is the plain formula.** In the alignment probe pure DPO reached 93% preference accuracy while the model stopped producing either answer: chosen and rejected share every token, and lowering both widens their gap as well as raising one. With the NLL term the same run reverses 93.4% and loses nothing.
+- **Not yet run on a GPU or a real LLM:** DPO on a real preference set and GRPO with `HFTeacher` as judge ran only in the smoke test, with a tiny random Qwen3.5.
+
 ## [4.2.0] — 2026-12-16
 
 ### Added

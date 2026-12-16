@@ -4,12 +4,13 @@ OdyssNet is a PyTorch-based library that implements **Zero-Hidden Layer** neural
 
 ## Core Modules
 
-The library is organized into five primary modules:
+The library is organized into six primary modules:
 1.  **`odyssnet.core.network`**: The recurrent core architecture and update dynamics.
 2.  **`odyssnet.training.trainer`**: Optimization engine built around **ChaosGrad** with bio-inspired regularization.
 3.  **`odyssnet.utils`**: Data utilities, model persistence (`odyssstore`), and dynamic expansion (`neurogenesis`).
 4.  **`odyssnet.state_memory`**: Optional tiered state memory: **StateVault** (content-addressable recall) and **knowledge tables** (context-addressed rows across VRAM, pinned host RAM and memory-mapped disk).
 5.  **`odyssnet.distill`**: Distillation from a teacher LLM: top-k cache, state harvesting into a knowledge table, sparse KD training.
+6.  **`odyssnet.align`**: Fine-tuning toward preferences: SFT, DPO and GRPO, with a teacher model as an optional judge.
 
 ---
 
@@ -641,6 +642,52 @@ trained from zero, or 5x wider (chance 0.5%). `examples/advanced/experiment_dist
 is the end-to-end script (`--mode smoke` runs the whole loop on CPU with a tiny
 Qwen3.5-architecture teacher). `docs/KNOWLEDGE.md` covers the tiers, the
 pipeline's exactness guarantee and what is not yet measured.
+
+---
+
+## Alignment (`odyssnet.align`)
+
+After pretraining or distillation, a vocab-mode OdyssNet (bare or wrapped with a
+knowledge table) can be tuned toward what people or a judge prefer. Sequences
+are `prompt + answer` lists of the model's own token ids; only answer tokens
+are scored, every sequence starts from a cold state, and training runs through
+`OdyssNetTrainer` (zero-config ChaosGrad unless `lr` is given).
+
+```python
+from odyssnet.align import SFTTrainer, DPOTrainer, GRPOTrainer, TeacherReward
+
+SFTTrainer(model, [(prompt, answer), ...], think_gap=1).train(2000)
+dpo = DPOTrainer(model, [(prompt, chosen, rejected), ...], beta=0.1,
+                 think_gap=1, eval_pairs=held_out)
+dpo.train(500); print(dpo.evaluate())        # pref_acc, margin, likelier
+grpo = GRPOTrainer(model, prompts, reward_fn, group=8, max_new=64, think_gap=1)
+grpo.train(300); print(grpo.evaluate())      # mean reward
+reward_fn = TeacherReward(HFTeacher('Qwen/Qwen3.5-0.8B'), vocab)   # the teacher as judge
+```
+
+| piece | what it does |
+|---|---|
+| `SFTTrainer` / `SFTLoss` | answer-token NLL; the usual first stage |
+| `DPOTrainer` / `DPOLoss` | Direct Preference Optimization (`kind='sigmoid'`) or IPO (`'ipo'`); reference log-probs scored once up front, so one model in memory; `sft_weight` (trainer default 1.0) adds the chosen answer's NLL |
+| `GRPOTrainer` / `GRPOLoss` | `group` sampled answers per prompt, advantage = reward against the group mean; KL to a frozen copy of the starting model weighted by `beta` |
+| `TeacherReward` | a distillation teacher's mean log-probability of the answer, as the reward |
+| `sample`, `sequence_logprobs`, `pack` | batched sampling with the state carried token to token; one-pass scoring (the two agree exactly); right-padded packing with an answer mask |
+
+A knowledge table is **frozen** while aligning unless `train_table=True`:
+alignment should change how the core uses what it knows, not what the table
+holds, and a frozen table keeps the GRPO reference exact (it shares the table).
+
+Pure DPO only orders each pair. When chosen and rejected share most of their
+tokens it can widen the gap by making both unlikely, and the model stops
+producing either; that is why `DPOTrainer` keeps the chosen answer's NLL by
+default. Measured on CPU with `examples/advanced/convergence_alignment.py`: a
+base model that copies or reverses `? a b c` about equally (46.9% / 46.6%) is
+told that reversing is better on 700 prompts; on 200 prompts never seen in any
+stage it reverses **93.4%** after DPO and **94.1%** after GRPO, while pure DPO
+(`sft_weight=0`) produces neither answer 96.2% of the time.
+`experiment_distill.py --mode dpo|grpo` runs both on a distilled student, from
+a preference dataset (`--pairs`, e.g. `trl-lib/ultrafeedback_binarized`) or with
+the teacher as the judge.
 
 ---
 
