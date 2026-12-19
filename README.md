@@ -33,6 +33,7 @@ OdyssNet achieves its efficiency through **Space-Time Trade-off**. Instead of ad
 - Achieves **89.89% MNIST accuracy** with **634 parameters**, and **96.05%** on 7x7 MNIST with 4,669.
 - It runs as a *hive*. Eight bodies run the same core with no contact between them (separate states, separate caches, separate forward passes) and share one pooled Hebbian trace. Each is shown one edge of a ring drawn fresh per episode; every body then recalls edges it never observed and composes chains up to four edges long, **1.000 against 0.125 chance**, with no gradient step at run time. Run apart, the same weights on the same inputs fall to chance.
 - Demonstrates memory, rhythm, attractor stability, and transferable skills across tasks.
+- On an 8 GB GPU an 18M-parameter core with a knowledge table distils Qwen3.5-0.8B to a held-out KL of 1.85 and goes through SFT, DPO and GRPO.
 - Start with [examples](examples) for proofs, then use the library API in [odyssnet](odyssnet) for your own workloads.
 
 ---
@@ -616,7 +617,7 @@ We tested OdyssNet's vision under four conditions: full scale, continuous regene
     | core, 5x wider | 222,400 | 1.8% | 0.3% |
 
 *   **Script:** `examples/advanced/convergence_knowledge_transfer.py`
-*   **Insight:** The held-out facts are nowhere in the student's training text. They reach it because `run_teacher` folded the teacher's hidden states into the table rows those contexts address, and the core only had to learn to *read* rows. Knowledge and reasoning come apart: the table can grow on disk while the core stays small. The probe's facts are addressable by a two-token context; how much of a real LLM a table carries is what `experiment_distill.py` on a GPU measures.
+*   **Insight:** The held-out facts are nowhere in the student's training text. They reach it because `run_teacher` folded the teacher's hidden states into the table rows those contexts address, and the core only had to learn to *read* rows. Knowledge and reasoning come apart: the table can grow on disk while the core stays small. The probe's facts are addressable by a two-token context; section Q is the first measurement with a real LLM.
 
 ### P. Alignment (DPO and GRPO)
 *   **Target:** Move a model's behaviour toward what is preferred, on prompts it never saw.
@@ -633,6 +634,24 @@ We tested OdyssNet's vision under four conditions: full scale, continuous regene
 *   **Script:** `examples/advanced/convergence_alignment.py`
 *   **Insight:** Both methods change a behaviour, not a lookup: the preference reaches prompts that never appeared. Chosen and rejected answers here share every token, so pure DPO widens their gap by making both unlikely and the model stops answering; keeping the chosen answer's NLL (`sft_weight=1.0`, the trainer's default) prevents it. Sampling carries the state token to token and matches one-pass scoring exactly, so GRPO is on-policy as written.
 
+### Q. First LLM Distillation (Qwen3.5-0.8B on an 8 GB GPU)
+*   **Target:** Carry a real LLM into a small stateful core: the core reasons, a table holds what the teacher knows.
+*   **The Setup:** Qwen/Qwen3.5-0.8B reads 4M tokens of wikisent2 once and folds its hidden states into an 8M-row knowledge table (2.03 GB, entirely in VRAM on this card). An 18M-parameter student distils from the teacher's cached top-k logits for 2,000 steps (batch 32 x 64), then is aligned with SFT (ultrachat_200k), DPO (ultrafeedback_binarized) and GRPO with the teacher as the judge. One RTX 3060 Ti (8 GB).
+*   **Result:**
+
+    | stage | measure | before | after |
+    | :--- | :--- | :--- | :--- |
+    | teach (4M tokens) | time, VRAM peak | | 19.1 min, 7.9 GB |
+    | distill (2,000 steps) | KD loss | 9.77 | 2.63 (4.10 by step 60) |
+    | distill | held-out KL / perplexity / top-1 agreement | | **1.85 / 52.9 / 0.49** |
+    | SFT (1,000 steps) | held-out answer NLL | 6.80 | 4.64 |
+    | DPO (500 steps) | preference accuracy | 0.50 | 0.55 |
+    | GRPO (60 steps) | teacher log-prob of the answers | -14.4 | -8.0 |
+
+    Distillation ran at 12-15k tokens/s with a 4.6 GB VRAM peak.
+*   **Script:** `examples/advanced/experiment_distill.py`
+*   **Insight:** The whole chain (teach, distill, SFT, DPO, GRPO) runs end to end on a consumer card, and an 18M-parameter student follows a 0.8B teacher's next-token distribution to a held-out KL of 1.85, picking the teacher's top token about half the time, from 4M tokens. At this size its text is fluent but carries little meaning. The table never left VRAM in this run, so streaming rows from RAM and disk on a GPU is still to be measured. GRPO's KL to the starting model grows fast at the default `--beta`; raise it for longer runs. The full account is in [research/](research/README.md).
+
 ---
 
 ## Vision: The Path to OdyssNet-1B
@@ -643,6 +662,7 @@ If we can solve vision with Zero Hidden Layers by trading Space for Time, this a
 *   **Hypothesis:** A 1B parameter model (OdyssNet-1B) could theoretically match the reasoning depth of much larger models (e.g., Llama-70B) by "thinking" for more steps.
 *   **Goal:** Efficient, high-reasoning AI on consumer hardware (e.g., RTX 3060).
 *   **New Evidence:** The Add -> Multiply transplant experiment shows reusable skills can survive scale changes and speed up new task acquisition, which opens a realistic AGI pathway.
+*   **First LLM Run:** An 18M-parameter core with an 8M-row knowledge table distils Qwen3.5-0.8B on an 8 GB card and is then aligned with SFT, DPO and GRPO (section Q). The vision, the mission and every finding so far are collected in [research/](research/README.md).
 
 > "We don't need petabytes of VRAM. We just need Time."
 
@@ -652,7 +672,7 @@ We have proven that a chaotic forest of neurons, given enough time to "think" an
 
 ## Contributing
 
-Want to add a new example or experiment? See [CONTRIBUTING.md](CONTRIBUTING.md) for standards and best practices. For the full library API reference, see [docs/LIBRARY.md](docs/LIBRARY.md).
+Want to add a new example or experiment? See [CONTRIBUTING.md](CONTRIBUTING.md) for standards and best practices. For the full library API reference, see [docs/LIBRARY.md](docs/LIBRARY.md). For the vision and the findings to date, see [research/](research/README.md).
 
 ---
 

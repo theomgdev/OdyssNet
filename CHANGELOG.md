@@ -4,6 +4,16 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.4.2] — 2026-12-19
+
+### Added
+- **`research/`** — the research record: vision, mission and principles (`research/README.md`), every finding to date by theme with its version and date (`research/FINDINGS.md`), and the first GPU run with a real LLM as a run report (`research/runs/2026-12-19-qwen3.5-distillation.md`). Each English file links a `_TR` counterpart. `AGENTS.md` names `research/` beside the CHANGELOG as the place that carries history.
+- **README section Q** (and its Turkish counterpart): the first LLM distillation, Qwen3.5-0.8B into an 18M-parameter core with an 8M-row table on an RTX 3060 Ti.
+
+### Changed
+- `docs/KNOWLEDGE.md` and `docs/LIBRARY.md` carry the GPU run's numbers, the `transformers` version Qwen3.5 needs, the chat-template caveat and the GRPO `--beta` advice. "Not claimed" now lists what the run did not measure (the table's share without a table-off arm; streaming from RAM and disk on a GPU) in place of the paths it did run (`HFTeacher` on Qwen3.5-0.8B, CUDA harvesting, AMP distillation).
+- `AGENTS.md` quotes the README's MNIST figure (98.71%), and `CONTRIBUTING.md` lists `docs/` and `research/` in the project layout.
+
 ## [4.4.1] — 2026-12-19
 
 First run on a GPU with a real LLM: Qwen/Qwen3.5-0.8B as teacher on an RTX 3060 Ti (8 GB), 4M wikisent2 tokens, 8M-row table entirely in L1.

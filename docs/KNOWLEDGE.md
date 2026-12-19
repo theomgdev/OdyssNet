@@ -137,13 +137,37 @@ Table throughput (`examples/advanced/benchmark_knowledge.py`, CPU, 4M x 64
 rows on disk, 8,192 addresses per step, Zipf s=1): 2% of rows in L1 serve 55%
 of lookups; lookup and step take 11.6 ms per step on the host.
 
+First LLM run (`examples/advanced/experiment_distill.py`, RTX 3060 Ti 8 GB,
+teacher Qwen/Qwen3.5-0.8B, 4M wikisent2 tokens, 18M-parameter student, 8M-row
+table of 2.03 GB held entirely in L1):
+
+| stage | measure | result |
+|---|---|---|
+| teach | 4M tokens, VRAM peak | 19.1 min, 7.9 GB |
+| distill, 2,000 steps (batch 32 x 64) | KD loss | 9.77 -> 2.63 (4.10 by step 60, no spike after the first table step) |
+| distill | held-out KL / perplexity / top-1 agreement | 1.85 / 52.9 / 0.49 |
+| distill | throughput, VRAM peak | 12-15k tokens/s, 4.6 GB |
+| SFT on ultrachat_200k, 1,000 steps | held-out answer NLL | 6.80 -> 4.64 |
+| DPO on ultrafeedback_binarized, 500 steps | preference accuracy | 0.50 -> 0.55 |
+| GRPO, teacher as judge, 60 steps | teacher log-prob of answers | -14.4 -> -8.0 |
+
+At 18M parameters the student's text is fluent and carries little meaning.
+GRPO's KL to the starting model grows fast at the default `--beta`; raise it
+for longer runs. Qwen3.5 needs a `transformers` with the `qwen3_5`
+architecture (5.27.1 works, 5.0.0.dev0 does not). With `--chat-template`, a
+teacher whose template tokens never occur in the distillation corpus maps them
+to the student's UNK, so on a wiki corpus it trains like the plain `role:
+text` format (NLL 4.64 against 4.66).
+
 ## Not claimed
 
 - The probe's facts are exactly addressable by a two-token context. Real text
-  spreads knowledge over longer and fuzzier contexts; how much of a 0.8B
-  teacher a table carries into a small core is what a GPU run decides.
-- The GPU paths (side-stream copies, pinned staging, write-back events,
-  `plan_memory` on a real card, `HFTeacher` on Qwen3.5-0.8B weights) are
-  written and exercised on CPU only.
+  spreads knowledge over longer and fuzzier contexts. The first LLM run shows
+  that a small core follows the teacher's distribution with a table; how much
+  of the teacher's *knowledge* the table carries on real text, rather than the
+  core, takes the same run without the table to separate.
+- In the GPU run the whole table fit in L1. The paths that stream rows from
+  RAM and disk on a GPU (side-stream copies, pinned staging, write-back events)
+  and `plan_memory` sizing L2 and L3 on a real card are exercised on CPU only.
 - Hash collisions share a row; more rows or more heads dilute them, and no
   collision handling beyond that exists.

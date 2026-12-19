@@ -1,0 +1,100 @@
+# Findings
+
+**English** | [Türkçe](FINDINGS_TR.md)
+
+Everything OdyssNet has measured so far, grouped by theme, newest theme last. Each line names the version and date it arrived in; the example script that reproduces it is named where one exists. Full detail is in [CHANGELOG.md](../CHANGELOG.md) and the main [README](../README.md).
+
+## 1. Temporal depth instead of layers
+
+One N x N core, no hidden layers, depth from thinking steps. All figures are reproduced by the scripts in `examples/`.
+
+| task | result | script |
+| :--- | :--- | :--- |
+| identity | loss 0.000000 | `convergence_identity.py` |
+| XOR, 3 neurons, 5 steps | solved, loss 0.000000 | `convergence_gates.py` |
+| MNIST, zero hidden layers | 98.71% | `convergence_mnist.py` |
+| MNIST with continuous weight regeneration | 98.70% | `convergence_mnist_revive.py` |
+| MNIST embedded, 10-neuron core (8k params) | 93.71% | `convergence_mnist_embed.py` |
+| MNIST record, **634 parameters** | **89.89%** (peak 90.91%) | `convergence_mnist_record.py` |
+| 7x7 MNIST, 4,669 parameters | 96.05% | `convergence_mnist_tiny.py` |
+| digit generator, 728 parameters | all ten digits legible, loss 0.6522 | `convergence_mnist_reverse_record.py` |
+| sine wave, delayed adder, latch, stopwatch, thinking detective | solved (memory, timing, decision holding, XOR over time) | `examples/advanced/` |
+
+**What it shows:** time can stand in for spatial depth. The thinking detective solves XOR over time only when it is given silent steps to digest the input, which is the basis for the language-model work.
+
+## 2. ChaosGrad, a zero-config optimizer (2.6.0, Aug 2026)
+
+- Adam-style preconditioning plus online step-size estimation, with parameter families (`chaos_core`, `memory_feedback`, `projections`, `plasticity`, `modulation`, later `attention`), a traction cap anchored to the initial weight scale and a loss-spike brake. It is the default (`lr=None`).
+- A chaos core can fall into a degenerate absorbing state that the training loss does not show (2.6.2); the LLM example reports cold-start failure rates for that reason.
+- The brake first released itself while the loss was still climbing and scarred the estimator on ordinary noise (2.6.1, 2.6.3); both were fixed.
+- In 4.1.0 every elementwise update runs as one multi-tensor kernel, bit-identical to the per-tensor loop on CPU and on an RTX 3060 Ti.
+
+## 3. Temporal attention (3.0.0, Aug 22, 2026)
+
+- Attention attached along time over the core's own state history, with a real KV cache (grouped-query heads, RoPE, sliding window, ring buffer). Off by default; its output projection starts at zero.
+- Dividing the branch by the square root of its width decided whether attention helped or destroyed the network.
+- It learns more per token and costs more per second: off vs on is about 3.5x in tokens/s at batch 64 and 128, and on TinyStories at equal wall-clock (2 min per arm) the arm without attention wins. The step is kernel-launch-bound, so `torch.compile` is the largest speedup.
+- On an RTX 3060 Ti (4.1.0, Dec 2026): compiled attention matches eager to 7e-8, 10.9 ms per batch; `experiment_llm --compile` trains at about 58k tokens/s against 25.7k eager, val loss 2.3486 against 2.3460.
+- On synthetic associative recall attention did not help, which is recorded with the result.
+
+## 4. Hebbian plasticity and the hive mind (3.1–3.2, Aug 2026)
+
+- Plasticity was near-inert in its first form; four defects were fixed (3.1.0) and the trace is kept as its writes, never as a matrix (3.2.0).
+- **Hive mind** (3.1.1, `convergence_hive_mind.py`): eight bodies share one core only through a pooled plastic trace. Every body recalls ring edges it never saw and composes chains of up to four edges: **1.000 against 0.125 chance**, with no gradient step at run time. Run apart, the same weights fall to chance.
+- The Hebbian read built an `(S, S, B, N)` tensor every step (4.1.0); fixing the contraction order took the Hebbian LLM from 127 to 527 tokens/s on one CPU thread.
+
+## 5. Skill transfer by transplantation
+
+- `convergence_skill_transfer.py`: a small core learns delayed addition; its weights are transplanted into a larger core (6.7% of its parameters), which then learns multiplication. Final loss 0.0165 against 0.0283 from scratch; the scratch model never reaches 0.020.
+- A seed check found the gain on one of four seeds, so it is a real effect on the shipped seed but not yet a robust one.
+
+## 6. Image diffusion without a UNet or VAE (3.3–3.6, Aug–Sep 2026)
+
+- One OdyssNet as the whole denoiser (`experiment_diffusion.py`, 573k parameters): **91.2% conditioning fidelity** after 15 minutes on an RTX 3060 Ti.
+- Carrying the denoising trajectory in the core's state is the mechanism: 83.6% fidelity against 10.4% for a memoryless control of the same size.
+- At fixed compute `K x E`, spending it on thinking depth rather than denoising steps takes fidelity from 73.0% to 95.0%.
+- The output is a rank-`n_out` view of the image, so predicting the noise is impossible by construction; predicting x0 is the default.
+- Several features (`--cadence`, `--echo-cadence`) did not survive a second seed or a second dataset and stay off.
+
+## 7. A negative result: System One (3.8–4.0, Oct 2026)
+
+A decision layer that answered typed questions in one pass memorised its training contexts (up to 100% train accuracy) but stayed at chance on held-out questions in every configuration tried. It was removed in 4.0.0 together with the cache-branching API only it used.
+
+## 8. StateVault: tiered state memory (4.1.0, Dec 10, 2026)
+
+- States live in a VRAM slab (L1), pinned RAM (L2) and memory-mapped shards on disk (L3), addressed by content. Recall searches all three under one ranking; commits merge near-duplicates instead of appending them.
+- RTX 3060 Ti, 256 neurons, 96,545 states: 8,228 states/s admitted, 2,434 recall queries/s (batch 64, top-k 8), tier hits 0.35 / 0.35 / 0.31, 1,206 bytes per state on disk, both byte ceilings held.
+- The bridge into the core costs no parameters with attention on, and leaves the core bit-identical when no vault is attached.
+
+## 9. Knowledge tables and distillation (4.2.0, Dec 16, 2026)
+
+- Each token reads table rows addressed by a hash of its last few tokens, so a chunk's rows are known before it runs and can stream from RAM or disk. Rows train with row-wise Adagrad and are not parameters.
+- `convergence_knowledge_transfer.py` (CPU): a student distilled from sentences about 200 of 400 subjects recalls **79.5%** of the facts about the other 200 when its table was harvested from a teacher that read them, against 0.1–0.3% for the same core without a table, with a table trained from zero, or 5x wider (chance 0.5%). Knowledge and reasoning come apart.
+- On CPU the prefetch hides 22% of the table's I/O; most of the rest is the write-back into a fresh memory map.
+
+## 10. Alignment: SFT, DPO, GRPO (4.3.0–4.4.0, Dec 16, 2026)
+
+- `convergence_alignment.py` (CPU): a base model that copies or reverses about equally (46.9% / 46.6%) is told reversing is better. On 200 prompts seen in no stage it reverses **93.4%** after DPO and **94.1%** after GRPO.
+- Pure DPO, with no NLL term, produced neither answer 96.2% of the time: when chosen and rejected share tokens it widens the gap by making both unlikely. The trainer keeps the chosen answer's NLL by default.
+- Sampling carries the state token to token and matches one-pass scoring exactly, so GRPO is on-policy as written.
+- A QA pass (4.4.0) found that the first knowledge-row step under CUDA AMP used the wrong loss scale (65,536x gradients); it was fixed before the first GPU run.
+
+## 11. The first LLM run (4.4.1, Dec 19, 2026)
+
+Qwen/Qwen3.5-0.8B as teacher, an **18M-parameter** student, **4M tokens** of wikisent2 and an **8M-row** knowledge table, on one RTX 3060 Ti (8 GB). Full account: [runs/2026-12-19-qwen3.5-distillation.md](runs/2026-12-19-qwen3.5-distillation.md).
+
+| stage | result |
+| :--- | :--- |
+| distill, 2,000 steps | KD loss 9.77 -> 2.63; held-out KL **1.85**, perplexity 52.9, top-1 agreement 0.49 |
+| SFT on ultrachat_200k | held-out answer NLL 6.80 -> 4.64 |
+| DPO on ultrafeedback_binarized | preference accuracy 0.50 -> 0.55 |
+| GRPO, teacher as judge | teacher log-prob of answers -14.4 -> -8.0 |
+
+**What it shows:** the whole stateful-LLM pipeline runs end to end on an 8 GB consumer card, and a core 44 times smaller than its teacher follows the teacher's distribution closely from a small corpus. Its text is fluent but carries little meaning at this size.
+
+## Open questions
+
+- How much of the teacher's knowledge does the table carry on real text, against what the core learns? The same LLM run without a table would separate them.
+- Does the table keep its value when it outgrows VRAM and streams from RAM and disk on a GPU? That path is measured on CPU only.
+- How do quality and speed scale with core size (10M to 1B), corpus size and thinking steps?
+- Does merging tables from different corpora or students add knowledge without retraining the core?
