@@ -27,14 +27,19 @@ distillation puts a teacher's knowledge (`odyssnet.distill`).
                            **plan_memory(1 << 24, 64, 'cuda', 'know/').table_kwargs())
     model = KnowledgeOdyssWrapper(core, table, ContextHasher(table.rows))
 
+Both at once share one budget: `plan_memory(..., vault_dim=core.num_neurons)`
+sizes the table and the vault together, `StatefulOdyssWrapper(model, vault)`
+wraps the knowledge wrapper, and `rebalance(table, vault)` moves bytes to
+whichever reads more per byte.
+
 See `docs/STATE_VAULT.md` and `docs/KNOWLEDGE.md` for the state contract, the `.ostate` shard layout
 and what the machinery does and does not claim.
 """
 
 from .context import ContextHasher
 from .knowledge import (KnowledgeBatch, KnowledgeOdyssWrapper, KnowledgeReader,
-                        KnowledgeTable)
-from .planner import MemoryPlan, plan_memory, probe_hardware
+                        KnowledgeTable, knowledge_of)
+from .planner import MemoryPlan, plan_memory, probe_hardware, rebalance
 from .bridge import (AttentionSegmentBridge, BridgeStrategy,
                      GatedResidualBridge, build_bridge)
 from .codec import (FloatCodec, Int8AffineCodec, StateCodec, build_codec,
@@ -77,4 +82,6 @@ __all__ = [
     'plan_memory',
     'MemoryPlan',
     'probe_hardware',
+    'rebalance',
+    'knowledge_of',
 ]

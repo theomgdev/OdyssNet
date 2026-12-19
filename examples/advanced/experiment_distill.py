@@ -48,7 +48,8 @@ from odyssnet.align import DPOTrainer, GRPOTrainer, SFTTrainer, TeacherReward
 from odyssnet.distill import (Distiller, FunctionTeacher, HFTeacher, TeacherCache,
                               VocabMap, run_teacher)
 from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper,
-                                   KnowledgeTable, plan_memory)
+                                   KnowledgeTable, StatefulOdyssWrapper, StateVault,
+                                   plan_memory)
 
 DEFAULTS = dict(
     # student core
@@ -109,10 +110,17 @@ def tokenize(tokenizer, args, limit):
 
 # -- building blocks ----------------------------------------------------------- #
 
-def table_for(cfg, run, device, mode='w'):
-    root = os.path.join(run, 'table')
-    plan = plan_memory(size(cfg['rows']), cfg['dim'], device, root,
-                       reserve_vram=cfg.get('reserve_vram', 0))
+def memory_plan(cfg, root, device, vault=False, vault_states=None):
+    """One budget for the table and, with `vault`, the StateVault beside it."""
+    return plan_memory(size(cfg['rows']), cfg['dim'], device, root,
+                       reserve_vram=cfg.get('reserve_vram', 0),
+                       vault_dim=cfg['neurons'] if vault else None,
+                       vault_states=vault_states)
+
+
+def table_for(cfg, run, device, mode='w', plan=None, root=None):
+    root = root or os.path.join(run, 'table')
+    plan = plan or memory_plan(cfg, root, device)
     print(plan)
     if mode == 'r':
         return KnowledgeTable.open(root, device=device, **plan.table_kwargs())
@@ -138,22 +146,52 @@ def student_for(cfg, vocab_size, device):
     return core
 
 
-def open_run(run, device, table_mode='r', weights=None):
+def out_dir(args):
+    """Where this arm's student lives: `--out`, or the run itself."""
+    return getattr(args, 'out', None) or args.run
+
+
+def open_run(run, device, table_mode='r', weights=None, args=None):
+    """
+    The run's student, with the table unless `--table off` and with a
+    StateVault beside it under `--vault on`, both sized from one budget.
+    An arm with its own `--out` trains its own copy of the table, so arms
+    started from one teacher pass do not train each other's rows.
+    """
     with open(os.path.join(run, 'config.json')) as f:
         cfg = json.load(f)
+    use_table = bool(cfg['dim']) and getattr(args, 'table', 'on') != 'off'
+    use_vault = getattr(args, 'vault', 'off') == 'on'
+    out = out_dir(args) if args is not None else run
     vocab = VocabMap.load(os.path.join(run, 'vocab.npz'))
     core = student_for(cfg, vocab.size, device)
     model = core
-    if cfg['dim']:
-        model = KnowledgeOdyssWrapper(core, table_for(cfg, run, device, table_mode),
+    root = os.path.join(run, 'table')
+    if use_table and os.path.abspath(out) != os.path.abspath(run):
+        root = os.path.join(out, 'table')
+        if not os.path.exists(os.path.join(root, 'manifest.json')):
+            src = getattr(args, 'table_from', None) or os.path.join(run, 'table')
+            print(f"copying the table {src} -> {root}")
+            shutil.copytree(src, root, dirs_exist_ok=True)
+    plan = memory_plan(cfg if use_table else {**cfg, 'rows': 0, 'dim': 0}, root, device,
+                       vault=use_vault, vault_states=getattr(args, 'vault_states', None))
+    if use_table:
+        model = KnowledgeOdyssWrapper(core, table_for(cfg, run, device, table_mode,
+                                                      plan=plan, root=root),
                                       hasher_for(cfg), token_map=vocab.to_teacher)
+    elif use_vault:
+        print(plan)
+    if use_vault:
+        vault = StateVault(cfg['neurons'], root=os.path.join(out, 'vault'),
+                           budget=plan.vault_budget(), attention=core.attn, device=device)
+        model = StatefulOdyssWrapper(model, vault)
     cache = TeacherCache(os.path.join(run, 'cache'))
     d = Distiller(model, cache, vocab=vocab, seq_len=cfg['seq_len'], batch_size=cfg['batch'],
                   think_gap=cfg['think_gap'], temperature=cfg['temperature'],
                   hard_weight=cfg['hard_weight'], eval_tokens=cfg['eval_tokens'],
                   cold_start_every=cfg['cold_start_every'])
-    if os.path.exists(os.path.join(run, 'student.pt')):
-        d.load(run)
+    if os.path.exists(os.path.join(out, 'student.pt')):
+        d.load(out)
         print(f"resumed at step {d.step:,} ({d.tokens_seen:,} tokens)")
     if weights:
         model.load_state_dict(torch.load(weights, map_location=device))
@@ -165,8 +203,9 @@ def open_run(run, device, table_mode='r', weights=None):
 
 def mode_plan(args):
     cfg = {**DEFAULTS, **{k: v for k, v in vars(args).items() if v is not None}}
-    print(plan_memory(size(cfg['rows']), cfg['dim'], args.device, args.run or '.',
-                      reserve_vram=size(args.reserve_vram or 0)))
+    cfg['reserve_vram'] = size(args.reserve_vram or 0)
+    print(memory_plan(cfg, args.run or '.', args.device, vault=args.vault == 'on',
+                      vault_states=args.vault_states))
 
 
 def mode_teach(args, teacher=None, tokens=None, tokenizer_name=None):
@@ -207,19 +246,22 @@ def mode_teach(args, teacher=None, tokens=None, tokenizer_name=None):
 
 
 def mode_train(args):
-    cfg, d = open_run(args.run, args.device)
+    cfg, d = open_run(args.run, args.device, args=args)
     d.train(steps=args.steps, seconds=args.minutes * 60 if args.minutes else None,
-            eval_every=args.eval_every, checkpoint=args.run, log_every=args.log_every)
+            eval_every=args.eval_every, checkpoint=out_dir(args), log_every=args.log_every,
+            rebalance_every=args.rebalance_every)
+    if d.vault is not None:
+        print(f"vault: {d.vault.store.distinct:,} states, {d.vault.store.footprint()}")
     print(json.dumps(d.evaluate(max_chunks=args.eval_chunks), indent=1))
 
 
 def mode_eval(args):
-    _, d = open_run(args.run, args.device, weights=args.weights)
+    _, d = open_run(args.run, args.device, weights=args.weights, args=args)
     print(json.dumps(d.evaluate(max_chunks=args.eval_chunks), indent=1))
 
 
 def mode_gen(args, decode=None, encode=None):
-    cfg, d = open_run(args.run, args.device, weights=args.weights)
+    cfg, d = open_run(args.run, args.device, weights=args.weights, args=args)
     if encode is None:
         import transformers
         tok = transformers.AutoTokenizer.from_pretrained(cfg['teacher'])
@@ -353,7 +395,7 @@ def held_out(items, what):
 
 def mode_sft(args, examples=None):
     """Supervised fine-tuning on prompt/answer data, the usual stage before DPO."""
-    cfg, d = open_run(args.run, args.device, weights=args.weights)
+    cfg, d = open_run(args.run, args.device, weights=args.weights, args=args)
     if examples is None:
         encode, fmt = text_encoder(cfg, args)
         examples = load_examples(args, encode, d.vocab, fmt)
@@ -367,7 +409,7 @@ def mode_sft(args, examples=None):
     sft.train(args.steps, log_every=max(1, args.steps // 20))
     after = sft.evaluate()
     print(f"after:  {fmt_eval(after)}")
-    path = os.path.join(args.run, 'aligned_sft.pt')
+    path = os.path.join(out_dir(args), 'aligned_sft.pt')
     sft.save(path)
     print(f"saved {path}")
     return sft, before, after
@@ -378,7 +420,7 @@ def fmt_eval(r):
 
 
 def mode_dpo(args, pairs=None):
-    cfg, d = open_run(args.run, args.device, weights=args.weights)
+    cfg, d = open_run(args.run, args.device, weights=args.weights, args=args)
     if pairs is None:
         encode, fmt = text_encoder(cfg, args)
         pairs = load_pairs(args, encode, d.vocab, fmt)
@@ -390,7 +432,7 @@ def mode_dpo(args, pairs=None):
     print(f"before: {fmt_eval(dpo.evaluate())}")
     dpo.train(args.steps, log_every=max(1, args.steps // 20))
     print(f"after:  {fmt_eval(dpo.evaluate())}")
-    path = os.path.join(args.run, 'aligned_dpo.pt')
+    path = os.path.join(out_dir(args), 'aligned_dpo.pt')
     dpo.save(path)
     print(f"saved {path}")
     return dpo
@@ -398,7 +440,7 @@ def mode_dpo(args, pairs=None):
 
 def mode_grpo(args, teacher=None):
     """GRPO with the teacher as the judge, on prompts cut from the corpus."""
-    cfg, d = open_run(args.run, args.device, weights=args.weights)
+    cfg, d = open_run(args.run, args.device, weights=args.weights, args=args)
     if teacher is None:
         teacher = HFTeacher(cfg['teacher'], device=args.device,
                             dtype=torch.bfloat16 if 'cuda' in args.device else torch.float32)
@@ -415,7 +457,7 @@ def mode_grpo(args, teacher=None):
     print(f"before: mean teacher log-prob {grpo.evaluate(prompts[:16], samples=4):.3f}")
     grpo.train(args.steps, log_every=max(1, args.steps // 20))
     print(f"after:  mean teacher log-prob {grpo.evaluate(prompts[:16], samples=4):.3f}")
-    path = os.path.join(args.run, 'aligned_grpo.pt')
+    path = os.path.join(out_dir(args), 'aligned_grpo.pt')
     grpo.save(path)
     print(f"saved {path}")
     return grpo
@@ -451,6 +493,12 @@ def mode_smoke(args):
         mode_train(smoke)
         mode_gen(smoke, encode=lambda s: tokens[:6].tolist(),
                  decode=lambda ids: ' ' + ' '.join(map(str, ids)))
+        # The memory arms on the same teacher pass: no table, and table + vault
+        # sharing one budget, each in its own directory.
+        for name, arm in (('no_table', {'table': 'off'}),
+                          ('table_vault', {'vault': 'on', 'rebalance_every': 30})):
+            mode_train(argparse.Namespace(**{**vars(smoke), **arm,
+                                             'out': os.path.join(run, name)}))
         # Alignment: prefer the corpus's own continuation over a shuffled one.
         vocab = VocabMap.load(os.path.join(run, 'vocab.npz'))
         sid = lambda t: vocab(t.long()).tolist()
@@ -499,6 +547,19 @@ def parse_args():
         g.add_argument('--' + key.replace('_', '-'), type=kind, default=None,
                        help=f'default {val}')
     g.add_argument('--reserve-vram', default=None, help='bytes kept free of L1, e.g. 6G')
+    g = p.add_argument_group('memory arms (train, eval, gen, align)')
+    g.add_argument('--table', choices=('on', 'off'), default='on',
+                   help='read the knowledge table (off: the same student without it)')
+    g.add_argument('--vault', choices=('on', 'off'), default='off',
+                   help='attach a StateVault that shares the table\'s memory budget')
+    g.add_argument('--vault-states', type=int, default=None,
+                   help='states the vault is expected to hold (default: its whole share)')
+    g.add_argument('--rebalance-every', type=int, default=0,
+                   help='steps between re-splitting VRAM/RAM between table and vault')
+    g.add_argument('--out', default=None,
+                   help='this arm\'s directory for the student, its table copy and its vault')
+    g.add_argument('--table-from', default=None,
+                   help='table to copy into --out (default: the run\'s own table)')
     g = p.add_argument_group('training')
     g.add_argument('--steps', type=int, default=None)
     g.add_argument('--minutes', type=float, default=0)

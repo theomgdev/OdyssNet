@@ -20,7 +20,8 @@ import time
 import numpy as np
 import torch
 
-from ..state_memory.knowledge import KnowledgeOdyssWrapper
+from ..state_memory.knowledge import knowledge_of
+from ..state_memory.planner import rebalance
 from ..training.trainer import OdyssNetTrainer
 from .cache import TeacherCache, VocabMap
 from .loss import SparseKDLoss, kd_metrics, pack_targets
@@ -117,7 +118,10 @@ class Distiller:
         n = len(self.arrays[0])
         self.vocab = vocab or VocabMap.identity(int(cache.meta.get('teacher_vocab') or
                                                      int(np.max(self.arrays[0])) + 1))
-        self.knowledge = isinstance(model, KnowledgeOdyssWrapper)
+        # The table and the vault, found through any wrapping order.
+        self.kw = knowledge_of(model)
+        self.knowledge = self.kw is not None
+        self.vault = _vault_of(model)
         self.seq_len, self.batch_size = int(seq_len), int(batch_size)
         self.steps_per_chunk = self.seq_len * (int(think_gap) + 1)
         self.cold_start_every = int(cold_start_every)
@@ -127,10 +131,10 @@ class Distiller:
         self.trainer.loss_fn = self.loss_fn
         self.eval_tokens = min(int(eval_tokens), n // 2)
         self.eval_batch = int(eval_batch)
-        context = model.hasher.context if self.knowledge else 0
-        if self.knowledge and model.token_map is None:
+        context = self.kw.hasher.context if self.knowledge else 0
+        if self.knowledge and self.kw.token_map is None:
             # The table is keyed on teacher ids; the student reads student ids.
-            model.token_map = self.vocab.to_teacher
+            self.kw.token_map = self.vocab.to_teacher
         self.streams = CacheStreams(self.arrays, self.vocab, self.batch_size,
                                     self.seq_len, 0, n - self.eval_tokens, context)
         self.step = 0
@@ -146,8 +150,8 @@ class Distiller:
     def _make(self):
         b = self.streams.next()
         if self.knowledge:
-            addr = self.model.hasher(b['hash_tokens'], prefix=b['prefix'])
-            b['knowledge'] = self.model.table.prefetch(addr)
+            b['addr'] = self.kw.hasher(b['hash_tokens'], prefix=b['prefix'])
+            b['knowledge'] = self.kw.table.prefetch(b['addr'])
         dev = self.model.device
         b['x'] = b['x'].to(dev, non_blocking=True)
         b['target'] = b['target'].to(dev, non_blocking=True)
@@ -189,15 +193,49 @@ class Distiller:
             self._thread.join()
             self._thread = None
         if self.knowledge:
-            self.model.table.drain()
+            self.kw.table.drain()
+
+    def rebalance(self, **kw):
+        """
+        Re-split the table's and the vault's bytes by what training has read
+        (`odyssnet.state_memory.rebalance`). Batches the loader prefetched
+        point into the old placement, so they are gathered again.
+        """
+        if not (self.knowledge and self.vault is not None):
+            return None
+        pending = []
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join()
+            self._thread = None
+            while True:
+                try:
+                    pending.append(self._queue.get_nowait())
+                except queue.Empty:
+                    break
+        self.kw.table.drain()
+        split = rebalance(self.kw.table, self.vault, **kw)
+        for b in pending:
+            if not isinstance(b, BaseException):
+                b['knowledge'] = self.kw.table.prefetch(b['addr'], count=False)
+        if self._prefetch:
+            self._stop.clear()
+            self._queue = queue.Queue(maxsize=max(self._prefetch, len(pending)))
+            for b in pending:
+                self._queue.put(b)
+            self._thread = threading.Thread(target=self._loader, daemon=True)
+            self._thread.start()
+        return split
 
     # -- training ----------------------------------------------------------- #
 
     def train(self, steps=None, seconds=None, eval_every=0, checkpoint=None,
-              log_every=50):
+              log_every=50, rebalance_every=0):
         """
         Train until `steps` more steps or `seconds` pass. Returns the history.
         With `checkpoint`, saves there after each evaluation and at the end.
+        With a table and a vault, `rebalance_every` steps re-split their one
+        memory budget by what each has read.
         """
         if steps is None and seconds is None:
             raise ValueError("give steps or seconds")
@@ -214,7 +252,7 @@ class Distiller:
                         < 1.0 / self.cold_start_every
                     self.model.reset_rows(hit)
                 if self.knowledge:
-                    self.model.queue(b['knowledge'])
+                    self.kw.queue(b['knowledge'])
                 # train_batch also steps the table rows, with its loss scale.
                 loss = self.trainer.train_batch(
                     b['x'], b['target'], thinking_steps=self.steps_per_chunk,
@@ -229,6 +267,13 @@ class Distiller:
                     self.log(f"step {self.step:6d}  kd {np.mean(run):.4f}  "
                              f"{rate:,.0f} tok/s")
                     run = []
+                if rebalance_every and self.step % rebalance_every == 0:
+                    split = self.rebalance()
+                    if split:
+                        g = lambda x: f"{x / (1 << 20):,.0f} MiB"
+                        self.log(f"rebalance  L1 table {g(split['l1'][0])} vault "
+                                 f"{g(split['l1'][1])}  L2 table {g(split['l2'][0])} "
+                                 f"vault {g(split['l2'][1])}")
                 if eval_every and self.step % eval_every == 0:
                     rec = dict(self.evaluate(), step=self.step, tokens=self.tokens_seen)
                     self.history.append(rec)
@@ -255,7 +300,7 @@ class Distiller:
         n = len(self.arrays[0])
         lo = n - self.eval_tokens
         b = min(self.eval_batch, max(1, self.eval_tokens // (self.seq_len + 1)))
-        context = self.model.hasher.context if self.knowledge else 0
+        context = self.kw.hasher.context if self.knowledge else 0
         streams = CacheStreams(self.arrays, self.vocab, b, self.seq_len, lo, n, context)
         chunks = (self.eval_tokens // b - 1) // self.seq_len
         if max_chunks:
@@ -267,23 +312,36 @@ class Distiller:
         self.model.eval()
         self.model.reset_state(b)
         tot = {'kl': 0.0, 'nll': 0.0, 'agree': 0.0, 'n': 0}
+        # Held-out text is read, not remembered: the vault recalls but does
+        # not commit what it sees here.
+        commit = self._commit(False)
         try:
             for _ in range(chunks):
                 batch = streams.next()
-                kw = {}
                 if self.knowledge:
-                    addr = self.model.hasher(batch['hash_tokens'], prefix=batch['prefix'])
-                    kw['knowledge'] = self.model.table.prefetch(addr, count=False)
+                    addr = self.kw.hasher(batch['hash_tokens'], prefix=batch['prefix'])
+                    self.kw.queue(self.kw.table.prefetch(addr, count=False))
                 logits, _ = self.model(batch['x'].to(self.model.device),
-                                       steps=self.steps_per_chunk, **kw)
+                                       steps=self.steps_per_chunk)
                 for k, v in kd_metrics(logits, batch['target'].to(logits.device)).items():
                     tot[k] += v
         finally:
+            self._commit(commit)
             self.model.train(was)
         n = max(1, tot['n'])
         nll = tot['nll'] / n
         return {'kl': tot['kl'] / n, 'nll': nll, 'ppl': math.exp(min(nll, 30.0)),
                 'agree': tot['agree'] / n, 'tokens': tot['n']}
+
+    def _commit(self, on):
+        """Set a wrapping vault's commits on or off; returns the old setting."""
+        holder = _vault_holder(self.model)
+        if holder is None:
+            return None
+        was = holder.commit_on
+        if on is not None:
+            holder.commit_on = bool(on)
+        return was
 
     # -- generation --------------------------------------------------------- #
 
@@ -342,10 +400,10 @@ class Distiller:
         meta = {'seq_len': self.seq_len, 'steps_per_chunk': self.steps_per_chunk,
                 'cache': os.path.abspath(self.cache.root)}
         if self.knowledge:
-            if self.model.table.root:
-                self.model.table.save()
-                meta['table'] = os.path.abspath(self.model.table.root)
-            meta['hasher'] = self.model.hasher.config()
+            if self.kw.table.root:
+                self.kw.table.save()
+                meta['table'] = os.path.abspath(self.kw.table.root)
+            meta['hasher'] = self.kw.hasher.config()
         with open(os.path.join(root, 'distill.json'), 'w') as f:
             json.dump(meta, f, indent=1)
 
@@ -358,3 +416,20 @@ class Distiller:
         self.streams.restore(state['streams'])
         self.step, self.tokens_seen = state['step'], state['tokens_seen']
         self.history = state.get('history', [])
+
+
+def _vault_holder(model):
+    """The wrapper in `model` that holds a `StateVault` as `.vault`, or `None`."""
+    for _ in range(8):
+        if model is None:
+            return None
+        mods = model.__dict__.get('_modules', {})
+        if mods.get('vault') is not None:
+            return model
+        model = mods.get('model')
+    return None
+
+
+def _vault_of(model):
+    holder = _vault_holder(model)
+    return None if holder is None else holder.vault

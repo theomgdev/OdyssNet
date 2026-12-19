@@ -8,7 +8,7 @@ import random
 
 import torch
 
-from ..state_memory import KnowledgeOdyssWrapper
+from ..state_memory import KnowledgeOdyssWrapper, knowledge_of
 from ..training.trainer import OdyssNetTrainer
 from .loss import DPOLoss, GRPOLoss, SFTLoss
 from .sequences import pack, sample, sequence_logprobs, token_logprobs
@@ -25,7 +25,8 @@ class _Tuner:
         self.trainer.loss_fn = loss_fn
         self.think_gap = int(think_gap)
         self.batch_size = int(batch_size)
-        self.knowledge = isinstance(model, KnowledgeOdyssWrapper)
+        self.kw = knowledge_of(model)
+        self.knowledge = self.kw is not None
         self.train_table = bool(train_table)
         self.pad_id = int(pad_id)
         self.rng = random.Random(seed)
@@ -39,12 +40,12 @@ class _Tuner:
         if not self.knowledge or self.train_table:
             yield
             return
-        was = self.model.table.trainable
-        self.model.table.trainable = False
+        was = self.kw.table.trainable
+        self.kw.table.trainable = False
         try:
             yield
         finally:
-            self.model.table.trainable = was
+            self.kw.table.trainable = was
 
     def _fit(self, x, target):
         # train_batch also steps a trainable table, with its own loss scale.
@@ -70,8 +71,8 @@ class _Tuner:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         torch.save(self.model.state_dict(), path + '.tmp')
         os.replace(path + '.tmp', path)
-        if self.knowledge and self.train_table and self.model.table.root:
-            self.model.table.save()
+        if self.knowledge and self.train_table and self.kw.table.root:
+            self.kw.table.save()
 
 
 def _require(items, what):
@@ -267,6 +268,9 @@ class GRPOTrainer(_Tuner):
 
     def _snapshot(self):
         m = self.model
+        if self.knowledge and self.kw is not m:
+            raise ValueError("GRPO's reference shares the table with a copy of the "
+                             "knowledge wrapper; align it unwrapped, without the vault")
         if self.knowledge:
             ref = KnowledgeOdyssWrapper(copy.deepcopy(m.model), m.table, m.hasher,
                                         reader=copy.deepcopy(m.reader),

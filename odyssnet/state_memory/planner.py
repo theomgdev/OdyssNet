@@ -1,16 +1,28 @@
 """
-How much of a knowledge table fits where, from what the machine has free.
+One memory budget for a knowledge table and a StateVault, from what the
+machine has free.
 
 A budget written by hand is a guess about one machine. `plan_memory` reads the
 free VRAM, available RAM and free disk, subtracts what the core needs, and
-hands back the byte ceilings a `KnowledgeTable` takes — so the same script
-fills an 8 GB card and an 80 GB one without an edit.
+splits the rest between the table and the vault — so the same script fills an
+8 GB card and an 80 GB one without an edit. `rebalance` then moves bytes
+between the two by what training actually reads.
+
+The two keep their own addressing: a table row is found by a hash of the last
+few tokens, so it is known before the step and can be prefetched from RAM or
+disk; a vault state is found by similarity to the core's state, which is only
+known once the state exists. That is why the vault gets VRAM first, up to its
+share, and the table, which hides its lower tiers behind a prefetch, gets the
+rest.
 """
 
 import os
 import shutil
 
+import numpy as np
 import torch
+
+from .tiers import TierBudget
 
 
 def _ram_available():
@@ -66,61 +78,215 @@ def measure_peak_vram(fn, device='cuda'):
 
 
 class MemoryPlan:
-    """Byte ceilings for the three tiers and what they hold."""
+    """
+    Byte ceilings per tier for a table, a vault, or both.
 
-    def __init__(self, rows, row_bytes, l1_bytes, l2_bytes, hardware, notes):
+    `table_kwargs()` goes to `KnowledgeTable`, `vault_budget()` to
+    `StateVault(budget=...)`. A plan without a vault has `vault_l1_bytes == 0`.
+    """
+
+    def __init__(self, rows, row_bytes, l1_bytes, l2_bytes, hardware, notes,
+                 vault=None):
         self.rows, self.row_bytes = rows, row_bytes
         self.l1_bytes, self.l2_bytes = l1_bytes, l2_bytes
-        self.l1_rows = min(rows, l1_bytes // row_bytes)
-        self.l2_rows = min(rows - self.l1_rows, l2_bytes // row_bytes)
+        self.l1_rows = min(rows, l1_bytes // row_bytes) if row_bytes else 0
+        self.l2_rows = min(rows - self.l1_rows, l2_bytes // row_bytes) if row_bytes else 0
         self.l3_rows = rows - self.l1_rows - self.l2_rows
         self.hardware, self.notes = hardware, notes
+        self.vault = vault
+        self.vault_l1_bytes = vault['l1_bytes'] if vault else 0
+        self.vault_l2_bytes = vault['l2_bytes'] if vault else 0
 
     def table_kwargs(self):
         """Arguments for `KnowledgeTable` (`l1_bytes`, `l2_bytes`)."""
         return {'l1_bytes': self.l1_bytes, 'l2_bytes': self.l2_bytes}
 
+    def vault_budget(self):
+        """The vault's `TierBudget`, for `StateVault(budget=...)`."""
+        if self.vault is None:
+            raise ValueError("this plan has no vault: pass vault_dim to plan_memory")
+        v = self.vault
+        return TierBudget(dim=v['dim'], key_dim=v['key_dim'], l1_dtype=v['l1_dtype'],
+                          l1_bytes=max(v['l1_bytes'], v['row_bytes']),
+                          l2_bytes=max(v['l2_bytes'], v['l2_row_bytes']))
+
     def __str__(self):
         g = lambda b: f"{b / (1 << 30):8.2f} GiB"
-        lines = [f"rows {self.rows:,} x {self.row_bytes} B = {g(self.rows * self.row_bytes)}",
-                 f"  L1 VRAM  {self.l1_rows:>14,} rows {g(self.l1_rows * self.row_bytes)}"
-                 f"   (free {g(self.hardware['vram'])})",
-                 f"  L2 RAM   {self.l2_rows:>14,} rows {g(self.l2_rows * self.row_bytes)}"
-                 f"   (available {g(self.hardware['ram'])})",
-                 f"  L3 disk  {self.l3_rows:>14,} rows {g(self.l3_rows * self.row_bytes)}"
-                 f"   (free {g(self.hardware['disk'])})"]
+        hw = self.hardware
+        lines = []
+        if self.rows:
+            lines += [f"table: {self.rows:,} rows x {self.row_bytes} B = "
+                      f"{g(self.rows * self.row_bytes)}",
+                      f"  L1 VRAM  {self.l1_rows:>14,} rows {g(self.l1_rows * self.row_bytes)}",
+                      f"  L2 RAM   {self.l2_rows:>14,} rows {g(self.l2_rows * self.row_bytes)}",
+                      f"  L3 disk  {self.l3_rows:>14,} rows {g(self.l3_rows * self.row_bytes)}"]
+        if self.vault:
+            v = self.vault
+            s1 = v['l1_bytes'] // v['row_bytes']
+            s2 = v['l2_bytes'] // v['l2_row_bytes']
+            lines += [f"vault: {v['dim']}-wide states, {v['row_bytes']} B in VRAM, "
+                      f"{v['l2_row_bytes']} B in RAM",
+                      f"  L1 VRAM  {s1:>14,} states {g(v['l1_bytes'])}",
+                      f"  L2 RAM   {s2:>14,} states {g(v['l2_bytes'])}",
+                      "  L3 disk  the rest, appended as they spill"]
+        lines += [f"machine: VRAM free {g(hw['vram'])}, RAM available {g(hw['ram'])}, "
+                  f"disk free {g(hw['disk'])}"]
         return "\n".join(lines + [f"  note: {n}" for n in self.notes])
 
 
-def plan_memory(rows, dim, device='cpu', root=None, trainable=True,
+def plan_memory(rows=0, dim=0, device='cpu', root=None, trainable=True,
                 dtype=torch.float32, reserve_vram=0, vram_fraction=0.9,
-                ram_fraction=0.5, hardware=None):
+                ram_fraction=0.5, hardware=None, vault_dim=None, vault_states=None,
+                vault_key_dim=None, vault_l1_dtype=torch.float32, vault_share=0.25):
     """
-    Split a `rows x dim` table across VRAM, pinned RAM and disk.
+    Split a `rows x dim` table and, optionally, a vault across VRAM, pinned
+    RAM and disk, from one budget.
 
     Args:
         reserve_vram (int): Bytes the core, its optimizer and one step's
             activations need — `measure_peak_vram` of a training step, plus
-            the weights. L1 gets what is left of `vram_fraction` of free VRAM.
+            the weights. L1 is what is left of `vram_fraction` of free VRAM.
         ram_fraction (float): Share of available RAM to pin for L2. Pinned
             pages cannot be swapped, so the rest is left to the OS and to the
             data pipeline.
         hardware (dict, optional): Override `probe_hardware`, to plan for a
             machine other than this one.
+        vault_dim (int, optional): State width of a `StateVault` sharing the
+            budget — the core's neuron count. `None` plans the table alone.
+        vault_states (int, optional): States the vault is expected to hold.
+            It gets room for them, ahead of the table, up to `vault_share`
+            while the table still wants room and beyond it when the table
+            does not. `None` gives it the store's defaults (64 MiB of VRAM,
+            512 MiB of RAM), within `vault_share`.
+        vault_key_dim (int, optional): The vault's routing key width, if not
+            the default `max(8, vault_dim // 8)`.
+        vault_share (float): The most of L1 and of L2 the vault takes while
+            the table still wants room. A vault recall searches its whole L1
+            and L2 on every call, so a vault that sprawls costs the step time
+            whatever it saves in transfers.
     """
-    elem = torch.empty(0, dtype=dtype).element_size()
-    row_bytes = (int(dim) + (1 if trainable else 0)) * elem
     hw = hardware or probe_hardware(device, root)
+    elem = torch.empty(0, dtype=dtype).element_size()
+    row_bytes = (int(dim) + (1 if trainable else 0)) * elem if dim else 0
     total = int(rows) * row_bytes
     notes = []
-    l1 = max(0, int(hw['vram'] * vram_fraction) - int(reserve_vram))
-    l1 = min(l1, total)
-    l2 = min(int(hw['ram'] * ram_fraction), total - l1)
+    l1_all = max(0, int(hw['vram'] * vram_fraction) - int(reserve_vram))
+    l2_all = int(hw['ram'] * ram_fraction)
+    if root is None and total:
+        # Without a root the table's master copy lives in host RAM too.
+        l2_all = max(0, l2_all - total)
+
+    vault = None
+    v1 = v2 = 0
+    if vault_dim:
+        b = TierBudget(dim=int(vault_dim), key_dim=vault_key_dim, l1_dtype=vault_l1_dtype)
+        if vault_states is None:
+            # A slab is allocated whole, so an open-ended vault gets the store's
+            # own modest defaults, within its share; `rebalance` hands it more
+            # once its recalls show it reads more per byte than the table.
+            defaults = TierBudget(dim=b.dim, key_dim=b.key_dim)
+            v1 = min(int(l1_all * vault_share), defaults.l1_bytes)
+            v2 = min(int(l2_all * vault_share), defaults.l2_bytes)
+        else:
+            want = int(vault_states)
+            # The vault yields to the table only as far as the table needs room.
+            v1 = min(want * b.row_bytes, max(int(l1_all * vault_share), l1_all - total))
+            rest = max(0, want - v1 // b.row_bytes) * b.l2_row_bytes
+            v2 = min(rest, max(int(l2_all * vault_share),
+                               l2_all - max(0, total - (l1_all - v1))))
+        vault = {'dim': b.dim, 'key_dim': b.key_dim, 'l1_dtype': vault_l1_dtype,
+                 'row_bytes': b.row_bytes, 'l2_row_bytes': b.l2_row_bytes,
+                 'l1_bytes': int(v1), 'l2_bytes': int(v2)}
+
+    l1 = min(max(0, l1_all - v1), total)
+    l2 = min(max(0, l2_all - v2), total - l1)
     l3 = total - l1 - l2
     if l3 > 0 and root is None:
         notes.append("table exceeds L1+L2; without a root the rest stays in RAM")
     if l3 > hw['disk']:
         notes.append("disk tier larger than free disk once filled; shrink rows")
-    if torch.device(device).type == 'cuda' and hw['vram'] and l1 == 0:
+    if torch.device(device).type == 'cuda' and hw['vram'] and l1 + v1 == 0:
         notes.append("reserve_vram leaves no room for L1")
-    return MemoryPlan(int(rows), row_bytes, l1, l2, hw, notes)
+    return MemoryPlan(int(rows), row_bytes, l1, l2, hw, notes, vault=vault)
+
+
+def _split(budget, items, floors=(0, 0), caps=(None, None)):
+    """
+    Hand `budget` bytes to two consumers by reads per byte.
+
+    `items` is `((reads, cost), (reads, cost))`, `reads` an array of read
+    counts per entry and `cost` the bytes one entry takes. Entries are ranked
+    by `reads / cost` across both, the first that fit win, a floor is kept
+    for each consumer, and bytes nothing read ask for are shared in the ratio
+    the winners took (half and half if nothing was read), never past what a
+    consumer can hold (`caps`).
+    """
+    floors = [min(int(f), budget) for f in floors]
+    room = max(0, budget - sum(floors))
+    dens, cost, who = [], [], []
+    for k, (reads, c) in enumerate(items):
+        reads = np.asarray(reads, dtype=np.float64)
+        reads = reads[reads > 0]
+        if c <= 0 or not reads.size:
+            continue
+        dens.append(reads / c)
+        cost.append(np.full(reads.size, c, dtype=np.int64))
+        who.append(np.full(reads.size, k, dtype=np.int8))
+    won = [0, 0]
+    if dens:
+        dens, cost, who = np.concatenate(dens), np.concatenate(cost), np.concatenate(who)
+        order = np.argsort(-dens, kind='stable')
+        take = np.cumsum(cost[order]) <= room
+        for k in (0, 1):
+            won[k] = int(cost[order][take & (who[order] == k)].sum())
+    spare = room - sum(won)
+    share = won[0] / sum(won) if sum(won) else 0.5
+    out = [floors[0] + won[0] + int(spare * share), 0]
+    out[1] = budget - out[0]
+    for k in (0, 1):
+        if caps[k] is not None and out[k] > caps[k]:
+            out[1 - k] += out[k] - int(caps[k])
+            out[k] = int(caps[k])
+    return out
+
+
+def rebalance(table=None, vault=None, vault_floor=0.1, vault_weight=1.0, apply=True):
+    """
+    Re-split the bytes a table and a vault hold now, by what each has read.
+
+    The L1 bytes of both together stay the budget, and so do the L2 bytes. A
+    byte goes where it serves the most reads: table rows ranked by their
+    lookup counts, vault states by their recall hits, each per byte it
+    costs. `vault_floor` of each tier stays with the vault whatever it has
+    read, because every new state a commit writes lands in its L1 first.
+    `vault_weight` scales the vault's hits, for a caller who values a recall
+    above a table lookup. With `apply=False` nothing moves.
+
+    Returns `{'l1': (table_bytes, vault_bytes), 'l2': (...)}`.
+    """
+    if table is None or vault is None:
+        raise ValueError("rebalance shares one budget between a table and a vault; "
+                         "give both")
+    b = vault.budget
+    t_l1, t_l2 = table.l1_rows * table.row_bytes, table.l2_rows * table.row_bytes
+    v_l1, v_l2 = b.l1_slots * b.row_bytes, b.l2_slots * b.l2_row_bytes
+    t_reads = table.read_counts()
+    v_reads = vault.read_counts() * float(vault_weight)
+    cap1 = table.rows * table.row_bytes
+    l1 = _split(t_l1 + v_l1, ((t_reads, table.row_bytes), (v_reads, b.row_bytes)),
+                floors=(0, max(b.row_bytes, int(vault_floor * (t_l1 + v_l1)))),
+                caps=(cap1, None))
+    # What won L1 is not asked for again in L2.
+    t_rest = np.sort(np.asarray(t_reads, dtype=np.float64))[::-1][l1[0] // table.row_bytes:]
+    v_rest = np.sort(np.asarray(v_reads, dtype=np.float64))[::-1][l1[1] // b.row_bytes:]
+    floor2 = max(b.l2_row_bytes, int(vault_floor * (t_l2 + v_l2)))
+    if vault.store.l3 is None:
+        # With no disk tier, L2 is the vault's floor: it keeps what it holds.
+        floor2 = max(floor2, vault.store.l2.fill * b.l2_row_bytes)
+    cap2 = cap1 - (l1[0] // table.row_bytes) * table.row_bytes
+    l2 = _split(t_l2 + v_l2, ((t_rest, table.row_bytes), (v_rest, b.l2_row_bytes)),
+                floors=(0, floor2), caps=(cap2, None))
+    if apply:
+        table.resize(l1_bytes=l1[0], l2_bytes=l2[0])
+        vault.resize(l1_bytes=l1[1], l2_bytes=l2[1])
+    return {'l1': tuple(l1), 'l2': tuple(l2)}

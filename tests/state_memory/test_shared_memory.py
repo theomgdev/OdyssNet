@@ -1,0 +1,226 @@
+"""
+One memory budget for a knowledge table and a StateVault: the plan that
+splits it, resizing either side without losing what it holds, the rebalance
+that moves bytes to whoever reads more per byte, and the two wrappers
+stacked on one core.
+"""
+
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+
+from odyssnet import OdyssNet, OdyssNetTrainer, set_seed
+from odyssnet.distill import Distiller, FunctionTeacher, run_teacher
+from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper,
+                                   KnowledgeTable, StatefulOdyssWrapper,
+                                   StateVault, TieredStateStore, TierBudget,
+                                   knowledge_of, plan_memory, rebalance)
+
+HW = {'vram': 1 << 30, 'ram': 4 << 30, 'disk': 100 << 30}
+V = 30
+
+
+def core(n=24):
+    set_seed(0)
+    return OdyssNet(n, input_ids=list(range(6)), output_ids=list(range(6, 12)),
+                    vocab_size=V)
+
+
+def unit(rows, dim, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return nn.functional.normalize(torch.randn(rows, dim, generator=g), dim=1) * 3.0
+
+
+# -- the plan ------------------------------------------------------------------ #
+
+def test_plan_without_a_vault_is_the_table_plan():
+    p = plan_memory(1 << 20, 64, hardware=HW)
+    assert p.vault is None and p.vault_l1_bytes == 0
+    assert p.l1_bytes == min(int(HW['vram'] * 0.9), (1 << 20) * 65 * 4)
+
+
+@pytest.mark.parametrize('rows', [1 << 16, 1 << 24])
+def test_table_and_vault_share_one_budget(rows, tmp_path):
+    p = plan_memory(rows, 64, root=str(tmp_path), hardware=HW, vault_dim=256)
+    l1_all, l2_all = int(HW['vram'] * 0.9), int(HW['ram'] * 0.5)
+    assert p.l1_bytes + p.vault_l1_bytes <= l1_all
+    assert p.l2_bytes + p.vault_l2_bytes <= l2_all
+    table = rows * 65 * 4
+    # An open-ended vault gets the store's defaults within its share, since a
+    # slab is allocated whole; the table gets the rest it can use.
+    assert p.vault_l1_bytes == min(int(l1_all * 0.25), 64 << 20)
+    assert p.vault_l2_bytes == min(int(l2_all * 0.25), 512 << 20)
+    assert p.l1_bytes == min(table, l1_all - p.vault_l1_bytes)
+
+
+def test_a_vault_that_expects_many_states_takes_what_the_table_leaves():
+    p = plan_memory(1 << 16, 64, hardware=HW, vault_dim=256, vault_states=10 ** 7)
+    l1_all = int(HW['vram'] * 0.9)
+    assert p.l1_bytes == (1 << 16) * 65 * 4
+    assert p.vault_l1_bytes == l1_all - p.l1_bytes
+
+
+def test_a_vault_takes_only_the_states_it_expects():
+    p = plan_memory(1 << 24, 64, hardware=HW, vault_dim=256, vault_states=1000)
+    b = p.vault_budget()
+    assert isinstance(b, TierBudget) and b.l1_slots == 1000
+    assert p.l1_bytes == int(HW['vram'] * 0.9) - 1000 * b.row_bytes
+    assert 'vault' in str(p) and 'table' in str(p)
+
+
+# -- resizing ------------------------------------------------------------------ #
+
+def test_store_shrinks_l1_into_l2_and_keeps_the_useful_rows():
+    store = TieredStateStore(16, 8, budget=TierBudget(dim=16, key_dim=8, l1_slots=8,
+                                                      l2_slots=32))
+    vals = unit(8, 16)
+    store.insert(vals, unit(8, 8, seed=1))
+    store.l1.hits[:2] = 50                       # two rows that recalls used
+    hot = set(store.l1.uid[:2].tolist())
+    store.resize(l1_slots=3)
+    assert store.l1.slots == 3 and store.l1.fill == 3 and store.l2.fill == 5
+    assert hot <= set(store.l1.uid[store.l1.live()].tolist())
+    assert store.distinct == 8 and store.l1.high == 3
+    store.resize(l1_slots=12, l2_slots=64)
+    assert store.l1.slots == 12 and store.l2.slots == 64 and store.distinct == 8
+    assert store.budget.l1_slots == 12
+
+
+def test_l2_without_a_disk_tier_refuses_to_drop_states():
+    store = TieredStateStore(16, 8, budget=TierBudget(dim=16, key_dim=8, l1_slots=2,
+                                                      l2_slots=16))
+    store.insert(unit(10, 16), unit(10, 8, seed=1))
+    with pytest.raises(ValueError):
+        store.resize(l2_slots=4)
+
+
+def test_vault_resize_spills_to_disk_and_recalls_the_same(tmp_path):
+    vault = StateVault(16, root=str(tmp_path / 'v'), budget=TierBudget(
+        dim=16, l1_slots=64, l2_slots=64), write_threshold=0.0, merge_threshold=0.0)
+    x = unit(40, 16)
+    vault.commit(x)
+    before, _ = vault.recall(x[:5], k=1)
+    vault.resize(l1_bytes=4 * vault.budget.row_bytes, l2_bytes=4 * vault.budget.l2_row_bytes)
+    assert vault.store.l1.slots == 4 and vault.store.distinct == 40
+    after, _ = vault.recall(x[:5], k=1)
+    assert torch.allclose(before, after, atol=1e-5)
+    assert len(vault.read_counts()) == 40
+
+
+def test_table_resize_keeps_trained_rows(tmp_path):
+    t = KnowledgeTable(1000, 8, root=str(tmp_path / 't'), l1_bytes=100 * 9 * 4)
+    t.write(torch.arange(5), torch.full((5, 8), 2.0))
+    t.counts[500:510] = 9.0                      # rows reads asked for most
+    t.resize(l1_bytes=10 * 9 * 4, l2_bytes=20 * 9 * 4)
+    assert (t.l1_rows, t.l2_rows) == (10, 20)
+    assert set(t._l1_ids.tolist()) == set(range(500, 510))
+    assert torch.equal(t.read(torch.arange(5)), torch.full((5, 8), 2.0))
+
+
+# -- rebalance ----------------------------------------------------------------- #
+
+def _pair(tmp_path, table_reads, vault_hits):
+    t = KnowledgeTable(2000, 8, l1_bytes=200 * 36, l2_bytes=200 * 36)
+    t.counts[:len(table_reads)] = torch.as_tensor(table_reads, dtype=torch.float32)
+    vault = StateVault(16, root=str(tmp_path / 'v'), budget=TierBudget(
+        dim=16, l1_slots=100, l2_slots=100), write_threshold=0.0, merge_threshold=0.0)
+    vault.commit(unit(len(vault_hits), 16))
+    live = vault.store.l1.live()
+    vault.store.l1.hits[live] = torch.as_tensor(vault_hits, dtype=torch.int32)
+    return t, vault
+
+
+def test_rebalance_moves_vram_to_whoever_reads_more_per_byte(tmp_path):
+    t, vault = _pair(tmp_path, [1.0] * 2000, [500] * 60)
+    total = t.l1_rows * t.row_bytes + vault.budget.l1_slots * vault.budget.row_bytes
+    split = rebalance(t, vault)
+    assert sum(split['l1']) == total
+    # The vault's 60 states are read far more per byte: they all stay hot.
+    assert vault.store.l1.slots >= 60 and vault.store.distinct == 60
+
+    t, vault = _pair(tmp_path / 'b', [1000.0] * 2000, [0] * 60)
+    split = rebalance(t, vault, vault_floor=0.1)
+    # Nothing recalled: the vault keeps its floor for new writes, the table
+    # takes the rest.
+    total = 200 * 36 + 100 * vault.budget.row_bytes
+    assert split['l1'] == (total - int(0.1 * total), int(0.1 * total))
+    assert t.l1_rows > 200
+
+
+def test_rebalance_dry_run_moves_nothing(tmp_path):
+    t, vault = _pair(tmp_path, [1.0] * 2000, [500] * 60)
+    rows, slots = t.l1_rows, vault.store.l1.slots
+    rebalance(t, vault, apply=False)
+    assert (t.l1_rows, vault.store.l1.slots) == (rows, slots)
+
+
+# -- the two wrappers on one core ------------------------------------------------ #
+
+def stacked(tmp_path):
+    t = KnowledgeTable(4096, 8, l1_bytes=500 * 36, lr=0.1)
+    know = KnowledgeOdyssWrapper(core(), t, ContextHasher(4096))
+    vault = StateVault(24, root=str(tmp_path / 'v'), budget=TierBudget(
+        dim=24, l1_slots=64, l2_slots=64))
+    return StatefulOdyssWrapper(know, vault), know, vault, t
+
+
+def test_knowledge_of_finds_the_table_inside_a_vault_wrapper(tmp_path):
+    model, know, _, _ = stacked(tmp_path)
+    assert knowledge_of(model) is know and knowledge_of(know) is know
+    assert knowledge_of(core()) is None
+
+
+def test_trainer_steps_rows_and_vault_commits_through_both_wrappers(tmp_path):
+    model, know, vault, t = stacked(tmp_path)
+    trainer = OdyssNetTrainer(model, loss_fn=lambda p, y: nn.functional.cross_entropy(
+        p.reshape(-1, V), y.reshape(-1).long()))
+    data = torch.randint(0, V, (4, 11))
+    first = None
+    for _ in range(30):
+        loss = trainer.train_batch(data[:, :10], data[:, 1:], thinking_steps=10,
+                                   full_sequence=True)
+        first = loss if first is None else first
+    assert loss < first
+    assert t.read(torch.unique(know.hasher(data[:, :10]))).abs().sum() > 0
+    assert not know._pending
+    assert vault.store.distinct > 0
+
+
+def test_expanding_a_core_under_a_vault_is_refused(tmp_path):
+    model, _, _, _ = stacked(tmp_path)
+    trainer = OdyssNetTrainer(model, loss_fn=lambda p, y: p.sum())
+    with pytest.raises(ValueError):
+        trainer.expand(2, verbose=False)
+
+
+def test_distiller_runs_table_and_vault_and_rebalances(tmp_path):
+    g = torch.Generator().manual_seed(1)
+    fact = torch.randint(0, V, (V, V), generator=g)
+    toks = torch.randint(0, V, (4000,), generator=g)
+    for i in range(2, len(toks)):
+        toks[i] = fact[toks[i - 2], toks[i - 1]]
+    emb = torch.randn(V, 8, generator=g)
+
+    def fn(x):
+        ans = fact[torch.cat((x[:, :1], x[:, :-1]), 1), x]
+        logits = torch.full(x.shape + (V,), -2.0).scatter_(-1, ans.unsqueeze(-1), 3.0)
+        return logits, emb[ans]
+    t = KnowledgeTable(1 << 12, 8, root=str(tmp_path / 't'), l1_bytes=300 * 36,
+                       l2_bytes=300 * 36)
+    h = ContextHasher(t.rows, orders=(2,), heads=1)
+    cache, _ = run_teacher(FunctionTeacher(fn, V, 8), toks, str(tmp_path / 'c'), k=4,
+                           window=200, table=t, hasher=h, log_every=0)
+    vault = StateVault(24, root=str(tmp_path / 'v'), budget=TierBudget(
+        dim=24, l1_slots=256, l2_slots=256))
+    model = StatefulOdyssWrapper(KnowledgeOdyssWrapper(core(), t, h), vault)
+    d = Distiller(model, cache, seq_len=16, batch_size=4, lr=3e-3, eval_tokens=600,
+                  log=None)
+    assert d.knowledge and d.vault is vault
+    before = d.evaluate(max_chunks=3)
+    d.train(steps=40, log_every=0, rebalance_every=20)
+    stored = vault.store.distinct
+    after = d.evaluate(max_chunks=3)
+    assert vault.store.distinct == stored            # evaluation does not commit
+    assert after['kl'] < before['kl']
+    assert stored > 0 and model.commit_on

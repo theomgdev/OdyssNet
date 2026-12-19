@@ -24,7 +24,11 @@ class Neurogenesis:
             torch.optim.Optimizer: The new optimizer instance.
         """
         owner = model
-        if not hasattr(model, 'B') and isinstance(getattr(model, 'model', None), nn.Module):
+        # Through any wrappers (a knowledge table, a vault) to the core.
+        while not hasattr(model, 'B') and isinstance(getattr(model, 'model', None), nn.Module):
+            if model.__dict__.get('_modules', {}).get('vault') is not None:
+                raise ValueError("a vault stores states as wide as the core; growing "
+                                 "the core would leave them unreadable")
             model = model.model
 
         if verbose:
