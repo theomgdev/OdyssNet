@@ -1,4 +1,4 @@
-__version__ = "4.4.2"
+__version__ = "4.5.0"
 
 from .core.network import OdyssNet
 from .core.attention import TemporalAttention

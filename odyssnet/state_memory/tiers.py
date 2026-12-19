@@ -220,6 +220,31 @@ class _Slab:
     def live(self):
         return torch.nonzero(self.valid, as_tuple=False).flatten()
 
+    def utility(self, slots, clock):
+        """The eviction utility `(hits+1)/(age+1)` of `slots`."""
+        age = (clock - self.seen[slots]).clamp(min=0).to(torch.float32)
+        return (self.hits[slots].to(torch.float32) + 1.0) / (age + 1.0)
+
+    def compacted(self, slots, keep):
+        """
+        A new `slots`-slot slab holding the rows `keep`, packed from slot 0.
+
+        Packing keeps the occupied region a prefix, which is what bounds the
+        allocator's scan and a search's width.
+        """
+        pin = self.values.device.type == 'cpu' and self.values.is_pinned()
+        new = _Slab(slots, self.dim, self.key_dim, self.device, self.dtype, pin=pin)
+        n = int(keep.numel())
+        if n:
+            dst = torch.arange(n, device=self.device)
+            for name in ('values', 'keys', 'uid', 'hits', 'seen', 'tag', 'valid', 'dirty'):
+                getattr(new, name)[dst] = getattr(self, name)[keep]
+            new.home[:n] = self.home[keep.detach().cpu().numpy()]
+            new._is_free[:n] = False
+            new._n_free = slots - n
+            new._high = n
+        return new
+
 
 class TransferHandle:
     """
@@ -412,6 +437,71 @@ class TieredStateStore:
     def footprint(self):
         return {'l1_bytes': self.l1.bytes, 'l2_bytes': self.l2.bytes,
                 'l3_bytes': 0 if self.l3 is None else self.l3.disk_bytes()}
+
+    # -- sizing ------------------------------------------------------------- #
+
+    def resize(self, l1_slots=None, l2_slots=None):
+        """
+        Reallocate L1 and/or L2 with new slot counts, keeping what fits.
+
+        A shrinking tier keeps its most useful rows and demotes the rest one
+        tier down, as an eviction would: L1 into L2, L2 onto disk. Without a
+        disk tier L2 cannot shrink below the rows it holds, since there would
+        be nowhere to put them. Call between steps, not inside one: a recall's
+        slot indices do not survive the move.
+        """
+        with self._lock:
+            grow2 = l2_slots is not None and int(l2_slots) > self.l2.slots
+            if grow2:
+                self.l2 = self.l2.compacted(int(l2_slots), self.l2.live())
+            if l1_slots is not None and int(l1_slots) != self.l1.slots:
+                self.l1 = self._shrink_or_grow(self.l1, int(l1_slots), self._demote_from_l1)
+            if l2_slots is not None and not grow2 and int(l2_slots) != self.l2.slots:
+                if self.l3 is None and self.l2.fill > int(l2_slots):
+                    raise ValueError(
+                        f"L2 holds {self.l2.fill} rows and there is no disk tier; "
+                        f"it cannot shrink to {int(l2_slots)} slots")
+                self.l2 = self._shrink_or_grow(self.l2, int(l2_slots), self._demote_from_l2)
+            self.budget = TierBudget(dim=self.dim, key_dim=self.key_dim,
+                                     l1_dtype=self.l1_dtype,
+                                     l1_slots=self.l1.slots, l2_slots=self.l2.slots)
+        return self.budget
+
+    def _shrink_or_grow(self, slab, slots, demote):
+        if slots < 1:
+            raise ValueError(f"a tier needs at least one slot, got {slots}")
+        live = slab.live()
+        if live.numel() > slots:
+            order = torch.argsort(slab.utility(live, self.clock), descending=True,
+                                  stable=True)
+            demote(live[order[slots:]])
+            live = slab.live()
+        return slab.compacted(slots, live)
+
+    def read_counts(self):
+        """
+        Hits per distinct state, over every tier: what a recall has used.
+
+        A promoted row is a copy of an L3 record; its resident hit count is
+        the live one, so each `uid` is counted once, at its highest.
+        """
+        uids, hits = [], []
+        for slab in (self.l1, self.l2):
+            live = slab.live()
+            if live.numel():
+                uids.append(slab.uid[live].cpu().numpy().astype(np.int64))
+                hits.append(slab.hits[live].cpu().numpy().astype(np.int64))
+        if self.l3 is not None and self.l3.count:
+            meta = self.l3.meta_matrix()
+            uids.append(np.asarray(meta['uid']).astype(np.int64))
+            hits.append(np.asarray(meta['hits']).astype(np.int64))
+        if not uids:
+            return np.zeros(0, dtype=np.int64)
+        uids, hits = np.concatenate(uids), np.concatenate(hits)
+        order = np.lexsort((-hits, uids))
+        first = np.ones(len(order), dtype=bool)
+        first[1:] = uids[order][1:] != uids[order][:-1]
+        return hits[order][first]
 
     # -- insertion ---------------------------------------------------------- #
 

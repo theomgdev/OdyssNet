@@ -49,17 +49,17 @@ The long-range hypothesis is in the main README: a model that thinks for more st
 | First real LLM run | done on Dec 19, 2026: Qwen3.5-0.8B into an 18M-parameter core on 8 GB |
 | Tables streaming from RAM and disk on a GPU | written, measured on CPU only |
 | Larger cores, longer corpora, a table-off comparison at LLM scale | next |
-| One memory planner for knowledge tables and StateVault | planned |
+| One memory planner for knowledge tables and StateVault | built in 4.5.0 and tested on CPU; not yet measured on a GPU |
 | P2P state sharing | later |
 
 See [FINDINGS.md](FINDINGS.md) for the numbers behind each line.
 
-## Planned: one storage layer for tables and the vault
+## One storage layer for tables and the vault (built in 4.5.0, GPU run pending)
 
 Knowledge tables and StateVault use the same three tiers (VRAM, pinned RAM, disk) but each has its own tier manager, and `plan_memory` sizes only the table. With both attached, the budget has to be split by hand.
 
-The plan, not yet built:
+Built in 4.5.0 and tested on CPU; the GPU measurement is still to come:
 
 - **Keep the two addressing schemes.** A table row is found by a hash of the last few tokens, so it is known before the step and can be prefetched from disk; a vault state is found by similarity to the core's current state, which finds "a moment like this one" that no token hash can. One is an encyclopedia, the other a memory, and both are needed.
-- **Share the storage.** One memory planner hands out VRAM, pinned RAM and disk to both, so hot table rows and hot vault states compete inside one budget instead of in two fixed ones.
-- **Measure it.** A distillation run with the table and the vault attached at once; the December 19 run used the table only.
+- **Share the storage.** `plan_memory(..., vault_dim=...)` hands out VRAM, pinned RAM and disk to both from one budget, and `rebalance(table, vault)` re-splits the bytes both hold by reads per byte, so hot table rows and hot vault states compete inside one budget instead of in two fixed ones.
+- **Measure it.** `experiment_distill.py` runs the arms on one teacher pass: table only, `--table off`, `--vault on` with `--rebalance-every`, and a table pushed into RAM and disk with `--reserve-vram` / `--ram-fraction`. On the CPU smoke run all three arms train; the GPU comparison against the December 19 run has not been run yet.

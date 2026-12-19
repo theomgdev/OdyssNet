@@ -127,6 +127,25 @@ class KnowledgeTable:
 
     # -- placement ---------------------------------------------------------- #
 
+    def resize(self, l1_bytes=None, l2_bytes=None):
+        """
+        Move the L1/L2 ceilings and re-place the rows by count.
+
+        Rows leaving a tier are written back first, so nothing trained is
+        lost; a shared memory plan uses this to hand bytes between the table
+        and a vault.
+        """
+        l1 = self.l1_rows * self.row_bytes if l1_bytes is None else int(l1_bytes)
+        l2 = self.l2_rows * self.row_bytes if l2_bytes is None else int(l2_bytes)
+        self.l1_rows = min(self.rows, max(0, l1) // self.row_bytes)
+        self.l2_rows = min(self.rows - self.l1_rows, max(0, l2) // self.row_bytes)
+        self.place()
+        return self.l1_rows, self.l2_rows
+
+    def read_counts(self):
+        """Lookups per row, the table's own count: what placement ranks by."""
+        return self.counts.numpy()
+
     def place(self, counts=None):
         """
         Put the `l1_rows` most counted rows in L1 and the next `l2_rows` in L2.
@@ -485,6 +504,21 @@ class KnowledgeReader(nn.Module):
 
     def forward(self, values):
         return self.proj(values.flatten(-2))
+
+
+def knowledge_of(model):
+    """
+    The `KnowledgeOdyssWrapper` in `model`, found through any wrapper that
+    holds its inner model as `.model` (a `StatefulOdyssWrapper`, say), or
+    `None`.
+    """
+    seen = 0
+    while model is not None and seen < 8:
+        if isinstance(model, KnowledgeOdyssWrapper):
+            return model
+        model = model.__dict__.get('_modules', {}).get('model')
+        seen += 1
+    return None
 
 
 class KnowledgeOdyssWrapper(nn.Module):

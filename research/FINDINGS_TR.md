@@ -94,10 +94,18 @@ Tipli sorulara tek geçişte cevap veren bir karar katmanı eğitim bağlamları
 
 **Örneklerin gösterdiği** ([runs/2026-12-19-samples_TR.md](runs/2026-12-19-samples_TR.md), sabit tohumlar, 13 prompt): damıtma derlemin üslubunu öğreniyor, SFT onu olgular olmadan bir asistanın üslubuna taşıyor; DPO'nun 500 adımı metni pek değiştirmiyor. Ödülü öğretmenin log-olasılığı olan GRPO, öğretmenin tahmin edilebilir bulduğu rakam dizileri ve tekrarlarla hakemi kısmen kandırıyor; bu yüzden bir tekrar cezasına ve daha büyük bir `--beta`'ya ihtiyaç duyuyor. İngilizce wikisent2'den kurulan öğrenci sözlüğünde Türkçe yok, sohbet düzeninin bittiği `assistant` kelimesi bile yok.
 
+## 12. Tablo ve kasa için tek bellek bütçesi (4.5.0, 19 Aralık 2026)
+
+- `plan_memory(..., vault_dim=...)` bir bilgi tablosunu ve bir StateVault'u tek bir VRAM/RAM/disk bütçesinden boyutluyor. Kasa, payına kadar VRAM'i önce alıyor; çünkü durumları benzerlikle bulunuyor ve önden getirilemiyor, tablo ise alt katmanlarını önden getirmenin arkasına saklayabiliyor.
+- `rebalance(table, vault)` ikisinin tuttuğu baytları koruyup bayt başına okumaya göre yeniden bölüyor (tablonun arama sayıları ile kasanın hatırlama isabetleri); kasanın yeni yazımları için bir taban ayrılıyor. İki taraf da satır ya da durum kaybetmeden yeniden boyutlanıyor (test edildi).
+- İki sarmalayıcı tek bir çekirdekte üst üste çalışıyor (`StatefulOdyssWrapper(KnowledgeOdyssWrapper(core, ...), vault)`): eğitici tablo satırlarını ikisinin içinden adımlıyor, dışarıda tutulan değerlendirme de kasadan hatırlıyor ama ona yazmıyor.
+- CPU smoke koşusunda (küçük, rastgele bir Qwen3.5 öğretmen, 60 adım) kollar dışarıda tutulan KL'de tabloyla 0.31, tablosuz 0.92, tablo ve kasayla 0.24 verdi. Bu koşu yalnızca bağlantıları sınıyor; iki belleğin ne kattığını söylemek için çok küçük.
+- **GPU'da henüz ölçülmedi.** 19 Aralık koşusuna karşı kollar (yalnızca tablo, tablosuz, tablo + kasa, RAM'e ve diske itilmiş tablo) sıradaki koşu.
+
 ## Açık sorular
 
 - Gerçek metinde öğretmenin bilgisinin ne kadarını tablo, ne kadarını çekirdek taşıyor? Aynı LLM koşusunun tablosuz hali bunları ayırır.
 - Tablo VRAM'i aşıp GPU'da RAM'den ve diskten aktığında değerini koruyor mu? Bu yol yalnızca CPU'da ölçüldü.
 - Kalite ve hız çekirdek boyutuyla (10M ile 1B arası), derlem boyutuyla ve düşünme adımlarıyla nasıl ölçekleniyor?
 - Farklı derlemlerden ya da öğrencilerden gelen tabloları birleştirmek, çekirdeği yeniden eğitmeden bilgi ekliyor mu?
-- Bilgi tabloları ve StateVault tek bir ortak bellek planlayıcısıyla birlikte bağlandığında (planlandı, bkz. [README_TR.md](README_TR.md#planlanan-tablolar-ve-kasa-için-tek-depolama-katmanı)), her biri ne katıyor ve tek bütçe aralarında nasıl bölünmeli?
+- Bilgi tabloları ve StateVault tek bir ortak bellek planlayıcısıyla birlikte bağlandığında (4.5.0 ile kuruldu, bkz. [README_TR.md](README_TR.md)), her biri ne katıyor ve tek bütçe aralarında nasıl bölünmeli?

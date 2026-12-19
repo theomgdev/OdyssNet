@@ -544,6 +544,28 @@ class StateVault(nn.Module):
 
     # -- maintenance -------------------------------------------------------- #
 
+    @property
+    def budget(self):
+        """The store's `TierBudget`: slot counts and bytes per slot."""
+        return self.store.budget
+
+    def resize(self, l1_bytes=None, l2_bytes=None):
+        """
+        Move the L1/L2 ceilings, keeping the most useful states that fit.
+
+        What no longer fits is demoted a tier, as an eviction would be. A
+        shared memory plan uses this to hand bytes between the vault and a
+        knowledge table; call it between steps.
+        """
+        b = self.store.budget
+        l1 = None if l1_bytes is None else max(1, int(l1_bytes) // b.row_bytes)
+        l2 = None if l2_bytes is None else max(1, int(l2_bytes) // b.l2_row_bytes)
+        return self.store.resize(l1_slots=l1, l2_slots=l2)
+
+    def read_counts(self):
+        """Recall hits per stored state, one entry per distinct state."""
+        return self.store.read_counts()
+
     def flush(self):
         """Push every resident state to disk and mark the index stale."""
         moved = self.store.flush()
@@ -626,7 +648,11 @@ class StatefulOdyssWrapper(nn.Module):
     #: work on a wrapped model without knowing the wrapper exists.
     _PROXIED = ('num_neurons', 'input_ids', 'output_ids', 'vocab_size',
                 'pulse_mode', 'attn', 'hebb_type', 'get_num_params',
-                'regenerate_weak_weights', 'reset_rows', 'W')
+                'regenerate_weak_weights', 'reset_rows', 'W',
+                # A knowledge wrapper inside: the trainer steps its rows and
+                # a distiller queues its prefetched rows through these.
+                'knowledge_step', 'queue', 'table', 'hasher', 'token_map',
+                'embed', 'output_decoder')
 
     def __init__(self, model, vault, recall_on=True, commit_on=True,
                  stride=None, commit_tag=None, commit_key='end'):

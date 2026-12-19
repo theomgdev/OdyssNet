@@ -579,6 +579,13 @@ call's end state under the state it started from instead, so a recall answers
 "what came next from here"; `vault.commit(states, key_states=...)` is the same
 choice for a caller-driven loop.
 
+`StatefulOdyssWrapper` also wraps a `KnowledgeOdyssWrapper`, so one core reads a
+knowledge table per token and recalls vault states per call; the trainer steps
+the table's rows through it. `vault.resize(l1_bytes, l2_bytes)` moves the tier
+ceilings between steps, and `plan_memory(..., vault_dim=...)` with
+`rebalance(table, vault)` sizes the two from one budget. Growing a core under a
+vault raises, since its stored states are as wide as the core.
+
 Measured on an RTX 3060 Ti at 256 neurons, 100,000 states, top_k 8, batch 64:
 
 | | |
@@ -628,12 +635,14 @@ d.train(seconds=2 * 3600, eval_every=1000, checkpoint='run/')
 | `ContextHasher` | `(B, T)` tokens -> `(B, T, M)` addresses; chunked calls with a prefix match one whole call |
 | `KnowledgeTable` | rows over L1 VRAM / L2 pinned RAM / L3 memmap; `prefetch`, `assemble`, row-wise Adagrad `step`, `accumulate`, `place`, `save`/`open`, `export` (fp16, frozen), `merge` (count-weighted) |
 | `KnowledgeOdyssWrapper` | core + table + reader; `train_batch` steps the rows a batch read (custom loops call `knowledge_step(grad_scale)`), `queue()` for a prefetched batch |
-| `plan_memory` | splits a table across this machine's free VRAM, RAM and disk |
+| `plan_memory` | splits a table, and with `vault_dim` a StateVault beside it, across this machine's free VRAM, RAM and disk from one budget; `plan.table_kwargs()`, `plan.vault_budget()` |
+| `rebalance(table, vault)` | re-splits the L1 and L2 bytes both hold by reads per byte (lookup counts against recall hits); `vault_floor`, `vault_weight`, `apply=False` for a dry run |
+| `knowledge_of(model)` | the `KnowledgeOdyssWrapper` inside any wrapper, e.g. `StatefulOdyssWrapper(KnowledgeOdyssWrapper(core, ...), vault)` |
 | `HFTeacher`, `FunctionTeacher` | `(tokens, k) -> (top-k ids, top-k log p, hidden)` |
 | `run_teacher` | the teacher pass: `TeacherCache` + harvest through `KnowledgeProjector` |
 | `VocabMap` | teacher ids -> a student vocabulary of the most frequent ids + one unknown |
 | `SparseKDLoss` | cross-entropy to the renormalised top-k, plus an optional hard-label weight |
-| `Distiller` | stream readers, prefetching loader, `train`, `evaluate` (KL, PPL, agreement), `generate` (never samples the unknown id unless `allow_unknown`), `save`/`load` |
+| `Distiller` | stream readers, prefetching loader, `train` (`rebalance_every` with a table and a vault), `evaluate` (KL, PPL, agreement; a vault recalls but does not commit there), `generate` (never samples the unknown id unless `allow_unknown`), `save`/`load` |
 
 Measured on CPU with `examples/advanced/convergence_knowledge_transfer.py`: a
 student trained on facts about half of 400 subjects recalls **79.5%** of the
@@ -647,6 +656,10 @@ student reaches held-out KL 1.85, perplexity 52.9 and top-1 agreement 0.49
 after 2,000 steps at 12-15k tokens/s. Qwen3.5 needs a recent `transformers`
 (5.27.1 works, 5.0.0.dev0 does not). `docs/KNOWLEDGE.md` covers the tiers, the
 pipeline's exactness guarantee, the full GPU run and what is not yet measured.
+`experiment_distill.py` runs memory arms on one teacher pass: `--table off`,
+`--vault on` (a StateVault sharing the table's budget, `--rebalance-every N`),
+each in its own `--out` with its own copy of the table (`--table-from`), and
+`--reserve-vram` / `--ram-fraction` move the table's tiers for a run.
 
 ---
 
