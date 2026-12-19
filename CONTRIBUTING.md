@@ -41,6 +41,8 @@ odyssnet/              # Library source code
 tests/                 # Test suite (mirrors odyssnet/ structure)
 examples/              # Core validation scripts (identity, XOR, MNIST)
   advanced/            # Complex experiments (reasoning, generation, transfer)
+docs/                  # API reference and design notes (LIBRARY, KNOWLEDGE, STATE_VAULT)
+research/              # Vision, mission and dated findings (English + _TR)
 ```
 
 ### Example Directories

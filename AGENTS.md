@@ -53,7 +53,9 @@ is right. A test that only notices when you delete the code is not a test; it is
 a tripwire around today's implementation, and it will block the refactor you
 needed while catching none of the bugs you had.
 
-History belongs in the commit message and the changelog, nowhere else. Code,
+History belongs in the commit message, the changelog and `research/`, nowhere
+else. `research/` is the research record — vision, findings with their dates
+and the runs behind them — so it is the one document set that tells a story. Code,
 README, contributing guides and every other document describe the project as it
 is now — not what used to be there, not what you measured on the way, not which
 alternative you tried and rejected. The words that mean you are about to leak
@@ -263,8 +265,8 @@ OdyssNet is a research library for a non-layered recurrent architecture: a singl
 - Examples are zero-config (`OdyssNetTrainer(model, device=...)`) unless a documented precision record depends on a tuned rate (record/reverse-record keep explicit `lr` via fixed-rate mode — say why in a comment). `experiment_llm.py` defaults to zero-config as of 2.6.2; its reference run was measured under `lr=None`, and `--lr <float>` selects fixed-rate mode when you want it.
 - `experiment_llm.py`'s tokenizer default (`--tokenizer bpe --vocab-size 2048`) is the configuration its reference numbers are defined against — don't "modernize" it to a tiktoken vocabulary. Measured on TinyStories, a 4096-token in-domain BPE matches gpt2's 50k vocab (3.908 vs 3.914 bytes/token) at 1/12 the embedding cost, and `cl100k_base` would make 98% of the model a lookup table. `--tokenizer <tiktoken encoding>` is available for larger cores and for skipping the training pass.
 - Version lives in four places that must stay in sync: `odyssnet/__init__.py`, `pyproject.toml`, `CITATION.cff`, and the `CHANGELOG.md` entry. Docs (`docs/LIBRARY.md`, `README.md`, `README_TR.md`, `CONTRIBUTING.md`) are kept aligned with code in the same change.
-- README performance tables (98.92% MNIST etc.) are advertised metrics tied to specific example configs — don't change those configs without flagging that the numbers need re-validation.
-- **Documentation discipline.** `CHANGELOG.md` is the only file that carries history. Code comments, docstrings, `README*.md`, `LIBRARY.md` and `CONTRIBUTING.md` describe the project as it *is* — what the code does and which invariants must not be broken, in as few words as that takes. What used to be wrong, what was measured on the way, which alternative was tried and rejected: CHANGELOG and the commit message, nowhere else. Design rationale for a constant is legitimate; state the reason, not the story that produced it. No comment ever sits between a call's arguments. Benchmark tables live in `docs/LIBRARY.md`, not in docstrings.
+- README performance tables (98.71% MNIST etc.) are advertised metrics tied to specific example configs — don't change those configs without flagging that the numbers need re-validation.
+- **Documentation discipline.** `CHANGELOG.md` and `research/` are the only files that carry history; `research/` holds the vision and the dated findings, each English file with a linked `_TR` counterpart. Code comments, docstrings, `README*.md`, `LIBRARY.md` and `CONTRIBUTING.md` describe the project as it *is* — what the code does and which invariants must not be broken, in as few words as that takes. What used to be wrong, what was measured on the way, which alternative was tried and rejected: CHANGELOG and the commit message, nowhere else. Design rationale for a constant is legitimate; state the reason, not the story that produced it. No comment ever sits between a call's arguments. Benchmark tables live in `docs/LIBRARY.md`, not in docstrings.
 - `tmp/` is scratch space, not part of the library.
 
 ### CI

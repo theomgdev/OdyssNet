@@ -1,0 +1,53 @@
+# OdyssNet Research
+
+**English** | [Türkçe](README_TR.md)
+
+This folder is the research record of OdyssNet: what the project is trying to build, why, and what has been measured on the way. The rest of the repository describes the library as it is; this folder keeps the story, with dates and numbers, so a result can be traced back to the run that produced it.
+
+| file | what it holds |
+| :--- | :--- |
+| [README.md](README.md) | vision, mission and principles (this page) |
+| [FINDINGS.md](FINDINGS.md) | every finding to date, by theme, with its version and date |
+| [runs/2026-12-19-qwen3.5-distillation.md](runs/2026-12-19-qwen3.5-distillation.md) | the first GPU run with a real LLM teacher |
+
+## Vision
+
+**A strong language model on consumer hardware, in which reasoning and knowledge are separate.**
+
+A small OdyssNet core does the thinking. It is one recurrent N x N matrix that gets its depth from time instead of layers, so it can think for more steps instead of growing more parameters. What a model *knows* lives outside the core, in external states: knowledge tables and state memories that are addressed by content, spread across VRAM, RAM and disk, saved, reopened and merged. A core of 10M to 1B parameters can then read far more knowledge than its weights could hold, on a card with about 8 GB of VRAM.
+
+The path there is distillation. A teacher LLM (Qwen3.5-0.8B first) reads a corpus once; its predictions train the core and its hidden states are folded into the table rows that the core learns to read. After that come instruction tuning and preference alignment (SFT, DPO, GRPO), so the result is a usable assistant rather than a next-token predictor. Sharing states between machines (P2P) is a later stage and is not being built now.
+
+The long-range hypothesis is in the main README: a model that thinks for more steps can reach the reasoning depth of much larger models (OdyssNet-1B against models tens of times its size).
+
+## Mission
+
+**A usable open library for building, training and running a brain-like network.** OdyssNet is judged as a library, not as a paper:
+
+- Easy for a beginner: zero-config defaults (ChaosGrad picks its own step size, `OdyssNetTrainer` handles AMP and accumulation), examples that run on a CPU.
+- Open for an expert: every mechanism has a switch, a hook or a lower-level API.
+- Honest: every claim in the README has an example script that reproduces it, and what was not measured is written down as not measured.
+- Open source under the MIT license.
+
+## Principles
+
+- **Time instead of space.** Depth comes from thinking steps over one core, not from stacking layers.
+- **Chaos made trainable.** The core runs near chaotic dynamics; StepNorm, gates and ChaosGrad keep it trainable instead of suppressing it.
+- **A mechanism starts as a no-op.** Attention, plasticity, the knowledge channel and the vault bridges are zero at initialization, so switching one on changes nothing until training says otherwise, and every one is an exact ablation.
+- **Reasoning in the core, knowledge in states.** The parts that know should be able to grow, move to disk, be merged and be shared without retraining the part that reasons.
+- **Measure before believing.** Negative results are kept (System One, cadence features that did not survive a second seed) and removed code is recorded in the CHANGELOG.
+
+## Where it stands (December 2026)
+
+| stage | status |
+| :--- | :--- |
+| Temporal core, ChaosGrad, attention, plasticity | done; MNIST and control tasks reproduced by the examples |
+| StateVault (tiered state memory) | done; measured on an RTX 3060 Ti |
+| Knowledge tables and distillation | done; 79.5% recall of facts the student never saw (CPU probe) |
+| Alignment (SFT, DPO, GRPO) | done; preferences reach unseen prompts (CPU probe) |
+| First real LLM run | done on Dec 19, 2026: Qwen3.5-0.8B into an 18M-parameter core on 8 GB |
+| Tables streaming from RAM and disk on a GPU | written, measured on CPU only |
+| Larger cores, longer corpora, a table-off comparison at LLM scale | next |
+| P2P state sharing | later |
+
+See [FINDINGS.md](FINDINGS.md) for the numbers behind each line.

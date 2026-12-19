@@ -1,0 +1,53 @@
+# OdyssNet Araştırma
+
+[English](README.md) | **Türkçe**
+
+Bu klasör OdyssNet'in araştırma kaydıdır: projenin neyi neden kurmaya çalıştığı ve yol boyunca neyin ölçüldüğü. Reponun geri kalanı kütüphaneyi şu anki haliyle anlatır; bu klasör ise hikâyeyi tarihleri ve sayılarıyla tutar, böylece her sonuç onu üreten koşuya kadar izlenebilir.
+
+| dosya | içeriği |
+| :--- | :--- |
+| [README_TR.md](README_TR.md) | vizyon, misyon ve ilkeler (bu sayfa) |
+| [FINDINGS_TR.md](FINDINGS_TR.md) | bugüne kadarki bütün bulgular, konuya göre, sürümü ve tarihiyle |
+| [runs/2026-12-19-qwen3.5-distillation_TR.md](runs/2026-12-19-qwen3.5-distillation_TR.md) | gerçek bir LLM öğretmenle ilk GPU koşusu |
+
+## Vizyon
+
+**Tüketici donanımında çalışan, akıl yürütmesiyle bilgisi birbirinden ayrı güçlü bir dil modeli.**
+
+Düşünmeyi küçük bir OdyssNet çekirdeği yapar. Çekirdek tek bir N x N tekrarlayan matristir; derinliğini katmanlardan değil zamandan alır, bu yüzden daha fazla parametre büyütmek yerine daha fazla adım düşünebilir. Modelin *bildikleri* çekirdeğin dışında, harici durumlarda yaşar: içeriğe göre adreslenen, VRAM, RAM ve diske yayılan, kaydedilip yeniden açılabilen ve birleştirilebilen bilgi tabloları ve durum bellekleri. Böylece 10M ile 1B parametre arasındaki bir çekirdek, ağırlıklarının tutabileceğinden çok daha fazla bilgiyi yaklaşık 8 GB VRAM'li bir kartta okuyabilir.
+
+Oraya giden yol damıtmadır. Bir öğretmen LLM (önce Qwen3.5-0.8B) bir derlemi bir kez okur; tahminleri çekirdeği eğitir, gizli durumları da çekirdeğin okumayı öğrendiği tablo satırlarına katlanır. Ardından talimat ayarı ve tercih hizalaması (SFT, DPO, GRPO) gelir, böylece sonuç yalnızca bir sonraki tokenı tahmin eden bir model değil, kullanılabilir bir asistan olur. Durumların makineler arasında paylaşılması (P2P) sonraki bir aşamadır ve şu an kurulmuyor.
+
+Uzun vadeli hipotez ana README'de: daha fazla adım düşünen bir model, kendisinden çok daha büyük modellerin akıl yürütme derinliğine ulaşabilir (OdyssNet-1B'nin kendinden onlarca kat büyük modellerle karşılaştırılması).
+
+## Misyon
+
+**Beyin benzeri bir ağı kurmak, eğitmek ve çalıştırmak için kullanılabilir, açık bir kütüphane.** OdyssNet bir makale olarak değil, bir kütüphane olarak değerlendirilir:
+
+- Yeni başlayan için kolay: sıfır ayarlı varsayılanlar (ChaosGrad adım boyunu kendi seçer, `OdyssNetTrainer` AMP'yi ve biriktirmeyi halleder), CPU'da çalışan örnekler.
+- Uzmana açık: her mekanizmanın bir anahtarı, bir kancası ya da alt seviye bir API'si var.
+- Dürüst: README'deki her iddiayı yeniden üreten bir örnek script var; ölçülmeyen şey ölçülmedi diye yazılır.
+- MIT lisansıyla açık kaynak.
+
+## İlkeler
+
+- **Uzay yerine zaman.** Derinlik katman yığmaktan değil, tek bir çekirdek üzerindeki düşünme adımlarından gelir.
+- **Eğitilebilir kaos.** Çekirdek kaotik dinamiklere yakın çalışır; StepNorm, kapılar ve ChaosGrad bu kaosu bastırmadan eğitilebilir tutar.
+- **Her mekanizma etkisiz başlar.** Dikkat, plastisite, bilgi kanalı ve kasa köprüleri başlangıçta sıfırdır; birini açmak, eğitim aksini söyleyene kadar hiçbir şeyi değiştirmez ve her biri birebir bir ablasyondur.
+- **Akıl yürütme çekirdekte, bilgi durumlarda.** Bilen kısımlar, akıl yürüten kısım yeniden eğitilmeden büyüyebilmeli, diske taşınabilmeli, birleştirilebilmeli ve paylaşılabilmeli.
+- **İnanmadan önce ölç.** Olumsuz sonuçlar tutulur (System One, ikinci tohumda ayakta kalmayan cadence özellikleri) ve kaldırılan kod CHANGELOG'a yazılır.
+
+## Nerede duruyor (Aralık 2026)
+
+| aşama | durum |
+| :--- | :--- |
+| Zamansal çekirdek, ChaosGrad, dikkat, plastisite | tamam; MNIST ve kontrol görevleri örneklerle yeniden üretiliyor |
+| StateVault (katmanlı durum belleği) | tamam; RTX 3060 Ti'da ölçüldü |
+| Bilgi tabloları ve damıtma | tamam; öğrencinin hiç görmediği bilgilerin %79.5'i hatırlanıyor (CPU deneyi) |
+| Hizalama (SFT, DPO, GRPO) | tamam; tercihler görülmemiş promptlara ulaşıyor (CPU deneyi) |
+| İlk gerçek LLM koşusu | 19 Aralık 2026'da yapıldı: Qwen3.5-0.8B, 8 GB'ta 18M parametreli bir çekirdeğe |
+| GPU'da tabloların RAM ve diskten akması | yazıldı, yalnızca CPU'da ölçüldü |
+| Daha büyük çekirdekler, daha uzun derlemler, LLM ölçeğinde tablosuz karşılaştırma | sırada |
+| P2P durum paylaşımı | daha sonra |
+
+Her satırın arkasındaki sayılar için [FINDINGS_TR.md](FINDINGS_TR.md) dosyasına bakın.

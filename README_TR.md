@@ -33,6 +33,7 @@ OdyssNet verimliliğini **Uzay-Zaman Takası** (Space-Time Trade-off) ile sağla
 - **634 parametre** ile **%89.89 MNIST doğruluğu**, 4,669 parametre ile 7x7 MNIST'te **%96.05** elde eder.
 - Bir *kovan* olarak koşar. Sekiz beden aynı çekirdeği koşuyor ve birbirine hiç değmiyor (ayrı durumlar, ayrı önbellekler, ayrı forward geçişleri), tek bir havuzlanmış Hebbian izi paylaşıyorlar. Her bedene her bölümde yeniden çizilen bir halkanın tek bir kenarı gösteriliyor; sonrasında her beden hiç görmediği kenarları hatırlıyor ve dört kenara kadar uzanan zincirleri birleştiriyor: **0.125 şansa karşı 1.000**, üstelik çalışma anında tek bir gradyan adımı olmadan. Ayrı ayrı koşulduklarında aynı ağırlıklar aynı girdilerle şansa düşüyor.
 - Bellek, ritim, çekici kararlılığı ve görevler arası beceri transferi sergiler.
+- 8 GB'lık bir GPU'da, bilgi tablolu 18M parametreli bir çekirdek Qwen3.5-0.8B'den dışarıda tutulan veride 1.85 KL'ye kadar damıtılıyor ve SFT, DPO, GRPO'dan geçiyor.
 - Kanıtlar için [örnekler](examples), kendi kullanımınız için [odyssnet kütüphanesi](odyssnet) başlangıç noktasıdır.
 
 ---
@@ -616,7 +617,7 @@ OdyssNet'in görme yeteneğini dört koşulda test ettik: tam ölçek, sürekli 
     | 5 kat geniş çekirdek | 222,400 | %1.8 | %0.3 |
 
 *   **Script:** `examples/advanced/convergence_knowledge_transfer.py`
-*   **Çıkarım:** Dışarıda tutulan bilgiler öğrencinin eğitim metninin hiçbir yerinde yok. Ona ulaşmalarının sebebi, `run_teacher`'ın öğretmenin gizli durumlarını bu bağlamların adreslediği tablo satırlarına katlaması; çekirdeğin öğrenmesi gereken tek şey satırları *okumak*. Bilgi ile akıl yürütme ayrışıyor: tablo diskte büyüyebilir, çekirdek küçük kalır. Deneydeki bilgiler iki tokenlık bir bağlamla adreslenebiliyor; gerçek bir LLM'in ne kadarının tabloya taşındığını GPU'da `experiment_distill.py` ölçer.
+*   **Çıkarım:** Dışarıda tutulan bilgiler öğrencinin eğitim metninin hiçbir yerinde yok. Ona ulaşmalarının sebebi, `run_teacher`'ın öğretmenin gizli durumlarını bu bağlamların adreslediği tablo satırlarına katlaması; çekirdeğin öğrenmesi gereken tek şey satırları *okumak*. Bilgi ile akıl yürütme ayrışıyor: tablo diskte büyüyebilir, çekirdek küçük kalır. Deneydeki bilgiler iki tokenlık bir bağlamla adreslenebiliyor; gerçek bir LLM'le ilk ölçüm Q bölümünde.
 
 ### P. Hizalama (DPO ve GRPO)
 *   **Hedef:** Modelin davranışını, hiç görmediği promptlarda da tercih edilene kaydırmak.
@@ -633,6 +634,24 @@ OdyssNet'in görme yeteneğini dört koşulda test ettik: tam ölçek, sürekli 
 *   **Script:** `examples/advanced/convergence_alignment.py`
 *   **Çıkarım:** İki yöntem de bir ezberi değil bir davranışı değiştiriyor: tercih, hiç görülmemiş promptlara ulaşıyor. Buradaki seçilen ve reddedilen cevaplar aynı tokenlardan oluşuyor; saf DPO aradaki farkı ikisini birden olasılıksız yaparak açıyor ve model cevap vermeyi bırakıyor. Seçilen cevabın NLL'ini tutmak (`sft_weight=1.0`, eğiticinin varsayılanı) bunu önlüyor. Örnekleme durumu tokendan tokena taşıyor ve tek geçişli puanlamayla birebir eşleşiyor, bu yüzden GRPO yazıldığı gibi on-policy.
 
+### Q. İlk LLM Damıtması (8 GB GPU'da Qwen3.5-0.8B)
+*   **Hedef:** Gerçek bir LLM'i küçük, durumlu bir çekirdeğe taşımak: çekirdek akıl yürütür, öğretmenin bildiklerini bir tablo tutar.
+*   **Kurulum:** Qwen/Qwen3.5-0.8B, wikisent2'nin 4M tokenını bir kez okur ve gizli durumlarını 8M satırlık bir bilgi tablosuna katlar (2.03 GB, bu kartta tamamı VRAM'de). 18M parametreli bir öğrenci, öğretmenin önbelleğe alınmış top-k logitlerinden 2.000 adım damıtılır (batch 32 x 64), ardından SFT (ultrachat_200k), DPO (ultrafeedback_binarized) ve hakemi öğretmen olan GRPO ile hizalanır. Tek bir RTX 3060 Ti (8 GB).
+*   **Sonuç:**
+
+    | aşama | ölçü | önce | sonra |
+    | :--- | :--- | :--- | :--- |
+    | öğretme (4M token) | süre, VRAM zirvesi | | 19.1 dk, 7.9 GB |
+    | damıtma (2.000 adım) | KD kaybı | 9.77 | 2.63 (60. adımda 4.10) |
+    | damıtma | dışarıda tutulan KL / perplexity / top-1 uyum | | **1.85 / 52.9 / 0.49** |
+    | SFT (1.000 adım) | dışarıda tutulan cevap NLL'i | 6.80 | 4.64 |
+    | DPO (500 adım) | tercih doğruluğu | 0.50 | 0.55 |
+    | GRPO (60 adım) | öğretmenin cevaplara verdiği log-olasılık | -14.4 | -8.0 |
+
+    Damıtma saniyede 12-15 bin tokenla ve 4.6 GB VRAM zirvesiyle koştu.
+*   **Script:** `examples/advanced/experiment_distill.py`
+*   **Çıkarım:** Zincirin tamamı (öğretme, damıtma, SFT, DPO, GRPO) bir tüketici kartında baştan sona çalışıyor ve 18M parametreli öğrenci, yalnızca 4M tokenla 0.8B'lik öğretmenin sonraki-token dağılımını dışarıda tutulan veride 1.85 KL'ye kadar takip ediyor; öğretmenin en olası tokenını yaklaşık yarı yarıya tutturuyor. Bu boyutta ürettiği metin akıcı ama anlamı zayıf. Bu koşuda tablo VRAM'den hiç çıkmadı, bu yüzden GPU'da satırların RAM'den ve diskten akması henüz ölçülmedi. GRPO'nun başlangıç modeline KL'si varsayılan `--beta` ile hızlı büyüyor; uzun koşularda artırın. Ayrıntılı anlatım [research/](research/README_TR.md) klasöründe.
+
 ---
 
 ## Vizyon: Silikonun Ruhu (OdyssNet-1B)
@@ -643,6 +662,7 @@ Uzayı Zamanla takas ederek sıfır gizli katmanla görmeyi çözebilirsek, bu y
 *   **Hipotez:** 1 milyar parametreli bir model (OdyssNet-1B), daha fazla adım "düşünerek" teorik olarak çok daha büyük modellerin (örn. Llama-70B) akıl yürütme derinliğiyle eşleşebilir.
 *   **Hedef:** Tüketici donanımında (örn. RTX 3060) verimli, yüksek-akıl yürütmeli yapay zeka.
 *   **Yeni Kanıt:** Toplama -> Çarpma transplant deneyinde becerinin ölçek değişimine rağmen korunması ve yeni görevi hızlandırması, AGI yolunun gerçekçi olduğuna dair güçlü bir sinyal veriyor.
+*   **İlk LLM Koşusu:** 8M satırlık bilgi tablosuna sahip 18M parametreli bir çekirdek, 8 GB'lık bir kartta Qwen3.5-0.8B'den damıtılıyor, ardından SFT, DPO ve GRPO ile hizalanıyor (Q bölümü). Vizyon, misyon ve bugüne kadarki bütün bulgular [research/](research/README_TR.md) klasöründe.
 
 > "Petabaytlarca VRAM'e ihtiyacımız yok. Sadece Zamana ihtiyacımız var."
 
@@ -652,7 +672,7 @@ Yeterli zaman "düşünmek" ve "nefes almak" için verilen kaotik bir nöron orm
 
 ## Katkıda Bulunma
 
-Yeni bir örnek veya deney eklemek mi istiyorsunuz? Standartlar ve en iyi uygulamalar için [CONTRIBUTING.md](CONTRIBUTING.md) dosyasına bakın. Tam kütüphane API referansı için [docs/LIBRARY.md](docs/LIBRARY.md) dosyasına bakın.
+Yeni bir örnek veya deney eklemek mi istiyorsunuz? Standartlar ve en iyi uygulamalar için [CONTRIBUTING.md](CONTRIBUTING.md) dosyasına bakın. Tam kütüphane API referansı için [docs/LIBRARY.md](docs/LIBRARY.md) dosyasına bakın. Vizyon ve bugüne kadarki bulgular için [research/](research/README_TR.md) klasörüne bakın.
 
 ---
 

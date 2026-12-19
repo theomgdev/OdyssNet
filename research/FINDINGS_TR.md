@@ -1,0 +1,100 @@
+# Bulgular
+
+[English](FINDINGS.md) | **Türkçe**
+
+OdyssNet'in bugüne kadar ölçtüğü her şey, konuya göre gruplanmış, en yeni konu en sonda. Her satır geldiği sürümü ve tarihi belirtir; onu yeniden üreten örnek script varsa adı verilir. Tüm ayrıntılar [CHANGELOG.md](../CHANGELOG.md) ve ana [README_TR](../README_TR.md) dosyasında.
+
+## 1. Katman yerine zamansal derinlik
+
+Tek bir N x N çekirdek, gizli katman yok, derinlik düşünme adımlarından. Tüm sayılar `examples/` içindeki scriptlerle yeniden üretilir.
+
+| görev | sonuç | script |
+| :--- | :--- | :--- |
+| özdeşlik | kayıp 0.000000 | `convergence_identity.py` |
+| XOR, 3 nöron, 5 adım | çözüldü, kayıp 0.000000 | `convergence_gates.py` |
+| MNIST, sıfır gizli katman | %98.71 | `convergence_mnist.py` |
+| sürekli ağırlık yenilemeli MNIST | %98.70 | `convergence_mnist_revive.py` |
+| gömülü MNIST, 10 nöronlu çekirdek (8k parametre) | %93.71 | `convergence_mnist_embed.py` |
+| MNIST rekoru, **634 parametre** | **%89.89** (zirve %90.91) | `convergence_mnist_record.py` |
+| 7x7 MNIST, 4.669 parametre | %96.05 | `convergence_mnist_tiny.py` |
+| rakam üretici, 728 parametre | on rakamın hepsi okunaklı, kayıp 0.6522 | `convergence_mnist_reverse_record.py` |
+| sinüs dalgası, gecikmeli toplayıcı, mandal, kronometre, düşünen dedektif | çözüldü (bellek, zamanlama, karar tutma, zaman üzerinde XOR) | `examples/advanced/` |
+
+**Gösterdiği:** zaman, uzamsal derinliğin yerini tutabiliyor. Düşünen dedektif zaman üzerindeki XOR'u ancak girdiyi sindirmesi için sessiz adımlar verildiğinde çözüyor; dil modeli çalışmasının temeli bu.
+
+## 2. ChaosGrad, sıfır ayarlı optimizer (2.6.0, Ağustos 2026)
+
+- Adam tarzı ön koşullandırma artı çevrimiçi adım boyu tahmini; parametre aileleri (`chaos_core`, `memory_feedback`, `projections`, `plasticity`, `modulation`, sonradan `attention`), başlangıç ağırlık ölçeğine bağlı bir çekiş sınırı ve kayıp sıçraması freni. Varsayılan budur (`lr=None`).
+- Kaos çekirdeği, eğitim kaybının göstermediği dejenere bir yutucu duruma düşebiliyor (2.6.2); LLM örneği bu yüzden soğuk başlangıç hata oranlarını raporluyor.
+- Fren önceleri kayıp hâlâ yükselirken kendini bırakıyor ve sıradan gürültüde tahminciyi kalıcı olarak bozuyordu (2.6.1, 2.6.3); ikisi de düzeltildi.
+- 4.1.0'da her eleman bazlı güncelleme tek bir çoklu tensör çekirdeğinde koşuyor; CPU'da ve RTX 3060 Ti'da tensör tensör döngüyle bit düzeyinde aynı.
+
+## 3. Zamansal dikkat (3.0.0, 22 Ağustos 2026)
+
+- Çekirdeğin kendi durum geçmişi üzerinde, zaman boyunca bağlanan dikkat; gerçek bir KV önbelleğiyle (gruplanmış sorgu başlıkları, RoPE, kayan pencere, halka tampon). Varsayılan kapalı; çıkış projeksiyonu sıfırdan başlıyor.
+- Dalı kendi genişliğinin kareköküne bölmek, dikkatin ağa yardım mı edeceğini yoksa onu mu bozacağını belirledi.
+- Token başına daha çok öğreniyor, saniye başına daha pahalı: batch 64 ve 128'de kapalı ile açık arasında saniye başına token farkı yaklaşık 3.5 kat; TinyStories'te eşit süre verildiğinde (kol başına 2 dk) dikkatsiz kol kazanıyor. Adım, çekirdek başlatma sayısıyla sınırlı, bu yüzden en büyük hızlanma `torch.compile`.
+- RTX 3060 Ti'da (4.1.0, Aralık 2026): derlenmiş dikkat eager ile 7e-8 içinde eşleşiyor, batch başına 10.9 ms; `experiment_llm --compile` saniyede yaklaşık 58 bin tokenla eğitiyor (eager 25.7 bin), val kaybı 2.3486'ya karşı 2.3460.
+- Sentetik ilişkisel hatırlamada dikkat yardım etmedi; bu da sonuçla birlikte kayıtlı.
+
+## 4. Hebbian plastisite ve kovan zihni (3.1–3.2, Ağustos 2026)
+
+- Plastisite ilk haliyle neredeyse etkisizdi; dört kusur düzeltildi (3.1.0) ve iz bir matris olarak değil, yazımları olarak tutuluyor (3.2.0).
+- **Kovan zihni** (3.1.1, `convergence_hive_mind.py`): sekiz beden tek bir çekirdeği yalnızca ortak bir plastik iz üzerinden paylaşıyor. Her beden hiç görmediği halka kenarlarını hatırlıyor ve dört kenara kadar zincirler kuruyor: **0.125 şansa karşı 1.000**, çalışma anında hiçbir gradyan adımı olmadan. Ayrı koşturulduğunda aynı ağırlıklar şans seviyesine düşüyor.
+- Hebbian okuma her adımda `(S, S, B, N)` boyutlu bir tensör kuruyordu (4.1.0); işlem sırasının düzeltilmesi Hebbian LLM'i tek CPU iş parçacığında saniyede 127'den 527 tokena çıkardı.
+
+## 5. Nakille beceri aktarımı
+
+- `convergence_skill_transfer.py`: küçük bir çekirdek gecikmeli toplamayı öğreniyor; ağırlıkları daha büyük bir çekirdeğe naklediliyor (parametrelerinin %6.7'si), o da çarpmayı öğreniyor. Son kayıp sıfırdan eğitilene karşı 0.0165'e 0.0283; sıfırdan eğitilen model 0.020'ye hiç ulaşmıyor.
+- Bir tohum kontrolü kazancı dört tohumun birinde buldu; yani gönderilen tohumda gerçek bir etki, ama henüz sağlam değil.
+
+## 6. UNet ve VAE olmadan görüntü difüzyonu (3.3–3.6, Ağustos–Eylül 2026)
+
+- Tüm gürültü gidericisi tek bir OdyssNet (`experiment_diffusion.py`, 573 bin parametre): RTX 3060 Ti'da 15 dakikada **%91.2 koşullama sadakati**.
+- Mekanizma, gürültü giderme yörüngesini çekirdeğin durumunda taşımak: aynı boyutta belleksiz bir kontrole karşı %10.4'e %83.6 sadakat.
+- Sabit hesapta `K x E`, bütçeyi gürültü giderme adımları yerine düşünme derinliğine harcamak sadakati %73.0'dan %95.0'a çıkarıyor.
+- Çıktı görüntünün `n_out` ranklı bir görünümü, bu yüzden gürültüyü tahmin etmek yapısı gereği imkânsız; varsayılan x0 tahmini.
+- Bazı özellikler (`--cadence`, `--echo-cadence`) ikinci bir tohumda ya da ikinci bir veri setinde ayakta kalmadı ve kapalı duruyor.
+
+## 7. Olumsuz bir sonuç: System One (3.8–4.0, Ekim 2026)
+
+Tipli sorulara tek geçişte cevap veren bir karar katmanı eğitim bağlamlarını ezberledi (eğitimde %100'e kadar doğruluk), ama denenen her yapılandırmada dışarıda tutulan sorularda şans seviyesinde kaldı. 4.0.0'da, yalnızca onun kullandığı önbellek dallandırma API'siyle birlikte kaldırıldı.
+
+## 8. StateVault: katmanlı durum belleği (4.1.0, 10 Aralık 2026)
+
+- Durumlar bir VRAM levhasında (L1), sabitlenmiş RAM'de (L2) ve diskte bellek eşlemeli parçalarda (L3) yaşıyor, içeriğe göre adresleniyor. Hatırlama üçünü tek bir sıralamayla arıyor; kayıtlar neredeyse aynı olanları eklemek yerine birleştiriyor.
+- RTX 3060 Ti, 256 nöron, 96.545 durum: saniyede 8.228 durum alınıyor, saniyede 2.434 hatırlama sorgusu (batch 64, top-k 8), katman isabetleri 0.35 / 0.35 / 0.31, diskte durum başına 1.206 bayt, iki bayt tavanı da korundu.
+- Dikkat açıkken çekirdeğe giden köprü hiç parametre eklemiyor ve kasa bağlı değilken çekirdeği bit düzeyinde aynı bırakıyor.
+
+## 9. Bilgi tabloları ve damıtma (4.2.0, 16 Aralık 2026)
+
+- Her token, son birkaç tokenının hash'iyle adreslenen tablo satırlarını okuyor; böylece bir parçanın satırları o parça koşmadan bilinir ve RAM'den ya da diskten akabilir. Satırlar satır bazlı Adagrad ile eğitiliyor ve parametre değiller.
+- `convergence_knowledge_transfer.py` (CPU): 400 öznenin 200'ü hakkındaki cümlelerden damıtılan bir öğrenci, tablosu o bilgileri okumuş bir öğretmenden hasat edildiğinde diğer 200 özne hakkındaki bilgilerin **%79.5**'ini hatırlıyor; aynı çekirdek tablosuz, sıfırdan eğitilmiş tabloyla ya da 5 kat geniş haliyle %0.1–0.3'te kalıyor (şans %0.5). Bilgi ile akıl yürütme ayrışıyor.
+- CPU'da önden getirme tablonun G/Ç'sinin %22'sini gizliyor; kalanın çoğu yeni bir bellek eşlemesine geri yazma.
+
+## 10. Hizalama: SFT, DPO, GRPO (4.3.0–4.4.0, 16 Aralık 2026)
+
+- `convergence_alignment.py` (CPU): yaklaşık eşit oranda kopyalayan ya da ters çeviren (%46.9 / %46.6) temel bir modele ters çevirmenin daha iyi olduğu söyleniyor. Hiçbir aşamada görülmemiş 200 promptta DPO sonrası **%93.4**, GRPO sonrası **%94.1** ters çeviriyor.
+- NLL terimi olmayan saf DPO, zamanın %96.2'sinde iki cevabı da üretmedi: seçilen ve reddedilen aynı tokenları paylaştığında, ikisini birden olasılıksız yaparak aradaki farkı açıyor. Eğitici varsayılan olarak seçilen cevabın NLL'ini tutuyor.
+- Örnekleme durumu tokendan tokena taşıyor ve tek geçişli puanlamayla birebir eşleşiyor, bu yüzden GRPO yazıldığı gibi on-policy.
+- Bir QA turu (4.4.0), CUDA AMP altında ilk bilgi satırı adımının yanlış kayıp ölçeğini kullandığını buldu (65.536 kat gradyan); ilk GPU koşusundan önce düzeltildi.
+
+## 11. İlk LLM koşusu (4.4.1, 19 Aralık 2026)
+
+Öğretmen Qwen/Qwen3.5-0.8B, **18M parametreli** öğrenci, wikisent2'den **4M token** ve **8M satırlık** bilgi tablosu, tek bir RTX 3060 Ti'da (8 GB). Tüm anlatım: [runs/2026-12-19-qwen3.5-distillation_TR.md](runs/2026-12-19-qwen3.5-distillation_TR.md).
+
+| aşama | sonuç |
+| :--- | :--- |
+| damıtma, 2.000 adım | KD kaybı 9.77 -> 2.63; dışarıda tutulan KL **1.85**, perplexity 52.9, top-1 uyum 0.49 |
+| ultrachat_200k ile SFT | dışarıda tutulan cevap NLL'i 6.80 -> 4.64 |
+| ultrafeedback_binarized ile DPO | tercih doğruluğu 0.50 -> 0.55 |
+| hakemi öğretmen olan GRPO | öğretmenin cevaplara verdiği log-olasılık -14.4 -> -8.0 |
+
+**Gösterdiği:** durumlu LLM hattının tamamı 8 GB'lık bir tüketici kartında baştan sona çalışıyor ve öğretmeninden 44 kat küçük bir çekirdek, küçük bir derlemden öğretmenin dağılımını yakından takip ediyor. Bu boyutta ürettiği metin akıcı ama anlamı zayıf.
+
+## Açık sorular
+
+- Gerçek metinde öğretmenin bilgisinin ne kadarını tablo, ne kadarını çekirdek taşıyor? Aynı LLM koşusunun tablosuz hali bunları ayırır.
+- Tablo VRAM'i aşıp GPU'da RAM'den ve diskten aktığında değerini koruyor mu? Bu yol yalnızca CPU'da ölçüldü.
+- Kalite ve hız çekirdek boyutuyla (10M ile 1B arası), derlem boyutuyla ve düşünme adımlarıyla nasıl ölçekleniyor?
+- Farklı derlemlerden ya da öğrencilerden gelen tabloları birleştirmek, çekirdeği yeniden eğitmeden bilgi ekliyor mu?
