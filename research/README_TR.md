@@ -48,6 +48,17 @@ Uzun vadeli hipotez ana README'de: daha fazla adım düşünen bir model, kendis
 | İlk gerçek LLM koşusu | 19 Aralık 2026'da yapıldı: Qwen3.5-0.8B, 8 GB'ta 18M parametreli bir çekirdeğe |
 | GPU'da tabloların RAM ve diskten akması | yazıldı, yalnızca CPU'da ölçüldü |
 | Daha büyük çekirdekler, daha uzun derlemler, LLM ölçeğinde tablosuz karşılaştırma | sırada |
+| Bilgi tabloları ve StateVault için tek bellek planlayıcısı | planlandı |
 | P2P durum paylaşımı | daha sonra |
 
 Her satırın arkasındaki sayılar için [FINDINGS_TR.md](FINDINGS_TR.md) dosyasına bakın.
+
+## Planlanan: tablolar ve kasa için tek depolama katmanı
+
+Bilgi tabloları ve StateVault aynı üç katmanı (VRAM, sabitlenmiş RAM, disk) kullanıyor ama her birinin kendi katman yöneticisi var ve `plan_memory` yalnızca tabloyu boyutluyor. İkisi birden bağlandığında bütçe elle bölünmek zorunda.
+
+Plan, henüz kurulmadı:
+
+- **İki adresleme ayrı kalır.** Tablo satırı son birkaç tokenın hash'iyle bulunur, bu yüzden adımdan önce bilinir ve diskten önden getirilebilir; kasa durumu çekirdeğin o anki durumuna benzerlikle bulunur ve hiçbir token hash'inin bulamayacağı "buna benzer bir an"ı bulur. Biri ansiklopedi, öteki hafıza; ikisi de gerekli.
+- **Depolama ortak olur.** Tek bir bellek planlayıcısı VRAM, sabitlenmiş RAM ve disk payını ikisine birden dağıtır; sıcak tablo satırları ile sıcak kasa durumları iki sabit bütçe yerine tek bir bütçe içinde yarışır.
+- **Ölçülür.** Tablo ve kasanın aynı anda bağlı olduğu bir damıtma koşusu; 19 Aralık koşusu yalnızca tabloyu kullandı.
