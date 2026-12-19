@@ -92,6 +92,8 @@ Qwen/Qwen3.5-0.8B as teacher, an **18M-parameter** student, **4M tokens** of wik
 
 **What it shows:** the whole stateful-LLM pipeline runs end to end on an 8 GB consumer card, and a core 44 times smaller than its teacher follows the teacher's distribution closely from a small corpus. Its text is fluent but carries little meaning at this size.
 
+**What the samples show** ([runs/2026-12-19-samples.md](runs/2026-12-19-samples.md), fixed seeds, 13 prompts): distillation learns the corpus's register and SFT moves it to an assistant's, without facts; DPO's 500 steps barely change the text. GRPO with the teacher's log-probability as reward partly games the judge, with digit runs and repetitions the teacher finds predictable, so it needs a repetition penalty and a larger `--beta`. The student's vocabulary, built from English wikisent2, has no Turkish and not even `assistant`, the word the chat layout ends on.
+
 ## Open questions
 
 - How much of the teacher's knowledge does the table carry on real text, against what the core learns? The same LLM run without a table would separate them.

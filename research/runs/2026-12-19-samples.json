@@ -1,0 +1,1054 @@
+{
+ "settings": {
+  "run": "tmp/gpurun/qwen2",
+  "out": "research/runs/2026-12-19-samples.json",
+  "device": "cuda",
+  "length": 40,
+  "temperature": 0.8,
+  "top_k": 40,
+  "seed": 1234,
+  "teacher": "Qwen/Qwen3.5-0.8B"
+ },
+ "samples": [
+  {
+   "stage": "distilled",
+   "kind": "fact",
+   "prompt": "The capital of France is",
+   "mode": "sampled",
+   "text": " a 1924s.\n26352, 2,027 M.\n97 is a major major2 unit\nory  service.\n15",
+   "teacher_nll": 4.1096343994140625
+  },
+  {
+   "stage": "distilled",
+   "kind": "fact",
+   "prompt": "The capital of France is",
+   "mode": "greedy",
+   "text": " a 1988 film \"The 100000000000000000000000000000",
+   "teacher_nll": 1.3666110038757324
+  },
+  {
+   "stage": "distilled",
+   "kind": "fact",
+   "prompt": "Water boils at a temperature of",
+   "mode": "sampled",
+   "text": " the 130,000 meters (94 miles) in diameter.\n977,000 miles from the capital of the village.\nAccording to its official website",
+   "teacher_nll": 3.04308819770813
+  },
+  {
+   "stage": "distilled",
+   "kind": "fact",
+   "prompt": "Water boils at a temperature of",
+   "mode": "greedy",
+   "text": " the 10000000000000000000000000000000000000",
+   "teacher_nll": 0.7937044501304626
+  },
+  {
+   "stage": "distilled",
+   "kind": "fact",
+   "prompt": "user: What is the capital of France?\nassistant:",
+   "mode": "sampled",
+   "text": "ed against the 16th century.\n100,000,000 people in the region.\nAccording to some sources, the British government in a U.S.",
+   "teacher_nll": 2.6434481143951416
+  },
+  {
+   "stage": "distilled",
+   "kind": "fact",
+   "prompt": "user: What is the capital of France?\nassistant:",
+   "mode": "greedy",
+   "text": "ist6 the 1965-1960s.\nA Democrat, he was a member of the 1965 census, it has a population of 14",
+   "teacher_nll": 3.378333806991577
+  },
+  {
+   "stage": "distilled",
+   "kind": "open",
+   "prompt": "user: Why is the sky blue?\nassistant:",
+   "mode": "sampled",
+   "text": " 100,000 people died in 2009.\nAccording to some reports, the company was awarded the 1965 American Football League season was the first",
+   "teacher_nll": 2.773869276046753
+  },
+  {
+   "stage": "distilled",
+   "kind": "open",
+   "prompt": "user: Why is the sky blue?\nassistant:",
+   "mode": "greedy",
+   "text": " 9:00 AM is a radio station in the city of Aalborg, Denmark.\nAalsham is a village in the southern state of Karnataka, India.\nAditya",
+   "teacher_nll": 3.4394214153289795
+  },
+  {
+   "stage": "distilled",
+   "kind": "open",
+   "prompt": "user: What should I do if I can't sleep at night?\nassistant:",
+   "mode": "sampled",
+   "text": "u9 the Kingdom of Spain.\nA Democrat, he was the first to be selected to support the 14 years in the city.\nThis,,is 35,00",
+   "teacher_nll": 4.65825891494751
+  },
+  {
+   "stage": "distilled",
+   "kind": "open",
+   "prompt": "user: What should I do if I can't sleep at night?\nassistant:",
+   "mode": "greedy",
+   "text": "ist.\n10,000 people were killed in the 1980s.\nA Democrat, he was a member of the 1965 census, it has",
+   "teacher_nll": 3.014680862426758
+  },
+  {
+   "stage": "distilled",
+   "kind": "chat",
+   "prompt": "user: Hi! How are you today?\nassistant:",
+   "mode": "sampled",
+   "text": "utB100,000 people were killed by other people by 17 July 1984.\nA constitutional referendum was held in Chad and Iraq.\n97",
+   "teacher_nll": 3.960644245147705
+  },
+  {
+   "stage": "distilled",
+   "kind": "chat",
+   "prompt": "user: Hi! How are you today?\nassistant:",
+   "mode": "greedy",
+   "text": "ist6 the 100000000000000000000000000000000000",
+   "teacher_nll": 1.2771074771881104
+  },
+  {
+   "stage": "distilled",
+   "kind": "chat",
+   "prompt": "user: Can you give me three tips for learning a new language?\nassistant:",
+   "mode": "sampled",
+   "text": "op, and the majority of the 1709, it could be the highest and most of the 10 million tons of carbon dioxide\" of a car.\nAdditionally, the ",
+   "teacher_nll": 3.7705161571502686
+  },
+  {
+   "stage": "distilled",
+   "kind": "chat",
+   "prompt": "user: Can you give me three tips for learning a new language?\nassistant:",
+   "mode": "greedy",
+   "text": "ist6 the 1965-1960,000 people were killed in the 1980s.\nA Democrat, he was a member of the ",
+   "teacher_nll": 3.3271796703338623
+  },
+  {
+   "stage": "distilled",
+   "kind": "continue",
+   "prompt": "Once upon a time",
+   "mode": "sampled",
+   "text": " in a time of the second year in the US.\nAccording to the Institute of Architectural Design (B.D, and 122 of the 107,000,",
+   "teacher_nll": 3.31425404548645
+  },
+  {
+   "stage": "distilled",
+   "kind": "continue",
+   "prompt": "Once upon a time",
+   "mode": "greedy",
+   "text": ".\nA car ferry is a large, medium-sized businesses.\nAditya Narayan is a 1988 Indian Malayalam film, directed by Rajesh Raj in the lead.",
+   "teacher_nll": 3.7290287017822266
+  },
+  {
+   "stage": "distilled",
+   "kind": "continue",
+   "prompt": "In 1905, Albert Einstein",
+   "mode": "sampled",
+   "text": " ers is a small village located in the village of Eg\n in\n  a 60,000 people are employed by government of the 1974 census of the",
+   "teacher_nll": 3.785247564315796
+  },
+  {
+   "stage": "distilled",
+   "kind": "continue",
+   "prompt": "In 1905, Albert Einstein",
+   "mode": "greedy",
+   "text": "   the the 1970s.\nA Democrat, he was a member of the 1965 census, it has a population of 14,600",
+   "teacher_nll": 3.0601627826690674
+  },
+  {
+   "stage": "distilled",
+   "kind": "continue",
+   "prompt": "The river flows through",
+   "mode": "sampled",
+   "text": " the area to be buried.\nAccording to some sources, the site of the temple in the village of G.\nAbu al-Humayad is a well-known figure of home school (",
+   "teacher_nll": 3.359334707260132
+  },
+  {
+   "stage": "distilled",
+   "kind": "continue",
+   "prompt": "The river flows through",
+   "mode": "greedy",
+   "text": " the city of the city of Aalborg, Denmark.\nAalsham is a village in the southern state of Karnataka, India.\nAditya Narayan is a 198",
+   "teacher_nll": 2.783543109893799
+  },
+  {
+   "stage": "distilled",
+   "kind": "tr",
+   "prompt": "Türkiye'nin başkenti",
+   "mode": "sampled",
+   "text": " in the 1970s, as it is used as the primary symbol.\n10,000 km is the 51st in the medal table.\n26",
+   "teacher_nll": 2.9136292934417725
+  },
+  {
+   "stage": "distilled",
+   "kind": "tr",
+   "prompt": "Türkiye'nin başkenti",
+   "mode": "greedy",
+   "text": "................ 12000,000 people were killed in the 1980s.\nA",
+   "teacher_nll": 4.001254558563232
+  },
+  {
+   "stage": "distilled",
+   "kind": "tr",
+   "prompt": "user: Merhaba, nasılsın?\nassistant:",
+   "mode": "sampled",
+   "text": " of the 10th Street, the 16th Avenue (Northern)port), 94.\nA Democrat, he served as a member of the Indian Army.\n9",
+   "teacher_nll": 4.128617763519287
+  },
+  {
+   "stage": "distilled",
+   "kind": "tr",
+   "prompt": "user: Merhaba, nasılsın?\nassistant:",
+   "mode": "greedy",
+   "text": "\n, a 100000000000000000000000000000000000",
+   "teacher_nll": 0.8672171831130981
+  },
+  {
+   "stage": "distilled",
+   "kind": "tr",
+   "prompt": "Bir varmış bir yokmuş,",
+   "mode": "sampled",
+   "text": " British Columbia.\nA constitutional referendum was held in Chad on 19 June 1815, was the first to have the first free-to-air TV channels.\n1007",
+   "teacher_nll": 3.715998888015747
+  },
+  {
+   "stage": "distilled",
+   "kind": "tr",
+   "prompt": "Bir varmış bir yokmuş,",
+   "mode": "greedy",
+   "text": " 10,000 people.\nAccording to the 2015 census, it has a population of 14,600 people.\nAccording to the 2",
+   "teacher_nll": 1.652755618095398
+  },
+  {
+   "stage": "sft",
+   "kind": "fact",
+   "prompt": "The capital of France is",
+   "mode": "sampled",
+   "text": " a free and open-source application that provides content platform for their most unique, that can help reduce and the negative sound and a good option for each item's needs. The film is a popular choice for",
+   "teacher_nll": 4.940270900726318
+  },
+  {
+   "stage": "sft",
+   "kind": "fact",
+   "prompt": "The capital of France is",
+   "mode": "greedy",
+   "text": " a classic of the music that is a great way to help you stay. 2. \"The Love of the \"The\" of the \"The\" of the \"The\" of the \"The",
+   "teacher_nll": 2.7863094806671143
+  },
+  {
+   "stage": "sft",
+   "kind": "fact",
+   "prompt": "Water boils at a temperature of",
+   "mode": "sampled",
+   "text": " the value of the amount of temperature, while the top has works and creative media that are unique for the app's website. One of the most powerful government is a major role in a team that can",
+   "teacher_nll": 4.78411865234375
+  },
+  {
+   "stage": "sft",
+   "kind": "fact",
+   "prompt": "Water boils at a temperature of",
+   "mode": "greedy",
+   "text": " the input. 2. \"The Life of the \"The\" of the \"The\" of the \"The\" of the \"The\" of the \"The\" of the \"The\" of",
+   "teacher_nll": 1.8772693872451782
+  },
+  {
+   "stage": "sft",
+   "kind": "fact",
+   "prompt": "user: What is the capital of France?\nassistant:",
+   "mode": "sampled",
+   "text": " Of course! Here are some more detailed descriptions of the story of the \"Jave\"\n2008. The use of \"Fower\" or \"Jag\" and \"Shib",
+   "teacher_nll": 3.5765914916992188
+  },
+  {
+   "stage": "sft",
+   "kind": "fact",
+   "prompt": "user: What is the capital of France?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, there are many examples of how you can use to create a new and easy to search for a specific location. This can help you stay to the user's website. 2. \"The",
+   "teacher_nll": 3.3376846313476562
+  },
+  {
+   "stage": "sft",
+   "kind": "open",
+   "prompt": "user: Why is the sky blue?\nassistant:",
+   "mode": "sampled",
+   "text": " Yes, there are more details from more accessible tools for how to use the following components: In the article, you could check more doing based such as: 1000-40/",
+   "teacher_nll": 4.460515022277832
+  },
+  {
+   "stage": "sft",
+   "kind": "open",
+   "prompt": "user: Why is the sky blue?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, here are some tips for incorporating the colors that are designed to be used in the field of the field. The company has a long-term experience for the company's website, the company's website",
+   "teacher_nll": 3.1506540775299072
+  },
+  {
+   "stage": "sft",
+   "kind": "open",
+   "prompt": "user: What should I do if I can't sleep at night?\nassistant:",
+   "mode": "sampled",
+   "text": " The world is expected to go to his favorite group. The program will be able to track to support the quality of your customers and customer. The app's be to create a unique design, which allows",
+   "teacher_nll": 4.510315418243408
+  },
+  {
+   "stage": "sft",
+   "kind": "open",
+   "prompt": "user: What should I do if I can't sleep at night?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, here are some examples of how the government's government has been a great way to help you stay. 2. \"The Love of the \"The\" of the \"The\" of the",
+   "teacher_nll": 3.0397002696990967
+  },
+  {
+   "stage": "sft",
+   "kind": "chat",
+   "prompt": "user: Hi! How are you today?\nassistant:",
+   "mode": "sampled",
+   "text": " The city of the U.S.S. \"Jira.\n5. \"The Life of the\"\" and the other features of the topic: the protagonist is a classic choice that can be used",
+   "teacher_nll": 4.332363128662109
+  },
+  {
+   "stage": "sft",
+   "kind": "chat",
+   "prompt": "user: Hi! How are you today?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, here are some examples of how the government's government has been a great way to help you stay. 2. \"The Love of the \"The\" of the \"The\" of the",
+   "teacher_nll": 3.222506046295166
+  },
+  {
+   "stage": "sft",
+   "kind": "chat",
+   "prompt": "user: Can you give me three tips for learning a new language?\nassistant:",
+   "mode": "sampled",
+   "text": " Yes, there are many reasons that can be used to create an additional app to the user and their customers. 2. Preate -: A beautiful of solution to analyze: This event was a",
+   "teacher_nll": 4.880270481109619
+  },
+  {
+   "stage": "sft",
+   "kind": "chat",
+   "prompt": "user: Can you give me three tips for learning a new language?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, here are some examples of how the government's government has been a great way to help you stay. 2. \"The Love of the \"The\" of the \"The\" of the",
+   "teacher_nll": 2.9844326972961426
+  },
+  {
+   "stage": "sft",
+   "kind": "continue",
+   "prompt": "Once upon a time",
+   "mode": "sampled",
+   "text": " in a time, we could have a bit of texture for your brand will be able to search for your product or plan. 2. Add your your: This application is a tool to incorporate the",
+   "teacher_nll": 4.342061519622803
+  },
+  {
+   "stage": "sft",
+   "kind": "continue",
+   "prompt": "Once upon a time",
+   "mode": "greedy",
+   "text": " of the week. The first of the most popular ways that are relevant to the user's website, the company's website, the company's website, the company's website, the company's website,",
+   "teacher_nll": 2.648658514022827
+  },
+  {
+   "stage": "sft",
+   "kind": "continue",
+   "prompt": "In 1905, Albert Einstein",
+   "mode": "sampled",
+   "text": " of the town's website in the early 20th century. It's a great idea of the new impact article that will be able to check the right to access. The app that includes the",
+   "teacher_nll": 3.926370620727539
+  },
+  {
+   "stage": "sft",
+   "kind": "continue",
+   "prompt": "In 1905, Albert Einstein",
+   "mode": "greedy",
+   "text": ", the author's own journey, the author's ability to be used in the field of the field of the environment. The company has a long-term experience for the company's website, the company's",
+   "teacher_nll": 3.21421217918396
+  },
+  {
+   "stage": "sft",
+   "kind": "continue",
+   "prompt": "The river flows through",
+   "mode": "sampled",
+   "text": " the area of the city. The city was built and the author of the passage of how to use our information, but they have to be a great choice for your own audience and you want to create",
+   "teacher_nll": 3.6648716926574707
+  },
+  {
+   "stage": "sft",
+   "kind": "continue",
+   "prompt": "The river flows through",
+   "mode": "greedy",
+   "text": " the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the",
+   "teacher_nll": 0.36513349413871765
+  },
+  {
+   "stage": "sft",
+   "kind": "tr",
+   "prompt": "Türkiye'nin başkenti",
+   "mode": "sampled",
+   "text": " in the United States, using a computer learning to access customer of your website. You are a type of graphic software that can be used to create a powerful solution in the app. The program has been",
+   "teacher_nll": 4.394980430603027
+  },
+  {
+   "stage": "sft",
+   "kind": "tr",
+   "prompt": "Türkiye'nin başkenti",
+   "mode": "greedy",
+   "text": "\n- 1/2 cup of 1/2 cup of 1/2 cup of 1/2 cup of 1/2 cup of 1/2 cup of 1",
+   "teacher_nll": 1.1291755437850952
+  },
+  {
+   "stage": "sft",
+   "kind": "tr",
+   "prompt": "user: Merhaba, nasılsın?\nassistant:",
+   "mode": "sampled",
+   "text": " I do not have access to specific experiences such, so it has always been particularly challenging with the importance of the right.\n3. A high for the city of \"Pab\" by a great",
+   "teacher_nll": 4.7059645652771
+  },
+  {
+   "stage": "sft",
+   "kind": "tr",
+   "prompt": "user: Merhaba, nasılsın?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, here are some examples of how the government's government has been a great way to help you stay. 2. \"The Love of the \"The\" of the \"The\" of the",
+   "teacher_nll": 3.3090198040008545
+  },
+  {
+   "stage": "sft",
+   "kind": "tr",
+   "prompt": "Bir varmış bir yokmuş,",
+   "mode": "sampled",
+   "text": " we can provide an excellent example of the poem, I have a new place for your favorite, and they might not have some information about the specific needs of the city's community. This can also be",
+   "teacher_nll": 4.062921047210693
+  },
+  {
+   "stage": "sft",
+   "kind": "tr",
+   "prompt": "Bir varmış bir yokmuş,",
+   "mode": "greedy",
+   "text": " and the user's website, the app can be used to create a new and easy to search for a specific location. This can help you stay to the user's website. 2. \"The",
+   "teacher_nll": 3.584030866622925
+  },
+  {
+   "stage": "sft_template",
+   "kind": "fact",
+   "prompt": "The capital of France is",
+   "mode": "sampled",
+   "text": " a free and open-source application for customer development platform for reducing customer with a simple form of a 2-7 inches of your ground, or a soft,\n butter for a deep, light crust",
+   "teacher_nll": 5.459061622619629
+  },
+  {
+   "stage": "sft_template",
+   "kind": "fact",
+   "prompt": "The capital of France is",
+   "mode": "greedy",
+   "text": " a popular tool that is used to create a new and easy and engaging in the way. This can help you stay the right to the right. 2. \"The World of the World of the",
+   "teacher_nll": 3.6194846630096436
+  },
+  {
+   "stage": "sft_template",
+   "kind": "fact",
+   "prompt": "Water boils at a temperature of",
+   "mode": "sampled",
+   "text": " the 130)\n- Ro 2.\n[ - - a great number of stars of a variety of features:\n1. The event's a few of the most popular ways",
+   "teacher_nll": 4.460687160491943
+  },
+  {
+   "stage": "sft_template",
+   "kind": "fact",
+   "prompt": "Water boils at a temperature of",
+   "mode": "greedy",
+   "text": " the input\n\n \n\n \n\n \n\n \n\n \n\n \n\n \n\n \n\n \n\n \n\n \n\n \n\n",
+   "teacher_nll": 2.178964138031006
+  },
+  {
+   "stage": "sft_template",
+   "kind": "fact",
+   "prompt": "user: What is the capital of France?\nassistant:",
+   "mode": "sampled",
+   "text": " \"I need to use the same material: The first is known for its economic and cultural development in the world. The government's development that includes some of the most popular ways and use that program and",
+   "teacher_nll": 4.181107997894287
+  },
+  {
+   "stage": "sft_template",
+   "kind": "fact",
+   "prompt": "user: What is the capital of France?\nassistant:",
+   "mode": "greedy",
+   "text": "\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1",
+   "teacher_nll": 1.0773899555206299
+  },
+  {
+   "stage": "sft_template",
+   "kind": "open",
+   "prompt": "user: Why is the sky blue?\nassistant:",
+   "mode": "sampled",
+   "text": " The sky\" is one of the most important examples of how the two can be used to manage the growth, and it is more likely to create a wide range of topics and have a unique way to",
+   "teacher_nll": 3.227036237716675
+  },
+  {
+   "stage": "sft_template",
+   "kind": "open",
+   "prompt": "user: Why is the sky blue?\nassistant:",
+   "mode": "greedy",
+   "text": "\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1",
+   "teacher_nll": 1.1394329071044922
+  },
+  {
+   "stage": "sft_template",
+   "kind": "open",
+   "prompt": "user: What should I do if I can't sleep at night?\nassistant:",
+   "mode": "sampled",
+   "text": " The world is expected to go to his favorite group. Her her the most famous to the world. The government was in an attempt to improve the overall temperature of their own skills. The platform is the",
+   "teacher_nll": 4.4472270011901855
+  },
+  {
+   "stage": "sft_template",
+   "kind": "open",
+   "prompt": "user: What should I do if I can't sleep at night?\nassistant:",
+   "mode": "greedy",
+   "text": "\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1",
+   "teacher_nll": 1.164001226425171
+  },
+  {
+   "stage": "sft_template",
+   "kind": "chat",
+   "prompt": "user: Hi! How are you today?\nassistant:",
+   "mode": "sampled",
+   "text": " The city of the surrounding forests, and the world would be the number of people with a natural environment and how it's not a good idea in a specific area. She, she met her. She",
+   "teacher_nll": 3.982074737548828
+  },
+  {
+   "stage": "sft_template",
+   "kind": "chat",
+   "prompt": "user: Hi! How are you today?\nassistant:",
+   "mode": "greedy",
+   "text": "\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1",
+   "teacher_nll": 1.1069060564041138
+  },
+  {
+   "stage": "sft_template",
+   "kind": "chat",
+   "prompt": "user: Can you give me three tips for learning a new language?\nassistant:",
+   "mode": "sampled",
+   "text": " This is a major challenge to your website or social media channels to support your the the value of their website. 2. \"The International New0\" of various cultures and traditions. Here was a",
+   "teacher_nll": 4.77266788482666
+  },
+  {
+   "stage": "sft_template",
+   "kind": "chat",
+   "prompt": "user: Can you give me three tips for learning a new language?\nassistant:",
+   "mode": "greedy",
+   "text": "\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1",
+   "teacher_nll": 1.1689223051071167
+  },
+  {
+   "stage": "sft_template",
+   "kind": "continue",
+   "prompt": "Once upon a time",
+   "mode": "sampled",
+   "text": " in February, November 18th, the \"A was\" and \"The New and The Road of your feet\":\n- 1-inch red oil\n- 1/3 cup",
+   "teacher_nll": 4.240477085113525
+  },
+  {
+   "stage": "sft_template",
+   "kind": "continue",
+   "prompt": "Once upon a time",
+   "mode": "greedy",
+   "text": " of the passage of the text, the passage of the text, the passage of the text, the passage of the text, the user can be used to create a new and easy and engaging in the",
+   "teacher_nll": 2.888070821762085
+  },
+  {
+   "stage": "sft_template",
+   "kind": "continue",
+   "prompt": "In 1905, Albert Einstein",
+   "mode": "sampled",
+   "text": " to the International government program in the early 20th century. It's a great idea of the new world of the first years, we have made the impact of the challenges that would be possible",
+   "teacher_nll": 3.697558641433716
+  },
+  {
+   "stage": "sft_template",
+   "kind": "continue",
+   "prompt": "In 1905, Albert Einstein",
+   "mode": "greedy",
+   "text": ", the city's most popular and popular and cultural significance of the world's largest and largest and most popular and popular and popular and cultural and. The city of the city's most popular and popular and",
+   "teacher_nll": 2.6060783863067627
+  },
+  {
+   "stage": "sft_template",
+   "kind": "continue",
+   "prompt": "The river flows through",
+   "mode": "sampled",
+   "text": " the area. The first is expected to have several key ways or as a result of water from the wind, we are doing the, they were known for its own cultural and cultural significance. The program",
+   "teacher_nll": 4.584189414978027
+  },
+  {
+   "stage": "sft_template",
+   "kind": "continue",
+   "prompt": "The river flows through",
+   "mode": "greedy",
+   "text": " the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the",
+   "teacher_nll": 0.36513349413871765
+  },
+  {
+   "stage": "sft_template",
+   "kind": "tr",
+   "prompt": "Türkiye'nin başkenti",
+   "mode": "sampled",
+   "text": " in the menu. The site has been created to bring students of the students. To are a type of system software that can be applied to the user. In addition, it's not a crucial aspect",
+   "teacher_nll": 4.231131076812744
+  },
+  {
+   "stage": "sft_template",
+   "kind": "tr",
+   "prompt": "Türkiye'nin başkenti",
+   "mode": "greedy",
+   "text": ", the number of people who have a significant impact on the environment. The company has a long-term investment of a new and easy-to-use. This can help you stay the right to the right.",
+   "teacher_nll": 3.491579532623291
+  },
+  {
+   "stage": "sft_template",
+   "kind": "tr",
+   "prompt": "user: Merhaba, nasılsın?\nassistant:",
+   "mode": "sampled",
+   "text": " When the most had in the course of the 19th century, and it is a good example, you can add more information on how to make your specific and unique and powerful in a more",
+   "teacher_nll": 3.6627395153045654
+  },
+  {
+   "stage": "sft_template",
+   "kind": "tr",
+   "prompt": "user: Merhaba, nasılsın?\nassistant:",
+   "mode": "greedy",
+   "text": "\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1/2 cup of salt\n- 1",
+   "teacher_nll": 1.2731720209121704
+  },
+  {
+   "stage": "sft_template",
+   "kind": "tr",
+   "prompt": "Bir varmış bir yokmuş,",
+   "mode": "sampled",
+   "text": " we can provide more information on their website for their products. 3. In the United States: this provides was the first and last occurrence, but there are no specific information on the other hand,",
+   "teacher_nll": 4.168632507324219
+  },
+  {
+   "stage": "sft_template",
+   "kind": "tr",
+   "prompt": "Bir varmış bir yokmuş,",
+   "mode": "greedy",
+   "text": " the number of people who have a significant impact on the environment. The company has a long-term investment of a new and easy-to-use. This can help you stay the right to the right. ",
+   "teacher_nll": 3.5890052318573
+  },
+  {
+   "stage": "dpo",
+   "kind": "fact",
+   "prompt": "The capital of France is",
+   "mode": "sampled",
+   "text": " a free and comprehensive learning that you're able out the website and make your own knowledge of the market. The new is also known for promoting sustainable agriculture, it's difficult for a significant investment and strategy",
+   "teacher_nll": 4.8926568031311035
+  },
+  {
+   "stage": "dpo",
+   "kind": "fact",
+   "prompt": "The capital of France is",
+   "mode": "greedy",
+   "text": " a traditional Japanese that of the \"The\" of the \"The\" of the \"The\" of the \"The\" of the \"The\" of the \"The\" of the \"The\" of",
+   "teacher_nll": 1.4525257349014282
+  },
+  {
+   "stage": "dpo",
+   "kind": "fact",
+   "prompt": "Water boils at a temperature of",
+   "mode": "sampled",
+   "text": " the value of the amount of the world's 29% of the country's largest renewable and the 10th anniversary of the previous period time, a major source of a young family,",
+   "teacher_nll": 4.0005035400390625
+  },
+  {
+   "stage": "dpo",
+   "kind": "fact",
+   "prompt": "Water boils at a temperature of",
+   "mode": "greedy",
+   "text": " the input. 2. \"The Life of the \"The\" of the \"The\" of the \"The\" of the \"The\" of the \"The\" of the \"The\" of",
+   "teacher_nll": 1.8772693872451782
+  },
+  {
+   "stage": "dpo",
+   "kind": "fact",
+   "prompt": "user: What is the capital of France?\nassistant:",
+   "mode": "sampled",
+   "text": " Of course! Here's the updated version of the email with \"You're Strong the\" - \"\n200: The Tly\" and \"Tell\" button\" and \"Shib",
+   "teacher_nll": 4.453595161437988
+  },
+  {
+   "stage": "dpo",
+   "kind": "fact",
+   "prompt": "user: What is the capital of France?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, there are many ways to make the best information on the specific information about the specific needs of the city. The company has a significant impact on the environment. The company has a significant impact on",
+   "teacher_nll": 2.6692745685577393
+  },
+  {
+   "stage": "dpo",
+   "kind": "open",
+   "prompt": "user: Why is the sky blue?\nassistant:",
+   "mode": "sampled",
+   "text": " The book of the \"J.\",\"\n1.2009)\n- 1/2 cup of olive oil\n- 1 large of the chicken\n- 1/",
+   "teacher_nll": 3.685701847076416
+  },
+  {
+   "stage": "dpo",
+   "kind": "open",
+   "prompt": "user: Why is the sky blue?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, here are some examples of how the government's government has been a great way to help you stay. 2. \"The Love of the \"The\" of the \"The\" of the",
+   "teacher_nll": 3.188030958175659
+  },
+  {
+   "stage": "dpo",
+   "kind": "open",
+   "prompt": "user: What should I do if I can't sleep at night?\nassistant:",
+   "mode": "sampled",
+   "text": " The world is expected to go to his favorite group. Her her the most famous symbol of the new government system, which he directed a classic novel from the report, using a combination of \"Lilled",
+   "teacher_nll": 5.193131446838379
+  },
+  {
+   "stage": "dpo",
+   "kind": "open",
+   "prompt": "user: What should I do if I can't sleep at night?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, here are some examples of how the government's government has been a great way to help you stay. 2. \"The Love of the \"The\" of the \"The\" of the",
+   "teacher_nll": 3.0397002696990967
+  },
+  {
+   "stage": "dpo",
+   "kind": "chat",
+   "prompt": "user: Hi! How are you today?\nassistant:",
+   "mode": "sampled",
+   "text": " The city of the U.S.S.010.25. The 100\" by the University of Florida, it was a very popular in the heart of the city. The",
+   "teacher_nll": 3.448079824447632
+  },
+  {
+   "stage": "dpo",
+   "kind": "chat",
+   "prompt": "user: Hi! How are you today?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, here are some examples of how the government's government has been a great way to help you stay. 2. \"The Love of the \"The\" of the \"The\" of the",
+   "teacher_nll": 3.222506046295166
+  },
+  {
+   "stage": "dpo",
+   "kind": "chat",
+   "prompt": "user: Can you give me three tips for learning a new language?\nassistant:",
+   "mode": "sampled",
+   "text": " Yes, there are many reasons you can create a set of questions on your software: The event of a large number of resources to find a sense of view of the given and: 5% to",
+   "teacher_nll": 4.439384460449219
+  },
+  {
+   "stage": "dpo",
+   "kind": "chat",
+   "prompt": "user: Can you give me three tips for learning a new language?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, here are some examples of how the government's government has been a great way to help you stay. 2. \"The Love of the \"The\" of the \"The\" of the",
+   "teacher_nll": 2.9844326972961426
+  },
+  {
+   "stage": "dpo",
+   "kind": "continue",
+   "prompt": "Once upon a time",
+   "mode": "sampled",
+   "text": " in a time, we could be an option for the user to create a new and effective marketing for your product, so there are many key on the same text's importance the and they was the ",
+   "teacher_nll": 4.509475231170654
+  },
+  {
+   "stage": "dpo",
+   "kind": "continue",
+   "prompt": "Once upon a time",
+   "mode": "greedy",
+   "text": " of the week. The first of the most popular ways that are not available to the audience. This can help you stay a the role of the government. The company has a significant impact on the environment",
+   "teacher_nll": 3.905338764190674
+  },
+  {
+   "stage": "dpo",
+   "kind": "continue",
+   "prompt": "In 1905, Albert Einstein",
+   "mode": "sampled",
+   "text": " of the town's website in the early 20th century. It's a great idea of the new impact article that will be released when a team can be a way to provide for a specific",
+   "teacher_nll": 3.8791985511779785
+  },
+  {
+   "stage": "dpo",
+   "kind": "continue",
+   "prompt": "In 1905, Albert Einstein",
+   "mode": "greedy",
+   "text": ", the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of",
+   "teacher_nll": 0.6416857838630676
+  },
+  {
+   "stage": "dpo",
+   "kind": "continue",
+   "prompt": "The river flows through",
+   "mode": "sampled",
+   "text": " the area of the city. The city was built and the walls of the town of the world, which are not specified or the \"Lick of a group of people living in other way. ",
+   "teacher_nll": 3.7978134155273438
+  },
+  {
+   "stage": "dpo",
+   "kind": "continue",
+   "prompt": "The river flows through",
+   "mode": "greedy",
+   "text": " the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the city of the",
+   "teacher_nll": 0.36513349413871765
+  },
+  {
+   "stage": "dpo",
+   "kind": "tr",
+   "prompt": "Türkiye'nin başkenti",
+   "mode": "sampled",
+   "text": " in the United States, using a computer program to access customer of your website. To are a type of graphic software that allows users to analyze data with content such as more information on the local government.",
+   "teacher_nll": 4.654978275299072
+  },
+  {
+   "stage": "dpo",
+   "kind": "tr",
+   "prompt": "Türkiye'nin başkenti",
+   "mode": "greedy",
+   "text": "\n- 1/2 cup of 1/2 cup of 1/2 cup of 1/2 cup of 1/2 cup of 1/2 cup of 1",
+   "teacher_nll": 1.1291755437850952
+  },
+  {
+   "stage": "dpo",
+   "kind": "tr",
+   "prompt": "user: Merhaba, nasılsın?\nassistant:",
+   "mode": "sampled",
+   "text": " I do not have access to specific progress of the film. 2. In this: If you're writing to the product. 2. \"The Star of \"No\"\n1. \"",
+   "teacher_nll": 4.048133373260498
+  },
+  {
+   "stage": "dpo",
+   "kind": "tr",
+   "prompt": "user: Merhaba, nasılsın?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, here are some examples of how the government's government has been a great way to help you stay. 2. \"The Love of the \"The\" of the \"The\" of the",
+   "teacher_nll": 3.3090198040008545
+  },
+  {
+   "stage": "dpo",
+   "kind": "tr",
+   "prompt": "Bir varmış bir yokmuş,",
+   "mode": "sampled",
+   "text": " we can provide an excellent example of the poem, I have a bit more information about the potential time and ensure that you have a great balance, but there are no specific information on the other hand,",
+   "teacher_nll": 4.116255283355713
+  },
+  {
+   "stage": "dpo",
+   "kind": "tr",
+   "prompt": "Bir varmış bir yokmuş,",
+   "mode": "greedy",
+   "text": " the number of steps to create a sense of purpose of the project. The company has a significant impact on the environment. The company has a significant impact on the environment. The company has a significant impact",
+   "teacher_nll": 2.4145240783691406
+  },
+  {
+   "stage": "grpo",
+   "kind": "fact",
+   "prompt": "The capital of France is",
+   "mode": "sampled",
+   "text": " a free and open-source art that incorporates how dishes, including Europe, Korea, and Africa. 20 the countries of the world, which is the most popular and 2000s",
+   "teacher_nll": 4.0251898765563965
+  },
+  {
+   "stage": "grpo",
+   "kind": "fact",
+   "prompt": "The capital of France is",
+   "mode": "greedy",
+   "text": " a 20th century, and the 19th century, and the 19th century, and the 19th century, and the 19th century, and",
+   "teacher_nll": 0.9825882315635681
+  },
+  {
+   "stage": "grpo",
+   "kind": "fact",
+   "prompt": "Water boils at a temperature of",
+   "mode": "sampled",
+   "text": " the 1900s, the 20th century. The company has an affordable one of the world, but the country to the 20th century, and it is the",
+   "teacher_nll": 2.948761463165283
+  },
+  {
+   "stage": "grpo",
+   "kind": "fact",
+   "prompt": "Water boils at a temperature of",
+   "mode": "greedy",
+   "text": " the 1990s. The city of the world, the world's largest, and the 19th century, and the 19th century, and the 19",
+   "teacher_nll": 1.9938446283340454
+  },
+  {
+   "stage": "grpo",
+   "kind": "fact",
+   "prompt": "user: What is the capital of France?\nassistant:",
+   "mode": "sampled",
+   "text": " The article, 100,000,000,000,000 for its 1000000000 and 20",
+   "teacher_nll": 1.7296648025512695
+  },
+  {
+   "stage": "grpo",
+   "kind": "fact",
+   "prompt": "user: What is the capital of France?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, the world's largest, and the 19th century, and the 19th century, and the 19th century, and the 19th century, and",
+   "teacher_nll": 1.1149001121520996
+  },
+  {
+   "stage": "grpo",
+   "kind": "open",
+   "prompt": "user: Why is the sky blue?\nassistant:",
+   "mode": "sampled",
+   "text": " The book\" is one of the most talented ones of this, it's unclear a your idea.\" by her son\" (Reak\" was a popular symbol for the winter period\" with some examples",
+   "teacher_nll": 5.2208476066589355
+  },
+  {
+   "stage": "grpo",
+   "kind": "open",
+   "prompt": "user: Why is the sky blue?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, there are several ways to make it easier to create a unique way to help you to make it easier to create a unique way to help you to make it easier to create a unique way to",
+   "teacher_nll": 1.637304663658142
+  },
+  {
+   "stage": "grpo",
+   "kind": "open",
+   "prompt": "user: What should I do if I can't sleep at night?\nassistant:",
+   "mode": "sampled",
+   "text": " The world is expected to go to his favorite dance.\"\n6. \"A heart of the new\" 142) which is a great way to promote using a wide range of regions where",
+   "teacher_nll": 4.431764125823975
+  },
+  {
+   "stage": "grpo",
+   "kind": "open",
+   "prompt": "user: What should I do if I can't sleep at night?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, there are several ways to make it easier to create a unique way to help you to make it easier to create a unique way to help you to make it easier to create a unique way to",
+   "teacher_nll": 1.6302921772003174
+  },
+  {
+   "stage": "grpo",
+   "kind": "chat",
+   "prompt": "user: Hi! How are you today?\nassistant:",
+   "mode": "sampled",
+   "text": " The city of the world, which will be a huge event of their own, 100000,000,000,000,000,",
+   "teacher_nll": 2.0449960231781006
+  },
+  {
+   "stage": "grpo",
+   "kind": "chat",
+   "prompt": "user: Hi! How are you today?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, there are many ways to make it easier to create a unique way to help you to make it easier to create a unique way to help you to make it easier to create a unique way to",
+   "teacher_nll": 1.66708242893219
+  },
+  {
+   "stage": "grpo",
+   "kind": "chat",
+   "prompt": "user: Can you give me three tips for learning a new language?\nassistant:",
+   "mode": "sampled",
+   "text": " Yes, there are a few ways to create a way to create the latest sound you want to use to develop and build interactive to find a sense of the world. The 205% to",
+   "teacher_nll": 4.017306804656982
+  },
+  {
+   "stage": "grpo",
+   "kind": "chat",
+   "prompt": "user: Can you give me three tips for learning a new language?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, there are many ways to make it easier to create a unique way to help you to make it easier to create a unique way to help you to make it easier to create a unique way to",
+   "teacher_nll": 1.7363804578781128
+  },
+  {
+   "stage": "grpo",
+   "kind": "continue",
+   "prompt": "Once upon a time",
+   "mode": "sampled",
+   "text": " in the world, and all their 970s. The city in the country, where it was also used to create a way to create a way to create the experience, to be able",
+   "teacher_nll": 3.703101396560669
+  },
+  {
+   "stage": "grpo",
+   "kind": "continue",
+   "prompt": "Once upon a time",
+   "mode": "greedy",
+   "text": " of 10, 10, 1900, which is a great way to the world. 2. The company has a 2010s, the ",
+   "teacher_nll": 2.7645058631896973
+  },
+  {
+   "stage": "grpo",
+   "kind": "continue",
+   "prompt": "In 1905, Albert Einstein",
+   "mode": "sampled",
+   "text": " 800,000,200 to 3000000,000 to 20,000 to $740,0",
+   "teacher_nll": 2.042813301086426
+  },
+  {
+   "stage": "grpo",
+   "kind": "continue",
+   "prompt": "In 1905, Albert Einstein",
+   "mode": "greedy",
+   "text": " 1000,000,000,000,000,000,000,000,000,00",
+   "teacher_nll": 0.6308984756469727
+  },
+  {
+   "stage": "grpo",
+   "kind": "continue",
+   "prompt": "The river flows through",
+   "mode": "sampled",
+   "text": " the entire world. 2.0% of the other 90% of the world, which are not a way to the United States, which is a great way to work in the present",
+   "teacher_nll": 2.8986928462982178
+  },
+  {
+   "stage": "grpo",
+   "kind": "continue",
+   "prompt": "The river flows through",
+   "mode": "greedy",
+   "text": " the world, and the world. 2000,000,000,000,000,000,000,000",
+   "teacher_nll": 1.0595532655715942
+  },
+  {
+   "stage": "grpo",
+   "kind": "tr",
+   "prompt": "Türkiye'nin başkenti",
+   "mode": "sampled",
+   "text": " in the United States), which has been a great way to get much of the World War II, which was a highly respected example that in the early 19th century. The city of the",
+   "teacher_nll": 3.551118850708008
+  },
+  {
+   "stage": "grpo",
+   "kind": "tr",
+   "prompt": "Türkiye'nin başkenti",
+   "mode": "greedy",
+   "text": "\" by the American Heart Association (2000) and the 20th century, the 19th century, and the 19th century, and the 19",
+   "teacher_nll": 2.0135715007781982
+  },
+  {
+   "stage": "grpo",
+   "kind": "tr",
+   "prompt": "user: Merhaba, nasılsın?\nassistant:",
+   "mode": "sampled",
+   "text": " I do't] have the opportunity to create a way to make them to create an opportunity to learn to have made it difficult to give to English to make it easier to incorporate in your life, we",
+   "teacher_nll": 4.517092227935791
+  },
+  {
+   "stage": "grpo",
+   "kind": "tr",
+   "prompt": "user: Merhaba, nasılsın?\nassistant:",
+   "mode": "greedy",
+   "text": " Yes, there are many ways to make it easier to create a unique way to help you to make it easier to create a unique way to help you to make it easier to create a unique way to",
+   "teacher_nll": 1.7301445007324219
+  },
+  {
+   "stage": "grpo",
+   "kind": "tr",
+   "prompt": "Bir varmış bir yokmuş,",
+   "mode": "sampled",
+   "text": " we have seen an to they in world,\".\" I have a 30-20 minutes, 200% in the 2016. The United States, the country",
+   "teacher_nll": 4.106860637664795
+  },
+  {
+   "stage": "grpo",
+   "kind": "tr",
+   "prompt": "Bir varmış bir yokmuş,",
+   "mode": "greedy",
+   "text": " which is a great way to the world. The world is a great way to the world. The world is a great way to the world. The world is a great way to the world. The",
+   "teacher_nll": 1.3705445528030396
+  }
+ ]
+}
