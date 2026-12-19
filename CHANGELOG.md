@@ -4,6 +4,23 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.4.1] — 2026-12-19
+
+First run on a GPU with a real LLM: Qwen/Qwen3.5-0.8B as teacher on an RTX 3060 Ti (8 GB), 4M wikisent2 tokens, 8M-row table entirely in L1.
+
+### Fixed
+- **`KnowledgeTable.accumulate` failed on CUDA** (`cuda:0` and `cpu` in one op): `read()` returns rows on the table's device, the running mean was taken on the CPU. Harvesting a teacher into a CUDA table (`--mode teach` on a GPU) stopped on the first batch.
+- **`DPOTrainer.evaluate` reported `pref_acc 0.0` before training.** The policy is the reference then, so every gap is exactly 0; a tie now counts half and the untrained value is 0.5.
+- `experiment_distill.py` ended with `UnicodeEncodeError` on a cp1252 Windows console or pipe at its final mark; stdout now replaces what it cannot encode.
+
+### Added
+- `experiment_distill.py --log-every` (default 50): steps per loss line in `--mode train`.
+
+### Notes
+- GPU run (2000 distillation steps, batch 32 × 64): KD loss 9.77 → 4.10 within 60 steps with no spike after the first table step, held-out KL 1.85, ppl 52.9, top-1 agreement 0.49; 12–15k tok/s, 4.6 GB VRAM peak, 4.2 GB RAM. SFT on ultrachat_200k (1000 steps): held-out NLL 6.80 → 4.64. DPO on ultrafeedback_binarized (500 steps): pref_acc 0.55. GRPO with the teacher as judge (60 steps): teacher log-prob −14.4 → −8.0.
+- **Qwen3.5 needs a recent `transformers`** with the `qwen3_5` architecture (run with 5.27.1); 5.0.0.dev0 does not load it.
+- `--chat-template` with a teacher whose template tokens are absent from the distillation corpus maps them to UNK (on wikisent2 every `<|im_start|>`, `<think>` and `assistant`), so it trains like the plain `role: text` format (NLL 4.64 vs 4.66).
+
 ## [4.4.0] — 2026-12-16
 
 ### Added

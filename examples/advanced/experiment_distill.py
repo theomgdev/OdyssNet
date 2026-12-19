@@ -209,7 +209,7 @@ def mode_teach(args, teacher=None, tokens=None, tokenizer_name=None):
 def mode_train(args):
     cfg, d = open_run(args.run, args.device)
     d.train(steps=args.steps, seconds=args.minutes * 60 if args.minutes else None,
-            eval_every=args.eval_every, checkpoint=args.run)
+            eval_every=args.eval_every, checkpoint=args.run, log_every=args.log_every)
     print(json.dumps(d.evaluate(max_chunks=args.eval_chunks), indent=1))
 
 
@@ -504,6 +504,7 @@ def parse_args():
     g.add_argument('--minutes', type=float, default=0)
     g.add_argument('--eval-every', type=int, default=1000)
     g.add_argument('--eval-chunks', type=int, default=64)
+    g.add_argument('--log-every', type=int, default=50, help='steps per loss line')
     g = p.add_argument_group('alignment (sft, dpo, grpo)')
     g.add_argument('--weights', default=None,
                    help='student weights to load over student.pt (e.g. an aligned_*.pt)')
@@ -546,6 +547,9 @@ def parse_args():
 
 
 def main():
+    # A Windows console or pipe may be cp1252: a mark it cannot encode must not end the run.
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='replace')
     set_seed(42)
     args = parse_args()
     {'plan': mode_plan, 'teach': mode_teach, 'train': mode_train, 'eval': mode_eval,

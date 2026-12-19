@@ -258,6 +258,19 @@ def test_cuda_pipeline_matches_cpu():
     assert torch.allclose(a.read(torch.arange(1000)).cpu(), b.read(torch.arange(1000)), atol=1e-6)
 
 
+@CUDA
+def test_cuda_accumulate_matches_cpu():
+    g = torch.Generator().manual_seed(1)
+    ids = torch.randint(0, 100, (400,), generator=g)
+    vals = torch.randn(400, DIM, generator=g)
+    a, b = table(device='cuda'), table()
+    for t in (a, b):
+        t.place(torch.arange(1000).flip(0).float())
+        t.accumulate(ids, vals)
+        t.accumulate(ids, vals)
+    assert torch.allclose(a.read(torch.arange(100)).cpu(), b.read(torch.arange(100)), atol=1e-5)
+
+
 def test_expand_grows_the_core_inside_a_wrapper():
     model = KnowledgeOdyssWrapper(core(), table(rows=256), ContextHasher(256))
     trainer = OdyssNetTrainer(model, loss_fn=lambda p, y: nn.functional.cross_entropy(

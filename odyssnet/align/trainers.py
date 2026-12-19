@@ -225,7 +225,10 @@ class DPOTrainer(_Tuner):
             return {'pref_acc': float('nan'), 'margin': float('nan'), 'likelier': float('nan')}
         cur = self.reference_logprobs(pairs, self.model)
         gap = (cur[:, 0] - ref[:, 0]) - (cur[:, 1] - ref[:, 1])
-        return {'pref_acc': float((gap > 0).float().mean()),
+        # A tie (as before any training, when the policy is the reference)
+        # counts half: neither answer was preferred.
+        won = (gap > 0).float() + 0.5 * (gap == 0).float()
+        return {'pref_acc': float(won.mean()),
                 'margin': float(self.loss_fn.beta * gap.mean()),
                 'likelier': float((cur[:, 0] > cur[:, 1]).float().mean())}
 
