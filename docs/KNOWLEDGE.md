@@ -63,6 +63,36 @@ power law, so a few percent of rows in L1 serve most lookups.
 VRAM after `reserve_vram` (measure a training step with `measure_peak_vram`),
 L2 half the available RAM, L3 the rest.
 
+### One budget with a StateVault
+
+A table and a vault can sit on one core at once, and then they share one
+budget. `plan_memory(..., vault_dim=core.num_neurons, vault_states=N)` splits
+VRAM and RAM between them: the vault gets room for its expected states first,
+up to `vault_share` (25%) of each tier while the table still wants room, since
+a vault state is found by similarity to the core's state and cannot be
+prefetched, while a table row is known before the step and hides its lower
+tiers behind the prefetch. Without `vault_states` the vault gets the store's
+own defaults (64 MiB, 512 MiB) within its share.
+
+```python
+plan = plan_memory(1 << 26, 64, 'cuda', 'know/', reserve_vram=6 << 30,
+                   vault_dim=core.num_neurons, vault_states=200_000)
+table = KnowledgeTable(1 << 26, 64, root='know/', device='cuda', **plan.table_kwargs())
+vault = StateVault(core.num_neurons, root='vault/', budget=plan.vault_budget(),
+                   attention=core.attn, device='cuda')
+model = StatefulOdyssWrapper(KnowledgeOdyssWrapper(core, table, hasher), vault)
+rebalance(table, vault)       # later: bytes go where reads per byte are highest
+```
+
+`rebalance(table, vault)` keeps the L1 bytes both hold, and the L2 bytes, and
+re-splits each by reads per byte: table rows by their lookup counts, vault
+states by their recall hits. `vault_floor` (10%) of each tier stays with the
+vault for the states its commits write, and `vault_weight` scales its hits.
+`KnowledgeTable.resize` and `StateVault.resize` move the ceilings without
+losing anything: rows are written back and re-placed by count, states that no
+longer fit are demoted a tier. `Distiller.train(rebalance_every=N)` does it
+during training and gathers the loader's prefetched batches again.
+
 A prefetch may race the steps before it is consumed. A single FIFO worker
 orders write-backs before later gathers, and rows that a step changed after
 the gather was queued are patched from that step's output, so a pipelined
@@ -169,5 +199,8 @@ text` format (NLL 4.64 against 4.66).
 - In the GPU run the whole table fit in L1. The paths that stream rows from
   RAM and disk on a GPU (side-stream copies, pinned staging, write-back events)
   and `plan_memory` sizing L2 and L3 on a real card are exercised on CPU only.
+- The shared budget with a vault and `rebalance` are tested on CPU only. Whether
+  a vault beside the table helps a distilled student, and what the split
+  settles to, is not yet measured on a GPU.
 - Hash collisions share a row; more rows or more heads dilute them, and no
   collision handling beyond that exists.

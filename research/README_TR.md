@@ -49,17 +49,17 @@ Uzun vadeli hipotez ana README'de: daha fazla adım düşünen bir model, kendis
 | İlk gerçek LLM koşusu | 19 Aralık 2026'da yapıldı: Qwen3.5-0.8B, 8 GB'ta 18M parametreli bir çekirdeğe |
 | GPU'da tabloların RAM ve diskten akması | yazıldı, yalnızca CPU'da ölçüldü |
 | Daha büyük çekirdekler, daha uzun derlemler, LLM ölçeğinde tablosuz karşılaştırma | sırada |
-| Bilgi tabloları ve StateVault için tek bellek planlayıcısı | planlandı |
+| Bilgi tabloları ve StateVault için tek bellek planlayıcısı | 4.5.0 ile kuruldu, CPU'da test edildi; GPU'da henüz ölçülmedi |
 | P2P durum paylaşımı | daha sonra |
 
 Her satırın arkasındaki sayılar için [FINDINGS_TR.md](FINDINGS_TR.md) dosyasına bakın.
 
-## Planlanan: tablolar ve kasa için tek depolama katmanı
+## Tablolar ve kasa için tek depolama katmanı (4.5.0 ile kuruldu, GPU koşusu bekliyor)
 
 Bilgi tabloları ve StateVault aynı üç katmanı (VRAM, sabitlenmiş RAM, disk) kullanıyor ama her birinin kendi katman yöneticisi var ve `plan_memory` yalnızca tabloyu boyutluyor. İkisi birden bağlandığında bütçe elle bölünmek zorunda.
 
-Plan, henüz kurulmadı:
+4.5.0 ile kuruldu ve CPU'da test edildi; GPU ölçümü henüz yapılmadı:
 
 - **İki adresleme ayrı kalır.** Tablo satırı son birkaç tokenın hash'iyle bulunur, bu yüzden adımdan önce bilinir ve diskten önden getirilebilir; kasa durumu çekirdeğin o anki durumuna benzerlikle bulunur ve hiçbir token hash'inin bulamayacağı "buna benzer bir an"ı bulur. Biri ansiklopedi, öteki hafıza; ikisi de gerekli.
-- **Depolama ortak olur.** Tek bir bellek planlayıcısı VRAM, sabitlenmiş RAM ve disk payını ikisine birden dağıtır; sıcak tablo satırları ile sıcak kasa durumları iki sabit bütçe yerine tek bir bütçe içinde yarışır.
-- **Ölçülür.** Tablo ve kasanın aynı anda bağlı olduğu bir damıtma koşusu; 19 Aralık koşusu yalnızca tabloyu kullandı.
+- **Depolama ortak olur.** `plan_memory(..., vault_dim=...)` VRAM, sabitlenmiş RAM ve disk payını tek bir bütçeden ikisine dağıtır, `rebalance(table, vault)` de ikisinin tuttuğu baytları bayt başına okumaya göre yeniden böler; sıcak tablo satırları ile sıcak kasa durumları iki sabit bütçe yerine tek bir bütçe içinde yarışır.
+- **Ölçülür.** `experiment_distill.py` kolları tek bir öğretmen geçişi üzerinde koşturur: yalnızca tablo, `--table off`, `--rebalance-every` ile `--vault on` ve `--reserve-vram` / `--ram-fraction` ile RAM'e ve diske itilmiş bir tablo. CPU smoke koşusunda üç kol da eğitiliyor; 19 Aralık koşusuyla GPU karşılaştırması henüz yapılmadı.

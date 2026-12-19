@@ -94,10 +94,18 @@ Qwen/Qwen3.5-0.8B as teacher, an **18M-parameter** student, **4M tokens** of wik
 
 **What the samples show** ([runs/2026-12-19-samples.md](runs/2026-12-19-samples.md), fixed seeds, 13 prompts): distillation learns the corpus's register and SFT moves it to an assistant's, without facts; DPO's 500 steps barely change the text. GRPO with the teacher's log-probability as reward partly games the judge, with digit runs and repetitions the teacher finds predictable, so it needs a repetition penalty and a larger `--beta`. The student's vocabulary, built from English wikisent2, has no Turkish and not even `assistant`, the word the chat layout ends on.
 
+## 12. One memory budget for the table and the vault (4.5.0, Dec 19, 2026)
+
+- `plan_memory(..., vault_dim=...)` sizes a knowledge table and a StateVault from one VRAM/RAM/disk budget. The vault gets VRAM first, up to its share, because its states are found by similarity and cannot be prefetched; the table hides its lower tiers behind the prefetch.
+- `rebalance(table, vault)` keeps the bytes both hold and re-splits them by reads per byte (table lookup counts against vault recall hits), with a floor kept for the vault's new writes. Both sides resize without losing rows or states (tested).
+- The two wrappers stack on one core (`StatefulOdyssWrapper(KnowledgeOdyssWrapper(core, ...), vault)`): the trainer steps the table rows through both, and held-out evaluation recalls from the vault without committing to it.
+- On the CPU smoke run (a tiny random Qwen3.5 teacher, 60 steps) the arms gave held-out KL 0.31 with the table, 0.92 without it and 0.24 with table and vault. That run only checks the wiring; it is far too small to say what either memory adds.
+- **Not yet measured on a GPU.** The arms against the December 19 run (table only, no table, table + vault, a table pushed into RAM and disk) are the next run.
+
 ## Open questions
 
 - How much of the teacher's knowledge does the table carry on real text, against what the core learns? The same LLM run without a table would separate them.
 - Does the table keep its value when it outgrows VRAM and streams from RAM and disk on a GPU? That path is measured on CPU only.
 - How do quality and speed scale with core size (10M to 1B), corpus size and thinking steps?
 - Does merging tables from different corpora or students add knowledge without retraining the core?
-- With knowledge tables and StateVault attached together under one shared memory planner (planned, see [README.md](README.md#planned-one-storage-layer-for-tables-and-the-vault)), what does each add, and how should one budget split between them?
+- With knowledge tables and StateVault attached together under one shared memory planner (built in 4.5.0, see [README.md](README.md)), what does each add, and how should one budget split between them?

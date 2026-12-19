@@ -105,7 +105,11 @@ after training finds its own transitions less often.
 
 Budgets are given in bytes and slot counts are derived, so a configuration is
 expressed the way the hardware is. Both ceilings are asserted at allocation and
-tested.
+tested. `StateVault.resize(l1_bytes, l2_bytes)` moves them between steps: a
+shrinking tier keeps its most useful states and demotes the rest a tier, and
+without a disk tier L2 refuses to shrink below what it holds. With a knowledge
+table on the same core, `plan_memory(..., vault_dim=...)` and `rebalance`
+size both from one budget (`docs/KNOWLEDGE.md`).
 
 **L1 — VRAM.** One preallocated contiguous `(slots, dim)` slab plus its key and
 metadata tensors; no per-step allocation and no fragmentation. `l1_dtype` is

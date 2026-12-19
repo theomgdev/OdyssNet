@@ -4,6 +4,24 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.5.0] — 2026-12-19
+
+### Added
+- **One memory budget for a knowledge table and a StateVault.** `plan_memory(rows, dim, ..., vault_dim=, vault_states=, vault_key_dim=, vault_share=0.25)` sizes both from the machine's free VRAM, RAM and disk; `plan.vault_budget()` is the vault's `TierBudget`. The vault gets room for its expected states first, up to `vault_share` of each tier while the table wants room, because its states are found by similarity and cannot be prefetched; without `vault_states` it gets the store's defaults within its share, since a slab is allocated whole.
+- **`rebalance(table, vault)`** keeps the L1 bytes both hold, and the L2 bytes, and re-splits each by reads per byte: table rows by lookup count, vault states by recall hits, deduplicated by uid across tiers. `vault_floor` (10%) stays with the vault for the states its commits write; `vault_weight` scales its hits; `apply=False` is a dry run.
+- **`KnowledgeTable.resize`, `StateVault.resize`, `TieredStateStore.resize`** move tier ceilings between steps without losing anything: table rows are written back and re-placed by count; a shrinking vault tier keeps its most useful states and demotes the rest a tier, and L2 without a disk tier refuses to drop states. `read_counts()` on both gives what `rebalance` ranks by.
+- **The two wrappers stack on one core:** `StatefulOdyssWrapper(KnowledgeOdyssWrapper(core, ...), vault)`. The vault wrapper proxies the knowledge entry points, so `OdyssNetTrainer` steps the table rows through it; `knowledge_of(model)` finds the knowledge wrapper through any wrapper.
+- **`Distiller` trains a table and a vault together:** `train(rebalance_every=N)` re-splits their budget and gathers the loader's prefetched batches again, and `evaluate` recalls from the vault without committing held-out text.
+- **`experiment_distill.py` memory arms:** `--table on|off`, `--vault on|off`, `--vault-states`, `--rebalance-every`, `--out` (an arm's own directory, with its own copy of the table, `--table-from`), and `--reserve-vram` / `--ram-fraction` per arm to push the table into RAM and disk. `train` prints the table's tier hit rates, the vault's footprint and peak VRAM. `--mode smoke` also trains the no-table and table + vault arms.
+
+### Changed
+- `plan_memory` without a root counts the table's in-RAM master copy against the pinned-RAM budget.
+- Neurogenesis walks through every wrapper to the core, and refuses to grow a core under a vault, whose states are as wide as the core.
+- GRPO on a model whose knowledge wrapper sits inside a vault wrapper raises: its reference copies the knowledge wrapper and shares its table.
+
+### Notes
+- Every example's output is unchanged. Tested on CPU only: the GPU comparison against the December 19 run is the next run (`research/README.md`).
+
 ## [4.4.2] — 2026-12-19
 
 ### Added
