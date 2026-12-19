@@ -98,3 +98,4 @@ Qwen/Qwen3.5-0.8B as teacher, an **18M-parameter** student, **4M tokens** of wik
 - Does the table keep its value when it outgrows VRAM and streams from RAM and disk on a GPU? That path is measured on CPU only.
 - How do quality and speed scale with core size (10M to 1B), corpus size and thinking steps?
 - Does merging tables from different corpora or students add knowledge without retraining the core?
+- With knowledge tables and StateVault attached together under one shared memory planner (planned, see [README.md](README.md#planned-one-storage-layer-for-tables-and-the-vault)), what does each add, and how should one budget split between them?

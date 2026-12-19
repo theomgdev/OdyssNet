@@ -98,3 +98,4 @@ Tipli sorulara tek geçişte cevap veren bir karar katmanı eğitim bağlamları
 - Tablo VRAM'i aşıp GPU'da RAM'den ve diskten aktığında değerini koruyor mu? Bu yol yalnızca CPU'da ölçüldü.
 - Kalite ve hız çekirdek boyutuyla (10M ile 1B arası), derlem boyutuyla ve düşünme adımlarıyla nasıl ölçekleniyor?
 - Farklı derlemlerden ya da öğrencilerden gelen tabloları birleştirmek, çekirdeği yeniden eğitmeden bilgi ekliyor mu?
+- Bilgi tabloları ve StateVault tek bir ortak bellek planlayıcısıyla birlikte bağlandığında (planlandı, bkz. [README_TR.md](README_TR.md#planlanan-tablolar-ve-kasa-için-tek-depolama-katmanı)), her biri ne katıyor ve tek bütçe aralarında nasıl bölünmeli?
