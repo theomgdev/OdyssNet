@@ -116,6 +116,8 @@ def test_sft_then_dpo_learn():
     assert s.history[-1]['nll'] < s.history[0]['nll']
     pairs = [([1, 2 + i % 5], [7 + i % 5, 0], [2 + i % 5, 0]) for i in range(20)]
     d = DPOTrainer(m, pairs, batch_size=10, eval_pairs=pairs[:5], log=None)
+    r = d.evaluate()
+    assert r['pref_acc'] == 0.5 and r['margin'] == 0   # policy == reference: all ties
     d.train(40, log_every=0)
     r = d.evaluate()
     assert r['pref_acc'] == 1.0 and r['margin'] > 0

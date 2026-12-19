@@ -186,7 +186,7 @@ class KnowledgeTable:
         values = values.detach().float().cpu().reshape(len(ids), self.dim)
         uniq, inv, n = torch.unique(ids, return_inverse=True, return_counts=True)
         sums = torch.zeros(len(uniq), self.dim).index_add_(0, inv, values)
-        old = self.read(uniq)
+        old = self.read(uniq).float().cpu()
         c = self.counts[uniq].unsqueeze(1)
         mean = (c * old + sums) / (c + n.unsqueeze(1))
         self.write(uniq, mean)
