@@ -9,6 +9,7 @@ This folder is the research record of OdyssNet: what the project is trying to bu
 | [README.md](README.md) | vision, mission and principles (this page) |
 | [FINDINGS.md](FINDINGS.md) | every finding to date, by theme, with its version and date |
 | [runs/2026-12-19-qwen3.5-distillation.md](runs/2026-12-19-qwen3.5-distillation.md) | the first GPU run with a real LLM teacher |
+| [runs/2026-12-19-memory-arms.md](runs/2026-12-19-memory-arms.md) | the same run with no table, a table + vault, and a table over VRAM, RAM and disk |
 | [runs/2026-12-19-samples.md](runs/2026-12-19-samples.md) | what that run's student writes, every stage side by side |
 
 ## Vision
@@ -47,19 +48,19 @@ The long-range hypothesis is in the main README: a model that thinks for more st
 | Knowledge tables and distillation | done; 79.5% recall of facts the student never saw (CPU probe) |
 | Alignment (SFT, DPO, GRPO) | done; preferences reach unseen prompts (CPU probe) |
 | First real LLM run | done on Dec 19, 2026: Qwen3.5-0.8B into an 18M-parameter core on 8 GB |
-| Tables streaming from RAM and disk on a GPU | written, measured on CPU only |
+| Tables streaming from RAM and disk on a GPU | measured: bit-identical, 1% slower, half the VRAM; cold disk not measured |
 | Larger cores, longer corpora, a table-off comparison at LLM scale | next |
-| One memory planner for knowledge tables and StateVault | built in 4.5.0 and tested on CPU; not yet measured on a GPU |
+| One memory planner for knowledge tables and StateVault | built in 4.5.0, measured on a GPU in 4.5.1: the vault added nothing in 2,000 steps |
 | P2P state sharing | later |
 
 See [FINDINGS.md](FINDINGS.md) for the numbers behind each line.
 
-## One storage layer for tables and the vault (built in 4.5.0, GPU run pending)
+## One storage layer for tables and the vault (built in 4.5.0, measured in 4.5.1)
 
 Knowledge tables and StateVault use the same three tiers (VRAM, pinned RAM, disk) but each has its own tier manager, and `plan_memory` sizes only the table. With both attached, the budget has to be split by hand.
 
-Built in 4.5.0 and tested on CPU; the GPU measurement is still to come:
+Built in 4.5.0 and measured on a GPU in 4.5.1:
 
 - **Keep the two addressing schemes.** A table row is found by a hash of the last few tokens, so it is known before the step and can be prefetched from disk; a vault state is found by similarity to the core's current state, which finds "a moment like this one" that no token hash can. One is an encyclopedia, the other a memory, and both are needed.
 - **Share the storage.** `plan_memory(..., vault_dim=...)` hands out VRAM, pinned RAM and disk to both from one budget, and `rebalance(table, vault)` re-splits the bytes both hold by reads per byte, so hot table rows and hot vault states compete inside one budget instead of in two fixed ones.
-- **Measure it.** `experiment_distill.py` runs the arms on one teacher pass: table only, `--table off`, `--vault on` with `--rebalance-every`, and a table pushed into RAM and disk with `--reserve-vram` / `--ram-fraction`. On the CPU smoke run all three arms train; the GPU comparison against the December 19 run has not been run yet.
+- **Measure it.** `experiment_distill.py` runs the arms on one teacher pass: table only, `--table off`, `--vault on` with `--rebalance-every`, and a table pushed into RAM and disk with `--reserve-vram` / `--ram-fraction`. On the GPU the table takes held-out KL from 2.69 to 1.85, a tiered table trains bit for bit like one in VRAM, and a vault beside it added nothing in 2,000 steps ([the run](runs/2026-12-19-memory-arms.md)).
