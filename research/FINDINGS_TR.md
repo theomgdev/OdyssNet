@@ -92,6 +92,8 @@ Tipli sorulara tek geçişte cevap veren bir karar katmanı eğitim bağlamları
 
 **Gösterdiği:** durumlu LLM hattının tamamı 8 GB'lık bir tüketici kartında baştan sona çalışıyor ve öğretmeninden 44 kat küçük bir çekirdek, küçük bir derlemden öğretmenin dağılımını yakından takip ediyor. Bu boyutta ürettiği metin akıcı ama anlamı zayıf.
 
+**Örneklerin gösterdiği** ([runs/2026-12-19-samples_TR.md](runs/2026-12-19-samples_TR.md), sabit tohumlar, 13 prompt): damıtma derlemin üslubunu öğreniyor, SFT onu olgular olmadan bir asistanın üslubuna taşıyor; DPO'nun 500 adımı metni pek değiştirmiyor. Ödülü öğretmenin log-olasılığı olan GRPO, öğretmenin tahmin edilebilir bulduğu rakam dizileri ve tekrarlarla hakemi kısmen kandırıyor; bu yüzden bir tekrar cezasına ve daha büyük bir `--beta`'ya ihtiyaç duyuyor. İngilizce wikisent2'den kurulan öğrenci sözlüğünde Türkçe yok, sohbet düzeninin bittiği `assistant` kelimesi bile yok.
+
 ## Açık sorular
 
 - Gerçek metinde öğretmenin bilgisinin ne kadarını tablo, ne kadarını çekirdek taşıyor? Aynı LLM koşusunun tablosuz hali bunları ayırır.
