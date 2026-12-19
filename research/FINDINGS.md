@@ -100,12 +100,22 @@ Qwen/Qwen3.5-0.8B as teacher, an **18M-parameter** student, **4M tokens** of wik
 - `rebalance(table, vault)` keeps the bytes both hold and re-splits them by reads per byte (table lookup counts against vault recall hits), with a floor kept for the vault's new writes. Both sides resize without losing rows or states (tested).
 - The two wrappers stack on one core (`StatefulOdyssWrapper(KnowledgeOdyssWrapper(core, ...), vault)`): the trainer steps the table rows through both, and held-out evaluation recalls from the vault without committing to it.
 - On the CPU smoke run (a tiny random Qwen3.5 teacher, 60 steps) the arms gave held-out KL 0.31 with the table, 0.92 without it and 0.24 with table and vault. That run only checks the wiring; it is far too small to say what either memory adds.
-- **Not yet measured on a GPU.** The arms against the December 19 run (table only, no table, table + vault, a table pushed into RAM and disk) are the next run.
+- **On the GPU** (4.5.1, Dec 19, 2026), the same 2,000-step distillation as the first LLM run, each arm from the harvested table. Full account: [runs/2026-12-19-memory-arms.md](runs/2026-12-19-memory-arms.md).
+
+| arm | held-out KL | ppl | top-1 | tokens/s | peak VRAM |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Dec 19 run (table in L1) | 1.854 | 52.9 | 0.488 | 12,403 | |
+| table in L1 | 1.854 | 52.9 | 0.488 | 12,678 | 3.00 GiB |
+| no table | **2.687** | 111.6 | 0.412 | 16,147 | 0.96 GiB |
+| table + vault, rebalance every 250 | 1.855 (1.844 on 4.5.0) | 53.3 | 0.486 | 11,893 | 3.07 GiB (4.24 on 4.5.0) |
+| table 25% VRAM, 26% RAM, 49% disk | 1.854 | 52.9 | 0.488 | 12,563 | **1.49 GiB** |
+
+**What it shows:** the table is most of the result (KL 2.69 without it, 1.85 with it). A table spread over VRAM, RAM and disk trains bit for bit like one in VRAM, at 1% lower throughput and half the peak VRAM; its disk file was served from the page cache, so a cold disk is not measured. A vault beside the table added nothing measurable in 2,000 steps and cost 6% of the throughput, and rebalance gave it about twelve times the bytes its 10,700 states use. The run found `resize` holding two copies of the table's L1, which put the vault arm's peak VRAM at 4.24 GiB; 4.5.1 fixes it.
 
 ## Open questions
 
-- How much of the teacher's knowledge does the table carry on real text, against what the core learns? The same LLM run without a table would separate them.
-- Does the table keep its value when it outgrows VRAM and streams from RAM and disk on a GPU? That path is measured on CPU only.
+- The table lowers held-out KL from 2.69 to 1.85 on real text. Is that the teacher's knowledge or its n-gram statistics?
+- Does a table streamed from a cold disk, or one larger than RAM, keep its throughput? Streaming from RAM and a page-cached file costs 1% on a GPU.
 - How do quality and speed scale with core size (10M to 1B), corpus size and thinking steps?
 - Does merging tables from different corpora or students add knowledge without retraining the core?
-- With knowledge tables and StateVault attached together under one shared memory planner (built in 4.5.0, see [README.md](README.md)), what does each add, and how should one budget split between them?
+- A vault beside the table added nothing in 2,000 steps of distillation. Does it over longer runs, or on text whose earlier context recurs? And should its floor in the shared budget follow what it holds rather than a share of each tier?

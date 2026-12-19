@@ -39,6 +39,7 @@ _NP = {torch.float32: np.float32, torch.float16: np.float16,
        torch.bfloat16: np.uint16}
 _NAMES = {torch.float32: 'float32', torch.float16: 'float16',
           torch.bfloat16: 'bfloat16'}
+_CHUNK = 1 << 18    # rows per host staging copy when a tier is placed or written back
 
 
 def _empty_host(shape, dtype, pin):
@@ -164,10 +165,16 @@ class KnowledgeTable:
             order = torch.zeros(0, dtype=torch.long)
         self._l1_ids = order[:self.l1_rows].sort().values
         self._l2_ids = order[self.l1_rows:take].sort().values
-        self._l1 = self._l3.index_select(0, self._l1_ids).to(self.device)
-        pin = self._cuda
-        self._l2 = _empty_host((len(self._l2_ids), self.width), self.dtype, pin)
-        self._l2.copy_(self._l3.index_select(0, self._l2_ids))
+        # The old tiers are written back, so they go before the new ones are
+        # allocated, and rows move in chunks: a resize then needs one L1 of
+        # VRAM and one chunk of host staging, not two copies of each tier.
+        self._l1 = self._l2 = None
+        self._l1 = torch.empty(len(self._l1_ids), self.width, dtype=self.dtype,
+                               device=self.device)
+        self._l2 = _empty_host((len(self._l2_ids), self.width), self.dtype, self._cuda)
+        for ids, tier in ((self._l1_ids, self._l1), (self._l2_ids, self._l2)):
+            for s in range(0, len(ids), _CHUNK):
+                tier[s:s + _CHUNK].copy_(self._l3.index_select(0, ids[s:s + _CHUNK]))
         self._recent.clear()
 
     def write(self, ids, values):
@@ -218,10 +225,9 @@ class KnowledgeTable:
         return self.values(batch, self.assemble(batch))[:, 0]
 
     def _write_resident(self):
-        if len(self._l1_ids):
-            self._l3.index_copy_(0, self._l1_ids, self._l1.cpu())
-        if len(self._l2_ids):
-            self._l3.index_copy_(0, self._l2_ids, self._l2)
+        for ids, tier in ((self._l1_ids, self._l1), (self._l2_ids, self._l2)):
+            for s in range(0, len(ids), _CHUNK):
+                self._l3.index_copy_(0, ids[s:s + _CHUNK], tier[s:s + _CHUNK].cpu())
 
     # -- lookup ------------------------------------------------------------- #
 
@@ -463,7 +469,7 @@ class KnowledgeTable:
         self.place()
 
     def stats(self):
-        n = self.lookups.clamp_min(1).sum().item()
+        n = max(1, self.lookups.sum().item())
         l1, l2, l3 = self.lookups.tolist()
         return {'l1_rows': self.l1_rows, 'l2_rows': self.l2_rows,
                 'l3_rows': self.rows - self.l1_rows - self.l2_rows,

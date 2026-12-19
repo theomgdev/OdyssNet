@@ -271,6 +271,29 @@ def test_cuda_accumulate_matches_cpu():
     assert torch.allclose(a.read(torch.arange(100)).cpu(), b.read(torch.arange(100)), atol=1e-5)
 
 
+@CUDA
+def test_cuda_resize_needs_one_l1_and_keeps_rows():
+    rows = 1 << 16
+    init = torch.randn(rows, DIM, generator=torch.Generator().manual_seed(2))
+    t = table(rows=rows, l1_bytes=rows * (DIM + 1) * 4, device='cuda')
+    t.write(torch.arange(rows), init)
+    l1 = t.l1_rows * t.row_bytes
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    t.resize(l1_bytes=l1 - 1000 * t.row_bytes, l2_bytes=1000 * t.row_bytes)
+    torch.cuda.synchronize()
+    assert torch.cuda.max_memory_allocated() - base < l1 // 2
+    assert torch.equal(t.read(torch.arange(rows)).cpu(), init)
+
+
+def test_hit_rates_of_a_table_held_in_l1_are_one():
+    t = table(rows=100, l1_bytes=100 * (DIM + 1) * 4)
+    t.resolve(t.prefetch(torch.randint(0, 100, (4, 8, 2))))
+    s = t.stats()
+    assert (s['hit_l1'], s['hit_l2'], s['hit_l3']) == (1.0, 0.0, 0.0)
+
+
 def test_expand_grows_the_core_inside_a_wrapper():
     model = KnowledgeOdyssWrapper(core(), table(rows=256), ContextHasher(256))
     trainer = OdyssNetTrainer(model, loss_fn=lambda p, y: nn.functional.cross_entropy(

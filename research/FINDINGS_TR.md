@@ -100,12 +100,22 @@ Tipli sorulara tek geçişte cevap veren bir karar katmanı eğitim bağlamları
 - `rebalance(table, vault)` ikisinin tuttuğu baytları koruyup bayt başına okumaya göre yeniden bölüyor (tablonun arama sayıları ile kasanın hatırlama isabetleri); kasanın yeni yazımları için bir taban ayrılıyor. İki taraf da satır ya da durum kaybetmeden yeniden boyutlanıyor (test edildi).
 - İki sarmalayıcı tek bir çekirdekte üst üste çalışıyor (`StatefulOdyssWrapper(KnowledgeOdyssWrapper(core, ...), vault)`): eğitici tablo satırlarını ikisinin içinden adımlıyor, dışarıda tutulan değerlendirme de kasadan hatırlıyor ama ona yazmıyor.
 - CPU smoke koşusunda (küçük, rastgele bir Qwen3.5 öğretmen, 60 adım) kollar dışarıda tutulan KL'de tabloyla 0.31, tablosuz 0.92, tablo ve kasayla 0.24 verdi. Bu koşu yalnızca bağlantıları sınıyor; iki belleğin ne kattığını söylemek için çok küçük.
-- **GPU'da henüz ölçülmedi.** 19 Aralık koşusuna karşı kollar (yalnızca tablo, tablosuz, tablo + kasa, RAM'e ve diske itilmiş tablo) sıradaki koşu.
+- **GPU'da** (4.5.1, 19 Aralık 2026), ilk LLM koşusuyla aynı 2.000 adımlık damıtma, her kol hasat edilmiş tablodan. Tüm anlatım: [runs/2026-12-19-memory-arms_TR.md](runs/2026-12-19-memory-arms_TR.md).
+
+| kol | dışarıda tutulan KL | ppl | top-1 | token/s | zirve VRAM |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 19 Aralık koşusu (tablo L1'de) | 1.854 | 52.9 | 0.488 | 12.403 | |
+| tablo L1'de | 1.854 | 52.9 | 0.488 | 12.678 | 3.00 GiB |
+| tablosuz | **2.687** | 111.6 | 0.412 | 16.147 | 0.96 GiB |
+| tablo + kasa, her 250 adımda yeniden dengeleme | 1.855 (4.5.0'da 1.844) | 53.3 | 0.486 | 11.893 | 3.07 GiB (4.5.0'da 4.24) |
+| tablonun %25'i VRAM, %26'sı RAM, %49'u disk | 1.854 | 52.9 | 0.488 | 12.563 | **1.49 GiB** |
+
+**Gösterdiği:** sonucun çoğu tablodan geliyor (tablosuz KL 2.69, tabloyla 1.85). VRAM, RAM ve diske yayılmış bir tablo, VRAM'deki tabloyla bit bit aynı eğitiliyor; hız %1 düşük, zirve VRAM yarı yarıya. Disk dosyası sayfa önbelleğinden okundu, yani soğuk disk ölçülmedi. Tablonun yanındaki kasa 2.000 adımda ölçülebilir bir şey katmadı ve hızın %6'sına mal oldu; yeniden dengeleme ona 10.700 durumunun kullandığının yaklaşık on iki katı bayt verdi. Koşu, `resize`'ın tablonun L1'inden iki kopya tuttuğunu buldu; bu, kasa kolunun zirve VRAM'ini 4.24 GiB'a çıkardı. 4.5.1 bunu düzeltiyor.
 
 ## Açık sorular
 
-- Gerçek metinde öğretmenin bilgisinin ne kadarını tablo, ne kadarını çekirdek taşıyor? Aynı LLM koşusunun tablosuz hali bunları ayırır.
-- Tablo VRAM'i aşıp GPU'da RAM'den ve diskten aktığında değerini koruyor mu? Bu yol yalnızca CPU'da ölçüldü.
+- Tablo gerçek metinde dışarıda tutulan KL'yi 2.69'dan 1.85'e indiriyor. Bu öğretmenin bilgisi mi, yoksa n-gram istatistikleri mi?
+- Soğuk diskten akan ya da RAM'den büyük bir tablo hızını koruyor mu? RAM'den ve sayfa önbelleğindeki bir dosyadan akmak GPU'da %1'e mal oluyor.
 - Kalite ve hız çekirdek boyutuyla (10M ile 1B arası), derlem boyutuyla ve düşünme adımlarıyla nasıl ölçekleniyor?
 - Farklı derlemlerden ya da öğrencilerden gelen tabloları birleştirmek, çekirdeği yeniden eğitmeden bilgi ekliyor mu?
-- Bilgi tabloları ve StateVault tek bir ortak bellek planlayıcısıyla birlikte bağlandığında (4.5.0 ile kuruldu, bkz. [README_TR.md](README_TR.md)), her biri ne katıyor ve tek bütçe aralarında nasıl bölünmeli?
+- Tablonun yanındaki kasa 2.000 adımlık damıtmada bir şey katmadı. Daha uzun koşularda ya da önceki bağlamın tekrar ettiği metinde katıyor mu? Ortak bütçedeki tabanı her katmanın bir payı yerine tuttuğu şeye göre mi belirlenmeli?
