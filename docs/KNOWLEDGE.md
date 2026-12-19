@@ -189,18 +189,28 @@ teacher whose template tokens never occur in the distillation corpus maps them
 to the student's UNK, so on a wiki corpus it trains like the plain `role:
 text` format (NLL 4.64 against 4.66).
 
+The same distillation with the memory arms (`--table`, `--vault`,
+`--reserve-vram` / `--ram-fraction`), each from the same harvested table:
+
+| arm | held-out KL / ppl / top-1 | tokens/s | peak VRAM |
+|---|---|---|---|
+| table in L1 | 1.854 / 52.9 / 0.488 | 12,678 | 3.00 GiB |
+| no table | 2.687 / 111.6 / 0.412 | 16,147 | 0.96 GiB |
+| table + vault, rebalance every 250 steps | 1.855 / 53.3 / 0.486 | 11,893 | 3.07 GiB |
+| table 25% L1, 26% L2, 49% L3 | 1.854 / 52.9 / 0.488 | 12,563 | 1.49 GiB |
+
+The tiered table trains bit-identically to the table in L1; 84% of lookups hit
+L1 and 0.001% reach L3. The L3 file was served from the OS page cache on a
+machine with 40 GB of free RAM, so a cold disk is not measured.
+
 ## Not claimed
 
 - The probe's facts are exactly addressable by a two-token context. Real text
-  spreads knowledge over longer and fuzzier contexts. The first LLM run shows
-  that a small core follows the teacher's distribution with a table; how much
-  of the teacher's *knowledge* the table carries on real text, rather than the
-  core, takes the same run without the table to separate.
-- In the GPU run the whole table fit in L1. The paths that stream rows from
-  RAM and disk on a GPU (side-stream copies, pinned staging, write-back events)
-  and `plan_memory` sizing L2 and L3 on a real card are exercised on CPU only.
-- The shared budget with a vault and `rebalance` are tested on CPU only. Whether
-  a vault beside the table helps a distilled student, and what the split
-  settles to, is not yet measured on a GPU.
+  spreads knowledge over longer and fuzzier contexts. On the LLM run the table
+  lowers held-out KL from 2.69 to 1.85; whether that is the teacher's
+  knowledge or its n-gram statistics is not separated.
+- A vault beside the table did not change held-out KL on a 2,000-step run
+  (two runs: 1.844 and 1.855 against 1.854). Longer runs and tasks that recall
+  earlier context are not measured.
 - Hash collisions share a row; more rows or more heads dilute them, and no
   collision handling beyond that exists.

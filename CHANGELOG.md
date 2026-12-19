@@ -4,6 +4,14 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.5.1] — 2026-12-19
+
+The 4.5.0 memory arms on the GPU against the December 19 distillation (`research/runs/2026-12-19-memory-arms.md`).
+
+### Fixed
+- **`KnowledgeTable.place` held two copies of each tier.** The new L1 was allocated while the old one was alive and both tiers were staged whole through host memory, so every `resize` (each `rebalance`) peaked at twice the table's L1 in VRAM and two L1-sized copies in RAM. With an 8M-row table and a vault, peak VRAM was 4.24 GiB against 3.00 GiB for the table alone; it is now 3.07 GiB. The old tiers are dropped first and rows move in chunks of 262,144.
+- **`KnowledgeTable.stats` hit rates did not sum to one:** each tier's count was clamped to 1 before summing, so a table held in L1 reported `hit_l1` 0.9999998.
+
 ## [4.5.0] — 2026-12-19
 
 ### Added
