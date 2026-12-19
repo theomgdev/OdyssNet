@@ -114,6 +114,7 @@ def memory_plan(cfg, root, device, vault=False, vault_states=None):
     """One budget for the table and, with `vault`, the StateVault beside it."""
     return plan_memory(size(cfg['rows']), cfg['dim'], device, root,
                        reserve_vram=cfg.get('reserve_vram', 0),
+                       ram_fraction=cfg.get('ram_fraction') or 0.5,
                        vault_dim=cfg['neurons'] if vault else None,
                        vault_states=vault_states)
 
@@ -160,6 +161,11 @@ def open_run(run, device, table_mode='r', weights=None, args=None):
     """
     with open(os.path.join(run, 'config.json')) as f:
         cfg = json.load(f)
+    if args is not None:
+        # Memory placement is this machine's, not the run's: an arm may move it.
+        if getattr(args, 'reserve_vram', None):
+            cfg['reserve_vram'] = size(args.reserve_vram)
+        cfg['ram_fraction'] = getattr(args, 'ram_fraction', None)
     use_table = bool(cfg['dim']) and getattr(args, 'table', 'on') != 'off'
     use_vault = getattr(args, 'vault', 'off') == 'on'
     out = out_dir(args) if args is not None else run
@@ -204,6 +210,7 @@ def open_run(run, device, table_mode='r', weights=None, args=None):
 def mode_plan(args):
     cfg = {**DEFAULTS, **{k: v for k, v in vars(args).items() if v is not None}}
     cfg['reserve_vram'] = size(args.reserve_vram or 0)
+    cfg['ram_fraction'] = args.ram_fraction
     print(memory_plan(cfg, args.run or '.', args.device, vault=args.vault == 'on',
                       vault_states=args.vault_states))
 
@@ -250,8 +257,12 @@ def mode_train(args):
     d.train(steps=args.steps, seconds=args.minutes * 60 if args.minutes else None,
             eval_every=args.eval_every, checkpoint=out_dir(args), log_every=args.log_every,
             rebalance_every=args.rebalance_every)
+    if d.knowledge:
+        print(f"table: {d.kw.table.stats()}")
     if d.vault is not None:
         print(f"vault: {d.vault.store.distinct:,} states, {d.vault.store.footprint()}")
+    if torch.cuda.is_available() and 'cuda' in str(args.device):
+        print(f"peak VRAM: {torch.cuda.max_memory_allocated() / (1 << 30):.2f} GiB")
     print(json.dumps(d.evaluate(max_chunks=args.eval_chunks), indent=1))
 
 
@@ -547,6 +558,8 @@ def parse_args():
         g.add_argument('--' + key.replace('_', '-'), type=kind, default=None,
                        help=f'default {val}')
     g.add_argument('--reserve-vram', default=None, help='bytes kept free of L1, e.g. 6G')
+    g.add_argument('--ram-fraction', type=float, default=None,
+                   help='share of available RAM pinned for L2 (default 0.5)')
     g = p.add_argument_group('memory arms (train, eval, gen, align)')
     g.add_argument('--table', choices=('on', 'off'), default='on',
                    help='read the knowledge table (off: the same student without it)')
