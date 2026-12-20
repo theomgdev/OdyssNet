@@ -2,6 +2,8 @@ const $ = (s) => document.querySelector(s)
 const tr = new URLSearchParams(location.search).get('lang') === 'tr'
 if (tr) {
   document.documentElement.lang = 'tr'
+  for (const link of document.querySelectorAll('[data-tr-path]'))
+    link.pathname = link.dataset.trPath
   document.title = 'OdyssNet — Gizli katman zamandır'
   for (const el of document.querySelectorAll('[data-tr]')) el.textContent = el.dataset.tr
   for (const el of document.querySelectorAll('a[href*="/wiki"]'))
