@@ -13,7 +13,7 @@ let targetX = 0,
   targetY = 0,
   dx = 0,
   dy = 0
-const colors = ['#ffa462', '#ff7857', '#ff6998', '#be71ff', '#846eff', '#667dfd']
+const colors = ['#ff5318', '#ff711d', '#ff9b55', '#f9caa0', '#f8e9d6', '#f8f7f2']
 const base = document.createElement('canvas')
 const ink = base.getContext('2d')
 

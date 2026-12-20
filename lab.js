@@ -41,12 +41,33 @@ export async function start(tr) {
     fresh = true,
     sample = 0
   pad.ariaLabel = tr ? 'Rakam çiz' : 'Draw a digit'
-  pen.strokeStyle = '#ffb18e'
+  pen.strokeStyle = '#191916'
   pen.lineWidth = 25
   pen.lineCap = pen.lineJoin = 'round'
   for (let i = 0; i < 10; i++)
     bars.insertAdjacentHTML('beforeend', '<div>' + i + '<b><i></i></b><span>—</span></div>')
+  let timer
+  const replay = $('#replay')
+  function stop() {
+    clearInterval(timer)
+    timer = undefined
+    replay.querySelector('use').setAttribute('href','#play')
+    replay.querySelector('span').textContent = tr ? 'Oynat' : 'Replay'
+  }
+  replay.onclick = () => {
+    if (timer) return stop()
+    step.value = 1
+    show()
+    replay.querySelector('use').setAttribute('href','#pause')
+    replay.querySelector('span').textContent = tr ? 'Duraklat' : 'Pause'
+    timer = setInterval(() => {
+      step.stepUp()
+      show()
+      if (step.value === '10') stop()
+    }, 460)
+  }
   function show() {
+    replay.disabled = step.disabled = !history.length
     $('output').value = step.value
     const frame = history[step.value - 1]
     const scores = frame?.scores
@@ -56,7 +77,7 @@ export async function start(tr) {
     if (frame)
       for (let i = 0; i < 784; i++) {
         const v = frame.state[i]
-        map.fillStyle = v < 0 ? '#9885ff' : '#ffa47b'
+        map.fillStyle = v < 0 ? '#fffaf0' : '#ff601c'
         map.globalAlpha = Math.min(1, 0.08 + Math.abs(v) * 0.65)
         map.fillRect((i % 28) * 10, Math.floor(i / 28) * 10, 9, 9)
       }
@@ -65,7 +86,8 @@ export async function start(tr) {
       const val = scores ? (scores[i] / scale) * 50 : 0
       bar.style.width = Math.abs(val) + '%'
       bar.style.marginLeft = 50 + Math.min(0, val) + '%'
-      bar.style.backgroundColor = i === best ? '#ffa47b' : ''
+      bar.style.backgroundColor = i === best ? '#ff601c' : ''
+      row.classList.toggle('best', i === best)
       row.lastChild.textContent = scores ? scores[i].toFixed(2) : '—'
     })
     if (weights)
@@ -109,6 +131,7 @@ export async function start(tr) {
     show()
   }
   function clear() {
+    stop()
     pen.clearRect(0, 0, 280, 280)
     history = []
     fresh = false
@@ -134,6 +157,7 @@ export async function start(tr) {
   }
   pad.onpointerdown = (e) => {
     if (!e.isPrimary) return
+    stop()
     if (fresh) clear()
     drawing = true
     pad.setPointerCapture(e.pointerId)
@@ -149,7 +173,7 @@ export async function start(tr) {
   }
   $('#clear').onclick = clear
   $('#sample').onclick = example
-  step.oninput = show
+  step.oninput = () => { stop(); show() }
   example()
   answer.textContent = tr ? 'Model yükleniyor…' : 'Loading model…'
   try {

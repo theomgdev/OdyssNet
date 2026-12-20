@@ -4,7 +4,7 @@ if (tr) {
   document.documentElement.lang = 'tr'
   for (const link of document.querySelectorAll('[data-tr-path]'))
     link.pathname = link.dataset.trPath
-  document.title = 'OdyssNet — Gizli katman zamandır'
+  document.title = 'OdyssNet · On adımda rakam tanıma | Cahit Karahan'
   for (const el of document.querySelectorAll('[data-tr]')) el.textContent = el.dataset.tr
   for (const el of document.querySelectorAll('a[href*="/wiki"]'))
     el.href += el.href.endsWith('/wiki') ? '/TR' : '-TR'
@@ -43,44 +43,9 @@ $('#copy').onclick = async (e) => {
   }
   setTimeout(() => (b.textContent = tr ? 'Kopyala' : 'Copy'), 2200)
 }
-const points = [
-  [65, 74],
-  [65, 120],
-  [65, 166],
-  [415, 98],
-  [415, 142],
-]
-for (let i = 0; i < 10; i++) {
-  const a = (i * Math.PI) / 5
-  points.push([240 + 96 * Math.cos(a), 120 + 96 * Math.sin(a)])
-}
-let edges = '',
-  nodes = ''
-points.forEach(([x, y], i) => {
-  points.slice(5).forEach(([a, b], j) => {
-    if (i < 5 || j + 5 > i) edges += '<path d="M' + x + ' ' + y + 'L' + a + ' ' + b + '"/>'
-  })
-  nodes +=
-    '<circle cx="' +
-    x +
-    '" cy="' +
-    y +
-    '" r="6" fill="' +
-    (i < 3 ? '#ff9d7c' : i < 5 ? '#9891fa' : '#ebb2de') +
-    '"/>'
-})
-$('.matrix').innerHTML =
-  '<svg viewBox="0 0 480 260"><g stroke="#e999cc" stroke-width=".85" opacity=".36">' +
-  edges +
-  '</g>' +
-  nodes +
-  '</svg>'
-import('./field.js')
-new IntersectionObserver(
-  ([entry], observer) => {
-    if (!entry.isIntersecting) return
-    observer.disconnect()
-    import('./lab.js').then((module) => module.start(tr))
-  },
-  { rootMargin: '450px' },
-).observe($('#playground'))
+import('./lab.js?v=2').then(module => module.start(tr))
+new IntersectionObserver(([entry], observer) => {
+  if (!entry.isIntersecting) return
+  observer.disconnect()
+  import('./field.js?v=2')
+}).observe($('#field'))

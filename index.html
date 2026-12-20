@@ -3,17 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>OdyssNet — Time is the hidden layer</title>
+<title>OdyssNet · Draw a digit in ten steps | Cahit Karahan</title>
 <meta name="description" content="Explore temporal depth in PyTorch. Draw a digit, follow ten recurrent steps in your browser, and reproduce OdyssNet experiments from XOR to language models.">
-<meta name="theme-color" content="#09090e">
+<meta name="theme-color" content="#f8f7f2">
 <link rel="icon" href="mark.svg">
 <link rel="canonical" href="https://theomgdev.github.io/OdyssNet/">
 <meta property="og:image" content="https://theomgdev.github.io/OdyssNet/assets/preview.png">
-<meta property="og:title" content="OdyssNet — Time is the hidden layer">
-<meta property="og:description" content="A PyTorch research library for temporal depth. Draw a digit and watch a recurrent network think.">
+<meta property="og:title" content="OdyssNet · Draw a digit in ten steps | Cahit Karahan">
+<meta property="og:description" content="Draw a digit, step through a recurrent network and compare the experiments. A PyTorch lab by Cahit Karahan.">
 <meta name="twitter:card" content="summary_large_image">
-<link rel="stylesheet" href="style.css">
-<script type="module" src="site.js"></script>
+<link rel="stylesheet" href="style.css?v=2">
+<script type="module" src="site.js?v=2"></script>
 </head>
 <body id="top">
 <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -24,87 +24,75 @@
 <header><div class="wrap">
 <a class="brand" href="#top"><img src="mark.svg" alt="" width="38" height="38">OdyssNet</a>
 <nav id="nav">
+<a href="#playground" data-tr="Deney">Draw</a>
 <a href="#architecture" data-tr="Mimari">Architecture</a>
-<a href="#playground" data-tr="Deney alanı">Playground</a>
 <a href="#research" data-tr="Araştırma">Research</a>
+<a class="mobile-install" href="#start" data-tr="Kurulum">Install</a>
 <a href="https://github.com/theomgdev/OdyssNet/wiki">Wiki <svg class="out"><use href="#arrow"/></svg></a>
 </nav>
-<div class="actions">
+<div class="actions"><a class="run" href="#start" data-tr="Kurulum">Install</a>
 <a id="lang" href="?lang=tr" hreflang="tr" aria-label="Türkçe"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 12h18"/></svg><span>TR</span></a>
 <a class="github" href="https://github.com/theomgdev/OdyssNet" aria-label="GitHub"><svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M12 .6a11.7 11.7 0 0 0-3.7 22.8c.6.1.8-.3.8-.6v-2.3c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.8-1.3-1.8-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.7-1.6-2.6-.3-5.4-1.3-5.4-5.8 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.1 0 0 1-.3 3.3 1.2a11 11 0 0 1 6 0C17.4 4.8 18.4 5 18.4 5c.7 1.6.2 2.8.1 3.1.8.8 1.3 1.9 1.3 3.2 0 4.5-2.8 5.5-5.4 5.8.4.4.8 1.1.8 2.2v3.4c0 .4.2.7.8.6A11.7 11.7 0 0 0 12 .6Z"/></svg><span>GitHub</span></a>
 <button id="menu" aria-controls="nav" aria-expanded="false" aria-label="Menu"><svg viewBox="0 0 24 24"><path d="M3 7h18M3 17h18"/></svg></button>
 </div>
 </div></header>
 <main>
-<div class="hero">
-<div class="wrap">
+<section class="wrap experiment" id="playground">
 <div class="intro">
-<a class="version mono" href="https://github.com/theomgdev/OdyssNet/blob/main/CHANGELOG.md"><i></i> OdyssNet v4.5.1 <svg><use href="#arrow"/></svg></a>
-<h1><span data-tr="Gizli katman">Time is the</span><br><em data-tr="zamandır.">hidden layer.</em></h1>
-<p data-tr="OdyssNet, tek bir ağırlık matrisini zaman içinde tekrar kullanarak derinlik kazanan sinir ağları için bir PyTorch kütüphanesi.">OdyssNet is a PyTorch library for neural networks that build depth by reusing one weight matrix over time.</p>
-<div class="buttons"><a class="btn primary" href="#start"><span data-tr="Başla">Get started</span><svg><use href="#arrow"/></svg></a>
-<a class="btn" href="#playground"><svg><use href="#play"/></svg><span data-tr="Demoyu dene">Try the demo</span></a></div>
+<div class="mono by"><a href="https://theomgdev.github.io/" data-tr-path="/tr/">Cahit Karahan</a> / PyTorch</div>
+<h1><span data-tr="Bir rakam çiz">Draw a digit</span><em>.</em></h1>
+<p data-tr="OdyssNet, PyTorch ile geliştirdiğim bir sinir ağı kütüphanesi. Kareye bir rakam çiz, ağın on adımda nasıl karar verdiğini izle.">OdyssNet is my PyTorch library for recurrent networks. Sketch a digit in the square and watch the same network take ten steps to decide.</p>
+<div class="try"><a class="link" href="#architecture" data-tr="Nasıl çalışıyor? ↓">How it works ↓</a><a class="link" href="https://github.com/theomgdev/OdyssNet/wiki/Playground" data-tr="Eğitim kodu ↗">Training code ↗</a></div>
 </div>
-<div class="scene">
-<canvas id="field" aria-hidden="true"></canvas>
-<div class="caption mono"><button id="motion" aria-label="Pause"><svg><use href="#pause"/></svg></button><span data-tr="Zamansal çekirdek">Temporal core</span></div>
+<div class="instrument">
+<div class="lab">
+<div class="panel"><h4 class="mono" data-tr="Girdi">Input</h4>
+<canvas id="pad" width="280" height="280" aria-label="Draw"></canvas>
+<div class="controls"><button id="clear" data-tr="Temizle">Clear</button><button id="sample" data-tr="Başka örnek">Next sample</button></div></div>
+<div class="panel"><h4 class="mono" data-tr="Nöron etkinliği">Neuron activity</h4>
+<canvas id="map" width="280" height="280" aria-hidden="true"></canvas>
+<div id="answer" role="status" aria-live="polite"></div></div>
+<div class="scores"><h4 class="mono" data-tr="Çıkış skorları">Output scores</h4><div id="scores"></div>
 </div>
 </div>
+
+<div class="replay"><button id="replay"><svg><use href="#play"/></svg><span data-tr="Oynat">Replay</span></button>
+<label for="step" data-tr="Adım">Step</label><input id="step" type="range" min="1" max="10" value="10"><output for="step">10</output><span>/ 10</span></div>
 </div>
-<div class="stats wrap">
-<a href="#architecture"><strong>0</strong><span data-tr="Gizli katman">Hidden layers</span></a>
-<a href="#digits"><strong data-tr="%98,71">98.71%</strong><span data-tr="MNIST doğruluğu">MNIST accuracy</span></a>
-<a href="#digits"><strong>634</strong><span data-tr="%89,89 için parametre">Parameters at 89.89%</span></a>
-<a href="#memory"><strong>8 GB</strong><span data-tr="Damıtma deneyindeki GPU">GPU for LLM distillation</span></a>
-</div>
+<noscript>Enable JavaScript for the interactive model. The architecture, measurements and installation steps are below.</noscript>
+<div class="legend"><span data-tr="Çizimin cihazında kalır.">Your drawing stays on this device.</span>
+<span data-tr="Turuncu pozitif, beyaz negatif nöron değerlerini gösterir. Skorlar olasılık değildir.">Orange marks positive states, white marks negative ones. Scores are raw values, not probabilities.</span></div>
+</section>
 <section class="wrap" id="architecture">
 <div class="eyebrow mono" data-tr="01 / Mimari">01 / Architecture</div>
-<h2 data-tr="Tek matris. On adım.">One matrix. Ten steps.</h2>
-<div class="split">
-<div class="diagram">
-<div class="matrix" aria-hidden="true"></div>
-<div><b data-tr="Girdi">Input</b><span>784</span></div>
-<div><b data-tr="Çekirdek">Core</b><span>794 × 794</span></div>
-<div><b data-tr="Çıktı">Readout</b><span>10</span></div>
-</div>
-<div class="prose">
-<h3 data-tr="Bir piksel ilk adımdan sonra ne yapar?">What does a pixel do after step one?</h3>
+<h2 data-tr="İlk adımdan sonra bir piksele ne olur?">What happens to a pixel after step one?</h2>
+<div class="split"><div class="scene">
+<canvas id="field" aria-hidden="true"></canvas>
+<div class="caption mono"><button id="motion" aria-label="Pause"><svg><use href="#pause"/></svg></button><span data-tr="Çizim · Yineleme">Illustration · Recurrence</span></div>
+</div><div class="prose">
+<h3 data-tr="Aynı matrisi on kez kullanmak">One matrix used ten times</h3>
+<p data-tr="OdyssNet, zamanı ağın derinliği olarak kullanan bir PyTorch kütüphanesi. Yukarıdaki model, 10.000 el yazısı rakamdan oluşan MNIST testinde %98,45 doğruluğa ulaştı.">I built OdyssNet to explore depth through time in PyTorch. The model above scored 98.45% on the 10,000 handwritten digits in the MNIST test set.</p>
+
 <p data-tr="28 × 28 piksellik görüntü, 794 nöronun 784’üne bir kez verilir. Sonraki adımlarda aynı nöronlar birbirlerinden sinyal alır. Böylece bir pikseli temsil eden nöron artık tüm görüntüden bilgi taşıyabilir.">A 28 × 28 image enters 784 of the 794 neurons just once. On the next step those neurons receive signals from each other. A neuron that started with one pixel can now carry information from across the image.</p>
 <p data-tr="Her adımda aynı ağırlıklar kullanılır. Derinlik arttıkça işlem süresi uzar, parametre sayısı sabit kalır. Onuncu adımda son on nörondan en yüksek skoru okuruz.">Each step uses the same weights. More steps cost more compute while the parameter count stays fixed. At step ten, the highest score among the last ten neurons gives the prediction.</p>
 <a class="link" href="https://github.com/theomgdev/OdyssNet/wiki/Core"><span data-tr="Denklemi incele">Explore the recurrence</span> ↗</a>
 </div>
 </div>
 </section>
-<section id="playground" class="wrap">
-<div class="eyebrow mono" data-tr="02 / Canlı deney">02 / Playground</div>
-<h2 data-tr="Bir rakam çiz.">Draw a digit.</h2>
-<p data-tr="Model tarayıcında çalışır. Bir rakam çiz veya örnek seç. Ardından adımlar arasında gezerek tahminin nasıl değiştiğini izle.">The model runs in your browser. Sketch a digit or load a sample, then scrub through the steps to see when the prediction changes.</p>
-<div class="lab">
-<div><h4 class="mono" data-tr="Girdi / 28 × 28">Input / 28 × 28</h4>
-<canvas id="pad" width="280" height="280" aria-label="Draw"></canvas>
-<div class="controls"><button id="clear" data-tr="Temizle">Clear</button><button id="sample" data-tr="Örnek yükle">Load sample</button></div><div id="answer" role="status"></div></div>
-<div><h4 class="mono" data-tr="Nöron etkinliği">Neuron activity</h4>
-<canvas id="map" width="280" height="280" aria-hidden="true"></canvas>
-<div class="controls"><label for="step" data-tr="Adım">Step</label><input id="step" type="range" min="1" max="10" value="10"><output for="step">10</output></div></div>
-<div><h4 class="mono" data-tr="Çıkış skorları">Output scores</h4><div id="scores"></div>
-</div>
-</div>
-<small data-tr="Renkler ilk 784 nöronun işaretli durumunu gösterir. Çıkışlar ham skordur. Bu demo için eğitilen model 10.000 MNIST test örneğinde %98,45 doğruluğa ulaştı.">Colors show signed states of the first 784 neurons. Outputs are raw scores. This demo model scored 98.45% on the 10,000 MNIST test images.</small>
-<a class="link" href="https://github.com/theomgdev/OdyssNet/wiki/Playground"><span data-tr="Model ve eğitim kodu">Model and training code</span> ↗</a>
-</section>
 <section id="research" class="wrap">
-<div class="eyebrow mono" data-tr="03 / Araştırma">03 / Research</div>
-<h2 data-tr="Deney defteri">Inside the experiments.</h2>
+<div class="eyebrow mono" data-tr="02 / Araştırma">02 / Research</div>
+<h2 data-tr="Deney defteri">Three experiments</h2>
 <article id="digits">
 <div><h3 data-tr="634 parametreye ne sığar?">What fits in 634 parameters?</h3>
 <p data-tr="Küçük model görüntüyü spiral sırayla 16 parça halinde okur. Dört dikkat başlığıyla önceki adımlara bakar. Tam boy model ise bütün pikselleri tek seferde alır.">The compact model reads 16 patches in a spiral and looks back through four attention heads. The full model takes in every pixel at once.</p>
 <a class="link" href="https://github.com/theomgdev/OdyssNet/wiki/Experiments"><span data-tr="İki deneyi karşılaştır">Compare both setups</span> ↗</a></div>
 <div class="plot"><h4 class="mono" data-tr="MNIST / Doğruluk">MNIST / Accuracy</h4>
 <div data-tr="10 nöron + dikkat">10 neurons + attention</div><b>89.89%</b><i style="--w:89.89%"></i>
-<div data-tr="794 nöron">794 neurons</div><b>98.71%</b><i style="--w:98.71%"></i></div>
+<div data-tr="794 nöron">794 neurons</div><b>98.71%</b><i style="--w:98.71%"></i>
+<div data-tr="Tarayıcıdaki model">Browser model</div><b>98.45%</b><i style="--w:98.45%"></i></div>
 </article>
 <article>
-<div><h3 data-tr="Sekiz beden, tek hafıza.">Eight bodies, one memory.</h3>
+<div><h3 data-tr="Sekiz beden, tek hafıza.">Can eight agents share a memory?</h3>
 <p data-tr="Her biri bir halkanın tek bağlantısını görür. Özel durumlar silinir. Ortak Hebb izi sayesinde her biri, başkalarının gördüğü bağlantıları kullanarak üç adım ilerleyebilir.">Each body sees one edge of a ring. Private states are wiped. With a shared Hebbian trace, each can follow a three-hop path using edges seen by the others.</p>
 <a class="link" href="https://github.com/theomgdev/OdyssNet/wiki/Hive"><span data-tr="Kontrol deneylerini incele">Inspect the controls</span> ↗</a></div>
 <div class="plot"><h4 class="mono" data-tr="3. adım / 320 sorgu">Hop 3 / 320 queries</h4>
@@ -115,15 +103,17 @@
 <article id="memory">
 <div><h3 data-tr="Bilgi GPU’ya sığmazsa?">What if knowledge outgrows the GPU?</h3>
 <p data-tr="Qwen3.5-0.8B’den 18 milyon parametreli öğrenciye damıtmada tabloyu GPU, RAM ve diske dağıtmak tepe VRAM kullanımını azalttı. Test KL değeri her iki yerleşimde de 1,8536 oldu.">Distilling Qwen3.5-0.8B into an 18M-parameter student, spreading the table across GPU, RAM and disk cut peak VRAM. Held-out KL stayed at 1.8536 in both placements.</p>
-<a class="link" href="https://github.com/theomgdev/OdyssNet/wiki/Results"><span data-tr="Hız ve kaliteyi karşılaştır">Compare speed and quality</span> ↗</a></div>
+<p data-tr="Disk verisi önbellekteydi. D düzeninde tepe değer 1,34 GiB, D2’de 1,49 GiB oldu.">The disk reads were cached. Peak usage was 1.34 GiB in run D and 1.49 GiB in D2.</p>
+<a class="link" href="https://github.com/theomgdev/OdyssNet/blob/main/research/runs/2026-12-19-memory-arms.md"><span data-tr="Hız ve kaliteyi karşılaştır">Compare speed and quality</span> ↗</a></div>
 <div class="plot"><h4 class="mono" data-tr="RTX 3060 Ti / Tepe VRAM">RTX 3060 Ti / Peak VRAM</h4>
 <div data-tr="Tablo GPU’da">GPU table</div><b>3.00 GiB</b><i style="--w:100%"></i>
-<div data-tr="Üç kademeli tablo">Tiered table</div><b>1.34 GiB</b><i style="--w:44.67%"></i></div>
+<div data-tr="Kademeli · D">Tiered · D</div><b>1.34 GiB</b><i style="--w:44.67%"></i>
+<div data-tr="Kademeli · D2">Tiered · D2</div><b>1.49 GiB</b><i style="--w:49.67%"></i></div>
 </article>
 </section>
 <section class="wrap split" id="start">
-<div><div class="eyebrow mono" data-tr="04 / İlk adım">04 / Get started</div>
-<h2 data-tr="İlk ağını eğit.">Train your first core.</h2>
+<div><div class="eyebrow mono" data-tr="03 / İlk adım">03 / Get started</div>
+<h2 data-tr="İlk ağını eğit.">Train a three-neuron network</h2>
 <p data-tr="Python 3.10 veya üzeriyle üç nörona XOR öğret. CPU yeterli. Dört girdi için de doğru sonucu ara.">Teach three neurons XOR with Python 3.10 or later. A CPU is enough. Look for a correct prediction on all four inputs.</p>
 <a class="link" href="https://github.com/theomgdev/OdyssNet/wiki/Start"><span data-tr="Kurulum rehberi">Installation guide</span> ↗</a></div>
 <div class="terminal"><div class="controls"><span class="mono">Terminal</span><button id="copy" data-tr="Kopyala">Copy</button></div>
@@ -133,5 +123,5 @@ python -m pip install -e .
 python examples/convergence_gates.py</code></pre></div>
 </section>
 </main>
-<footer class="wrap"><a class="brand" href="#top"><img src="mark.svg" alt="" width="30" height="30">OdyssNet</a><span>© <a href="https://theomgdev.github.io/" data-tr-path="/tr/">Cahit Karahan</a> · MIT</span><a href="https://theomgdev.github.io/research/" data-tr-path="/tr/arastirma/" data-tr="Araştırmalar ↗">Research ↗</a><a href="https://github.com/theomgdev/OdyssNet/wiki">Wiki ↗</a><a href="https://github.com/theomgdev/OdyssNet">GitHub ↗</a><a href="#top" data-tr="Yukarı ↑">Back to top ↑</a></footer>
+<footer class="wrap"><a class="brand" href="#top"><img src="mark.svg" alt="" width="30" height="30">OdyssNet</a><span>© <a href="https://theomgdev.github.io/" data-tr-path="/tr/">Cahit Karahan</a> · MIT</span><a href="https://theomgdev.github.io/research/" data-tr-path="/tr/arastirma/" data-tr="Araştırmalar ↗">Research ↗</a><a href="https://github.com/theomgdev/OdyssNet/blob/main/CHANGELOG.md">v4.5.1</a><a href="https://github.com/theomgdev/OdyssNet/wiki">Wiki ↗</a><a href="https://github.com/theomgdev/OdyssNet">GitHub ↗</a><a href="#top" data-tr="Yukarı ↑">Back to top ↑</a></footer>
 </body></html>

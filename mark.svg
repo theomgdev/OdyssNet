@@ -1,5 +1,4 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
- <defs><linearGradient id="a" x2="1" y2="1"><stop stop-color="#ffbc82"/><stop offset=".45" stop-color="#ff8169"/><stop offset="1" stop-color="#a384ff"/></linearGradient></defs>
- <g transform="rotate(38 24 24)" stroke="url(#a)" stroke-width="3.1">
- <ellipse cx="24" cy="24" rx="19" ry="21"/><ellipse cx="24" cy="24" rx="12" ry="21"/><ellipse cx="24" cy="24" rx="5" ry="21"/>
- </g></svg>
+<g transform="rotate(35 24 24)" stroke="#171715" stroke-width="3.3">
+<ellipse cx="24" cy="24" rx="19" ry="21"/><ellipse cx="24" cy="24" rx="10" ry="21"/></g>
+<circle cx="38" cy="10" r="6" fill="#f54c16"/></svg>
