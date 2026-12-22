@@ -33,7 +33,7 @@ from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper,
                                    KnowledgeTable, plan_memory)
 
 plan = plan_memory(rows=1 << 26, dim=64, device='cuda', root='know/',
-                   reserve_vram=6 << 30)
+                   vram='max', ram='50%')     # the defaults
 print(plan)                                    # what goes to VRAM, RAM, disk
 table = KnowledgeTable(1 << 26, 64, root='know/', device='cuda',
                        **plan.table_kwargs())
@@ -59,9 +59,27 @@ Placement is by count (`place(counts)`), each row lives in one tier, and a
 trained row is written back to its tier asynchronously. Token contexts follow a
 power law, so a few percent of rows in L1 serve most lookups.
 `plan_memory()` reads free VRAM, available RAM and free disk
-(`probe_hardware`) and splits the table: L1 gets what is left of 90% of free
-VRAM after `reserve_vram` (measure a training step with `measure_peak_vram`),
-L2 half the available RAM, L3 the rest.
+(`probe_hardware`) and splits the table into L1, L2 and L3.
+
+Budgets are given as bytes (`2 << 30`, `'2G'`) or as a share of the device
+(`'max'`, `'30%'`). A share of the card for L1 (`vram=`, or `l1_bytes=` on
+the table) is the most of the card the process may fill, and L1 follows it:
+the table starts with L1 empty, and `after_step` — called by the wrapper after
+each table step and before each call without gradients, where no gathered
+batch depends on the placement — measures the most the run has reserved
+beyond L1 and grows L1 into what is left, less a margin (4% of the card, at
+least 256 MiB). It measures on the first two calls and every hundredth after,
+and shrinks L1 when the card fills up. Nothing has to be reserved by hand, and
+the same script fills an 8 GB card and an 80 GB one. A share of RAM for L2
+(`ram=`) is taken from the RAM available when the table is built; `'max'`
+keeps a tenth back, since pinned pages cannot be swapped. L2 is pinned at
+exactly its size, outside torch's caching allocator, which would round it up
+to a power of two.
+
+Moving the tiers between steps is safe and costs what changed: a placement
+bumps `table.gen`, a batch prefetched against an older placement is gathered
+again when it is resolved, and only rows trained or written since they were
+placed are written back to L3.
 
 ### One budget with a StateVault
 
@@ -75,7 +93,7 @@ tiers behind the prefetch. Without `vault_states` the vault gets the store's
 own defaults (64 MiB, 512 MiB) within its share.
 
 ```python
-plan = plan_memory(1 << 26, 64, 'cuda', 'know/', reserve_vram=6 << 30,
+plan = plan_memory(1 << 26, 64, 'cuda', 'know/',
                    vault_dim=core.num_neurons, vault_states=200_000)
 table = KnowledgeTable(1 << 26, 64, root='know/', device='cuda', **plan.table_kwargs())
 vault = StateVault(core.num_neurons, root='vault/', budget=plan.vault_budget(),
@@ -189,18 +207,23 @@ teacher whose template tokens never occur in the distillation corpus maps them
 to the student's UNK, so on a wiki corpus it trains like the plain `role:
 text` format (NLL 4.64 against 4.66).
 
-The same distillation with the memory arms (`--table`, `--vault`,
-`--reserve-vram` / `--ram-fraction`), each from the same harvested table:
+The same distillation with the memory arms (`--table`, `--vault`, `--vram` /
+`--ram`), each from the same harvested table:
 
 | arm | held-out KL / ppl / top-1 | tokens/s | peak VRAM |
 |---|---|---|---|
 | table in L1 | 1.854 / 52.9 / 0.488 | 12,678 | 3.00 GiB |
 | no table | 2.687 / 111.6 / 0.412 | 16,147 | 0.96 GiB |
 | table + vault, rebalance every 250 steps | 1.855 / 53.3 / 0.486 | 11,893 | 3.07 GiB |
-| table 25% L1, 26% L2, 49% L3 | 1.854 / 52.9 / 0.488 | 12,563 | 1.49 GiB |
+| table 25% L1, 26% L2, 49% L3, placed by hand | 1.854 / 52.9 / 0.488 | 12,563 | 1.49 GiB |
+| table, no memory flags (L1 follows the card) | 1.854 / 52.9 / 0.488 | 12,483 | 3.01 GiB |
+| table, `--vram 30% --ram 0.52G` (49% L1, 26% L2) | 1.854 / 52.9 / 0.488 | 12,110 | 2.27 GiB |
 
-The tiered table trains bit-identically to the table in L1; 84% of lookups hit
-L1 and 0.001% reach L3. The L3 file was served from the OS page cache on a
+Every tiered table trains bit-identically to the table in L1. Placed by hand,
+84% of lookups hit L1 and 0.001% reach L3. With no flags the table moved
+itself into VRAM after the first step; held to 30% of the card (2.4 GiB) it
+took 49% of the rows into L1, served 98.5% of lookups from there, and stayed
+at 2.27 GiB. Those two ran with 3 GB of the card held by other applications. The L3 file was served from the OS page cache on a
 machine with 40 GB of free RAM, so a cold disk is not measured.
 
 ## Not claimed
