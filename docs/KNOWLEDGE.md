@@ -166,9 +166,12 @@ TeacherCache ──► Distiller ──► student core + reader + table rows
 checkpoints whose text decoder `AutoModelForCausalLM` does not map
 (Qwen3.5). `FunctionTeacher` wraps any callable, which is how the tests and the
 knowledge probe use oracles. The end-to-end script is
-`examples/advanced/experiment_distill.py` (`--mode plan|teach|train|eval|gen|read`,
+`examples/advanced/experiment_distill.py` (`--mode plan|teach|train|eval|gen|read|chat`,
+`--mode auto` for the teacher pass and training in one resumable line,
 `--mode sft|dpo|grpo` to align the student afterwards, and `--mode smoke` for
-the whole loop on CPU).
+the whole loop on CPU). `--compile` compiles the core: the Dec 19 student then
+trains at 62k tokens/s against 16-18k eager, after about six minutes of
+compiling, so it pays on runs longer than about ten minutes.
 
 ## Managing tables
 
@@ -207,6 +210,10 @@ the whole loop on CPU).
   it is learned from; `learn=False` only scores. `distiller.read(tokens)` is the
   same with teacher ids as the table's addresses, and `experiment_distill.py
   --mode read --text notes.txt` reads a file into a run's table and saves it.
+  `--mode chat` reads each message into the run's memory before it replies, so
+  what a conversation told the student stays in its table and vault, not in a
+  context: told one sentence three times, the Dec 19 student with rows trained
+  from zero reads it at NLL 6.10, 3.98 and 2.89.
 
 ## Measured
 

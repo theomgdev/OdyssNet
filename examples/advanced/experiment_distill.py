@@ -323,8 +323,7 @@ def mode_chat(args, lines=None, encode=None, decode=None):
         if not ids:
             continue
         nlls.append(d.read(ids)['nll'])
-        print(line + decode(d.generate(ids, length=args.length,
-                                        temperature=args.sample_temperature)))
+        print(decode(d.generate(ids, length=args.length, temperature=args.sample_temperature)))
     if d.knowledge:
         d.kw.table.save()
     if d.vault is not None:

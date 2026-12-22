@@ -664,7 +664,9 @@ facts about the other half when its table was harvested from a teacher that read
 them, against 0.1-0.3% for the same core without a table, with a table trained
 from zero, or 5x wider (chance 0.5%). `examples/advanced/experiment_distill.py`
 is the end-to-end script (`--mode smoke` runs the whole loop on CPU with a tiny
-Qwen3.5-architecture teacher). On an RTX 3060 Ti (8 GB) with Qwen3.5-0.8B as
+Qwen3.5-architecture teacher, `--mode auto` runs the teacher pass and training
+in one resumable line, and `--mode chat` learns every message into memory before
+it replies). On an RTX 3060 Ti (8 GB) with Qwen3.5-0.8B as
 teacher, 4M wikisent2 tokens and an 8M-row table held in VRAM, an 18M-parameter
 student reaches held-out KL 2.62, perplexity 112 and top-1 agreement 0.42 after
 2,000 steps at 12-15k tokens/s, with the table's rows trained from zero (2.74
