@@ -642,6 +642,7 @@ d.train(seconds=2 * 3600, eval_every=1000, checkpoint='run/')
 | `rebalance(table, vault)` | re-splits the L1 and L2 bytes both hold by reads per byte (lookup counts against recall hits); `vault_floor`, `vault_weight`, `apply=False` for a dry run |
 | `knowledge_of(model)` | the `KnowledgeOdyssWrapper` inside any wrapper, e.g. `StatefulOdyssWrapper(KnowledgeOdyssWrapper(core, ...), vault)` |
 | `StateTranslator` | affine map between two spaces: `between(src_table, dst_table)` fits on the rows both filled and scores a held-out tenth (`.score`); `fit(src, dst)` for any paired states; feeds `table.merge` and `vault.absorb` |
+| `MemoryPack` | a run's table, vault states, hasher config, basis and provenance in one directory with a SHA-256 per file; `write`, `open` (checks every file), `merge_into(table, hasher, basis=)` (refuses another hasher; translates another basis and returns the translator), `states()` for `vault.absorb`, `digest(path)` to name a projector's basis |
 | `HFTeacher`, `FunctionTeacher` | `(tokens, k) -> (top-k ids, top-k log p, hidden)` |
 | `run_teacher` | the teacher pass: `TeacherCache` + harvest through `KnowledgeProjector` |
 | `VocabMap` | teacher ids -> a student vocabulary of the most frequent ids + one unknown |

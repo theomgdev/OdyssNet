@@ -4,6 +4,13 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.7.0] — 2026-12-23
+
+Memory that travels: what a run knows, in one directory another run can check and fold in.
+
+### Added
+- **`MemoryPack`**: `write(root, table, hasher, basis=, vault=, provenance=)` packs a knowledge table as `export` writes it (float16 by default), a vault's states, the hasher config, the basis the rows live in and any JSON provenance, with a SHA-256 of every file. `open(root)` refuses a pack whose files do not match. `merge_into(table, hasher, basis=)` refuses another hasher, merges rows as they are in the same basis (or into an empty table when no basis is given) and otherwise through a `StateTranslator`, given or fitted on the rows both tables filled, which it returns. `vault.absorb(pack)` commits its states; `MemoryPack.digest(path)` names a harvest's basis after its projector file. The Dec 19 harvest (8.4M rows) packs to 1.1 GB in 2.1 s and merges into an empty table in 0.9 s on CPU.
+
 ## [4.6.0] — 2026-12-22
 
 Memory that places itself, tables that cross teachers, and a student that learns from what it reads after training (`research/runs/2026-12-22-autopilot-translation-reading.md`).
