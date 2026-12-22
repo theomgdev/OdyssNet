@@ -585,7 +585,11 @@ By default a state is filed under its own key, so a recall answers "where have I
 been like this". `StatefulOdyssWrapper(model, vault, commit_key='start')` files a
 call's end state under the state it started from instead, so a recall answers
 "what came next from here"; `vault.commit(states, key_states=...)` is the same
-choice for a caller-driven loop.
+choice for a caller-driven loop. `commit_key='next'` files a state one chunk
+earlier still, which is what a one-token `stride` needs for next-token use.
+`read_tokens(model, tokens)` reads a text into whatever memory wraps a core,
+weights frozen, and `stateful_of(model)` finds the vault wrapper in either
+stacking order.
 
 `StatefulOdyssWrapper` also wraps a `KnowledgeOdyssWrapper`, so one core reads a
 knowledge table per token and recalls vault states per call; the trainer steps

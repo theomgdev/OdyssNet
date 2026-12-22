@@ -194,12 +194,14 @@ the whole loop on CPU).
   merge into the table one harvest of both would fill. The Dec 19 harvest
   (8.4M rows) packs to 1.1 GB in 2.1 s and merges into an empty table in 0.9 s
   on CPU.
-- `distiller.read(tokens)` learns a text into the table at inference time:
-  next-token NLL on the text, row-wise Adagrad on the rows it addresses, the
-  weights frozen, and a wrapping vault committing what it sees. It returns the
-  text's NLL with each chunk scored before it is learned from; `learn=False`
-  only scores. `experiment_distill.py --mode read --text notes.txt` reads a
-  file into a run's table and saves it.
+- `read_tokens(model, tokens)` learns a text into memory at inference time,
+  with or without a teacher: next-token NLL on the text, row-wise Adagrad on
+  the rows it addresses, the weights frozen, and a wrapping vault committing
+  what it sees while its `commit_on` is set. It reads `(L,)` or `(B, L)`
+  streams from a cold state and returns their NLL with each chunk scored before
+  it is learned from; `learn=False` only scores. `distiller.read(tokens)` is the
+  same with teacher ids as the table's addresses, and `experiment_distill.py
+  --mode read --text notes.txt` reads a file into a run's table and saves it.
 
 ## Measured
 
