@@ -124,7 +124,7 @@ class MemoryPlan:
     """
 
     def __init__(self, rows, row_bytes, l1_bytes, l2_bytes, hardware, notes,
-                 vault=None, l1_spec=None):
+                 vault=None, l1_spec=None, disk_bytes=0, table_disk_bytes=0):
         self.rows, self.row_bytes = rows, row_bytes
         self.l1_bytes, self.l2_bytes = l1_bytes, l2_bytes
         self.l1_rows = min(rows, l1_bytes // row_bytes) if row_bytes else 0
@@ -135,6 +135,7 @@ class MemoryPlan:
         self.l1_spec = l1_spec
         self.vault_l1_bytes = vault['l1_bytes'] if vault else 0
         self.vault_l2_bytes = vault['l2_bytes'] if vault else 0
+        self.disk_bytes, self.table_disk_bytes = disk_bytes, table_disk_bytes
 
     def table_kwargs(self):
         """
@@ -150,7 +151,8 @@ class MemoryPlan:
         v = self.vault
         return TierBudget(dim=v['dim'], key_dim=v['key_dim'], l1_dtype=v['l1_dtype'],
                           l1_bytes=max(v['l1_bytes'], v['row_bytes']),
-                          l2_bytes=max(v['l2_bytes'], v['l2_row_bytes']))
+                          l2_bytes=max(v['l2_bytes'], v['l2_row_bytes']),
+                          l3_bytes=v['l3_bytes'])
 
     def __str__(self):
         g = lambda b: f"{b / (1 << 30):8.2f} GiB"
@@ -170,14 +172,18 @@ class MemoryPlan:
                       f"{v['l2_row_bytes']} B in RAM",
                       f"  L1 VRAM  {s1:>14,} states {g(v['l1_bytes'])}",
                       f"  L2 RAM   {s2:>14,} states {g(v['l2_bytes'])}",
-                      "  L3 disk  the rest, appended as they spill"]
+                      f"  L3 disk  {'up to':>21} {g(v['l3_bytes'])}, the least useful "
+                      f"overwritten past it"]
+        if self.table_disk_bytes or self.vault:
+            lines += [f"disk budget {g(self.disk_bytes)}, of it the table's files "
+                      f"{g(self.table_disk_bytes)}"]
         lines += [f"machine: VRAM free {g(hw['vram'])}, RAM available {g(hw['ram'])}, "
                   f"disk free {g(hw['disk'])}"]
         return "\n".join(lines + [f"  note: {n}" for n in self.notes])
 
 
 def plan_memory(rows=0, dim=0, device='cpu', root=None, trainable=True,
-                dtype=torch.float32, vram='max', ram='50%', reserve_vram=0,
+                dtype=torch.float32, vram='max', ram='50%', disk='max', reserve_vram=0,
                 hardware=None, vault_dim=None, vault_states=None,
                 vault_key_dim=None, vault_l1_dtype=torch.float32, vault_share=0.25):
     """
@@ -193,6 +199,14 @@ def plan_memory(rows=0, dim=0, device='cpu', root=None, trainable=True,
         ram: Pinned RAM for L2, as a share of the RAM available now (`'max'`
             keeps a tenth back) or bytes. Pinned pages cannot be swapped, so
             what is not given is left to the OS and the data pipeline.
+        disk: What the table's files and the vault's shards may hold, as
+            bytes (`'100G'`) or a share (`'max'` keeps a tenth back) of the
+            disk free under `root` plus what the table's files hold there
+            already. The table's file is the master copy of every row, so it
+            is counted whole, and a table that does not fit is noted with the
+            rows that would: `rows` is the hasher's address space, fixed once
+            the table is written, so the plan does not change it. The vault's
+            disk tier gets the rest (`vault_budget().l3_bytes`).
         reserve_vram (int): Bytes the estimate of a following L1 holds back
             for the core, its optimizer and a step (`measure_peak_vram`).
         hardware (dict, optional): Override `probe_hardware`, to plan for a
@@ -225,6 +239,11 @@ def plan_memory(rows=0, dim=0, device='cpu', root=None, trainable=True,
     if root is None and total:
         # Without a root the table's master copy lives in host RAM too.
         l2_all = max(0, l2_all - total)
+    per_row = row_bytes + 4       # rows.bin, and a count per row in counts.bin
+    table_disk = int(rows) * per_row if root is not None and total else 0
+    files = [os.path.join(root, f) for f in ('rows.bin', 'counts.bin')] if root else []
+    held = sum(os.path.getsize(f) for f in files if os.path.exists(f))
+    disk_all = budget_bytes(disk, hw['disk'] + held, headroom=0.1)
 
     vault = None
     v1 = v2 = 0
@@ -246,7 +265,8 @@ def plan_memory(rows=0, dim=0, device='cpu', root=None, trainable=True,
                                l2_all - max(0, total - (l1_all - v1))))
         vault = {'dim': b.dim, 'key_dim': b.key_dim, 'l1_dtype': vault_l1_dtype,
                  'row_bytes': b.row_bytes, 'l2_row_bytes': b.l2_row_bytes,
-                 'l1_bytes': int(v1), 'l2_bytes': int(v2)}
+                 'l1_bytes': int(v1), 'l2_bytes': int(v2),
+                 'l3_bytes': max(0, disk_all - table_disk)}
 
     l1 = min(max(0, l1_all - v1), total)
     # A following L1 starts empty, so L2 is sized as if it held the hottest rows;
@@ -255,15 +275,18 @@ def plan_memory(rows=0, dim=0, device='cpu', root=None, trainable=True,
     l3 = total - l1 - l2
     if l3 > 0 and root is None:
         notes.append("table exceeds L1+L2; without a root the rest stays in RAM")
-    if l3 > hw['disk']:
-        notes.append("disk tier larger than free disk once filled; shrink rows")
+    if table_disk > disk_all:
+        notes.append(f"the table's files need {table_disk / (1 << 30):.2f} GiB of disk, "
+                     f"more than the {disk_all / (1 << 30):.2f} GiB budget: "
+                     f"{disk_all // per_row:,} rows fit")
     if torch.device(device).type == 'cuda' and hw['vram'] and l1 + v1 == 0:
         notes.append("reserve_vram leaves no room for L1")
     if follow and total:
         notes.append(f"L1 follows the device up to {vram} of it, once a step has "
                      f"been measured; the split above is an estimate")
     return MemoryPlan(int(rows), row_bytes, l1, l2, hw, notes, vault=vault,
-                      l1_spec=vram if follow else None)
+                      l1_spec=vram if follow else None, disk_bytes=disk_all,
+                      table_disk_bytes=table_disk)
 
 
 def _split(budget, items, floors=(0, 0), caps=(None, None)):
