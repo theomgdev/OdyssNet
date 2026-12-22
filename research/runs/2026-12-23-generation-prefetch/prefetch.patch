@@ -1,0 +1,236 @@
+diff --git a/odyssnet/distill/distiller.py b/odyssnet/distill/distiller.py
+index 77a8eac..fb48506 100644
+--- a/odyssnet/distill/distiller.py
++++ b/odyssnet/distill/distiller.py
+@@ -10,12 +10,14 @@ trains: the rows a chunk needs are known from its tokens alone, so RAM and disk
+ reads hide behind compute.
+ """
+ 
++import functools
+ import json
+ import math
+ import os
+ import queue
+ import threading
+ import time
++from concurrent.futures import ThreadPoolExecutor
+ 
+ import numpy as np
+ import torch
+@@ -27,6 +29,10 @@ from ..training.trainer import OdyssNetTrainer
+ from .cache import TeacherCache, VocabMap
+ from .loss import SparseKDLoss, kd_metrics, pack_targets
+ 
++# Cache tokens the successor table is counted over; it keeps the one-time sort
++# under a second at any cache size.
++_SUCCESSOR_TOKENS = 1 << 24
++
+ 
+ class CacheStreams:
+     """
+@@ -381,6 +387,11 @@ class Distiller:
+         The student's unknown id stands for every token it dropped, so it is
+         not sampled unless `allow_unknown` (then it comes back as `-1`). Table
+         rows are read, never counted.
++
++        With table rows on disk, the rows of the tokens that most often follow
++        the one just sampled are gathered while the student reads it, and the
++        next token takes them when it is one of those; what is generated does
++        not change.
+         """
+         was = self.model.training
+         self.model.eval()
+@@ -389,11 +400,17 @@ class Distiller:
+         ids = self.vocab(torch.as_tensor(prompt).long().view(1, -1))
+         if ids.shape[1] == 0:
+             raise ValueError("generate needs at least one prompt token")
++        ahead = None
++        if self.knowledge:
++            t = self.kw.table
++            # With every row in RAM a guess costs more than the wait it hides.
++            guess = t.root is not None and t.l1_rows + t.l2_rows < t.rows
++            ahead = _Lookahead(self.kw, self._successors if guess else None)
+         out = []
+         try:
+             self.model.reset_state(1)
+-            if self.knowledge:
+-                self.kw.queue(self.kw.table.prefetch(self.kw.addresses(ids), count=False))
++            if ahead is not None:
++                self.kw.queue(ahead.rows(ids))
+             logits, _ = self.model(ids.to(dev), steps=ids.shape[1] * gap)
+             for _ in range(length):
+                 z = logits[0, -1].float()
+@@ -409,13 +426,35 @@ class Distiller:
+                     nxt = int(z.argmax())
+                 out.append(nxt)
+                 x = torch.tensor([[nxt]])
+-                if self.knowledge:
+-                    self.kw.queue(self.kw.table.prefetch(self.kw.addresses(x), count=False))
++                if ahead is not None:
++                    self.kw.queue(ahead.rows(x))
+                 logits, _ = self.model(x.to(dev), steps=gap)
+         finally:
++            if ahead is not None:
++                ahead.close()
+             self.model.train(was)
+         return self.vocab.to_teacher(torch.tensor(out, dtype=torch.long)).tolist()
+ 
++    @functools.cached_property
++    def _successors(self):
++        """
++        `(vocab, K)` student ids that most often follow each one in the cache,
++        most frequent first, `-1` past the last.
++        """
++        v, k = self.vocab.size, _Lookahead.K
++        tok = self.vocab(torch.from_numpy(
++            np.asarray(self.arrays[0][:_SUCCESSOR_TOKENS + 1], dtype=np.int64))).numpy()
++        keep = tok[1:] != self.vocab.unk
++        pair, n = np.unique(tok[:-1][keep] * v + tok[1:][keep], return_counts=True)
++        cur, nxt = pair // v, pair % v
++        order = np.lexsort((-n, cur))
++        cur, nxt = cur[order], nxt[order]
++        rank = np.arange(len(cur)) - np.searchsorted(cur, cur)
++        top = rank < k
++        succ = np.full((v, k), -1, dtype=np.int64)
++        succ[cur[top], rank[top]] = nxt[top]
++        return torch.from_numpy(succ)
++
+     # -- persistence -------------------------------------------------------- #
+ 
+     def save(self, root):
+@@ -453,6 +492,63 @@ class Distiller:
+         self.history = state.get('history', [])
+ 
+ 
++class _Lookahead:
++    """
++    The table rows of a generated stream, gathered ahead for the likeliest
++    next tokens.
++
++    `rows(tokens)` returns the batch for `tokens` (student ids `(1, T)`): the
++    gather a guess started, when `tokens` is the one token it guessed, or a
++    fresh one. With `successors` a thread of its own then hashes the `K`
++    tokens that most often follow `tokens` in the cache and starts gathering
++    their rows while the student reads it; guesses not taken are cancelled.
++    Nothing is counted.
++    """
++
++    # Guesses per token: those the disk cannot serve during one forward are
++    # cancelled unread, and each still costs its bookkeeping.
++    K = 4
++
++    def __init__(self, kw, successors=None):
++        self.kw, self.table, self.succ = kw, kw.table, successors
++        self.tail = torch.full((1, kw.hasher.context), -1, dtype=torch.long)
++        self.pool = ThreadPoolExecutor(1) if successors is not None else None
++        self.job = None
++
++    def rows(self, tokens):
++        tok = tokens.view(-1).tolist()
++        guesses, self.job = ({} if self.job is None else self.job.result()), None
++        batch = guesses.pop(tok[0], None) if len(tok) == 1 else None
++        for p in guesses.values():
++            self.table.cancel(p)
++        teach = self.kw.token_map(tokens)
++        if batch is None:
++            batch = self.table.prefetch(self.kw.hasher(teach, prefix=self.tail), count=False)
++        c = self.tail.shape[1]
++        if c:
++            self.tail = torch.cat((self.tail, teach), dim=1)[:, -c:]
++        if self.pool is not None:
++            self.job = self.pool.submit(self._guess, tok[-1], self.tail)
++        return batch
++
++    def _guess(self, token, tail):
++        cand = self.succ[token]
++        cand = cand[cand >= 0]
++        addr = self.kw.hasher(self.kw.token_map(cand).view(-1, 1),
++                              prefix=tail.expand(len(cand), -1))
++        return {g: self.table.prefetch(a.view(1, 1, -1), count=False)
++                for g, a in zip(cand.tolist(), addr)}
++
++    def close(self):
++        """Cancel the guesses not taken and stop the guessing thread."""
++        if self.job is not None:
++            for p in self.job.result().values():
++                self.table.cancel(p)
++            self.job = None
++        if self.pool is not None:
++            self.pool.shutdown()
++
++
+ def _vault_holder(model):
+     """The wrapper in `model` that holds a `StateVault` as `.vault`, or `None`."""
+     for _ in range(8):
+diff --git a/odyssnet/state_memory/knowledge.py b/odyssnet/state_memory/knowledge.py
+index f907431..9e695b5 100644
+--- a/odyssnet/state_memory/knowledge.py
++++ b/odyssnet/state_memory/knowledge.py
+@@ -327,6 +327,11 @@ class KnowledgeTable:
+         batch = self.resolve(self.prefetch(addresses))
+         return self.values(batch, self.assemble(batch))
+ 
++    def cancel(self, batch):
++        """Give up a prefetched batch; a gather the worker has not started is dropped."""
++        if isinstance(batch, _Pending):
++            batch._fut.cancel()
++
+     def resolve(self, batch):
+         batch = batch.result() if isinstance(batch, _Pending) else batch
+         if batch.gen != self.gen:
+diff --git a/tests/distill/test_distill.py b/tests/distill/test_distill.py
+index a269992..2c4f73f 100644
+--- a/tests/distill/test_distill.py
++++ b/tests/distill/test_distill.py
+@@ -180,6 +180,51 @@ def test_generate_skips_the_unknown_id_and_restores_mode(tmp_path):
+         d.generate([], length=3)
+ 
+ 
++def test_rows_gathered_ahead_change_nothing_generated(tmp_path):
++    """A table on disk gathers rows for guessed next tokens; the same table in
++    RAM guesses nothing, and both give the same logits at every step."""
++    toks, teacher, _ = world(3000)
++    t = KnowledgeTable(1 << 12, 8, root=str(tmp_path / 't'))
++    h = ContextHasher(t.rows, orders=(2,), heads=1)
++    cache, _ = run_teacher(teacher, toks, str(tmp_path / 'c'), k=4, window=200,
++                           table=t, hasher=h, log_every=0)
++    # Five known ids, so the four guesses often hold the sampled token.
++    vocab = VocabMap.from_counts(np.load(str(tmp_path / 'c' / 'counts.npy')), 6)
++    set_seed(0)
++    student = KnowledgeOdyssWrapper(
++        OdyssNet(24, input_ids=list(range(6)), output_ids=list(range(6, 12)),
++                 vocab_size=vocab.size), t, h)
++    d = Distiller(student, cache, vocab=vocab, seq_len=16, batch_size=4, log=None)
++    seen, prefetch, forward = t.counts.clone(), t.prefetch, student.forward
++    gathers, logits = [], []
++
++    def counted(*a, **kw):
++        gathers.append(1)
++        return prefetch(*a, **kw)
++
++    def recorded(*a, **kw):
++        out = forward(*a, **kw)
++        logits.append(out[0])
++        return out
++    t.prefetch, student.forward = counted, recorded
++
++    def run():
++        gathers.clear()
++        logits.clear()
++        out = []
++        for temperature in (0, 0.8):
++            torch.manual_seed(3)
++            out.append(d.generate(toks[:4].tolist(), length=32, temperature=temperature))
++        return out, torch.cat(logits, 1), len(gathers)
++
++    disk = run()
++    t.resize(l1_bytes=t.rows * t.row_bytes)
++    ram = run()
++    assert disk[0] == ram[0] and torch.equal(disk[1], ram[1])
++    assert disk[2] > ram[2]
++    assert torch.equal(t.counts, seen)
++
++
+ def test_evaluate_without_held_out_chunks_raises(tmp_path):
+     toks, teacher, _ = world(2000)
+     cache, _ = run_teacher(teacher, toks, str(tmp_path / 'c'), k=4, window=200, log_every=0)

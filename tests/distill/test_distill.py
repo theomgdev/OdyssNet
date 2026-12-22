@@ -141,7 +141,9 @@ def test_student_learns_from_the_cache(tmp_path, with_table):
     assert os.path.exists(tmp_path / 'run' / 'student.pt')
     d.load(str(tmp_path / 'run'))
     assert d.step == 60
+    seen = t.counts.clone()
     assert len(d.generate(toks[:4].tolist(), length=5)) == 5
+    assert torch.equal(t.counts, seen)
 
 
 def _tiny_qwen():

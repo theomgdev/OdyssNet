@@ -4,6 +4,18 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.11.0] — 2026-12-23
+
+A run to talk to that keeps what it is told, distillation in one line, and a compiled training step.
+
+### Added
+- `experiment_distill.py --mode chat` reads each message into the run's table and vault with the weights frozen, then replies, and saves the memory when the chat ends. Only the user's words are read; the student's own samples would teach it what it already predicts.
+- `experiment_distill.py --mode auto` runs the teacher pass unless the run has one, then trains, resuming where it stopped.
+- `experiment_distill.py --compile` compiles the core. The Dec 19 student then trains at 62k tokens/s against 16-18k eager, after about six minutes of compiling.
+
+### Changed
+- `Distiller.generate` reads table rows without counting them, as `evaluate()` does, so what a run generates no longer moves `place()` or `rebalance`. With the table on a cold disk it saves 0.8-1.4 ms of the 4.9-6.8 ms a token took on the CPU, more than guessing the next token's rows saved (`research/runs/2026-12-23-generation-prefetch.md`).
+
 ## [4.10.0] — 2026-12-23
 
 What the knowledge table knows, and a text read into memory without a teacher (`research/runs/2026-12-23-table-knowledge.md`).
