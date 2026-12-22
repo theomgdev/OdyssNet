@@ -674,7 +674,7 @@ We have proven that a chaotic forest of neurons, given enough time to "think" an
 
 ## Contributing
 
-Want to add a new example or experiment? See [CONTRIBUTING.md](CONTRIBUTING.md) for standards and best practices. For the full library API reference, see [docs/LIBRARY.md](docs/LIBRARY.md). For the vision and the findings to date, see [research/](research/README.md).
+Want to add a new example or experiment? See [CONTRIBUTING.md](CONTRIBUTING.md) for standards and best practices. For the full library API reference, see [docs/LIBRARY.md](docs/LIBRARY.md). For why the project exists, see the [manifesto](research/MANIFESTO.md); for the vision and the findings to date, see [research/](research/README.md).
 
 ---
 

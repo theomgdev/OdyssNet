@@ -6,11 +6,13 @@ Bu klasör OdyssNet'in araştırma kaydıdır: projenin neyi neden kurmaya çal�
 
 | dosya | içeriği |
 | :--- | :--- |
+| [MANIFESTO_TR.md](MANIFESTO_TR.md) | OdyssNet neden var: vizyon, misyon, felsefe, yaklaşım ve hayal |
 | [README_TR.md](README_TR.md) | vizyon, misyon ve ilkeler (bu sayfa) |
 | [FINDINGS_TR.md](FINDINGS_TR.md) | bugüne kadarki bütün bulgular, konuya göre, sürümü ve tarihiyle |
 | [runs/2026-12-19-qwen3.5-distillation_TR.md](runs/2026-12-19-qwen3.5-distillation_TR.md) | gerçek bir LLM öğretmenle ilk GPU koşusu |
 | [runs/2026-12-19-memory-arms_TR.md](runs/2026-12-19-memory-arms_TR.md) | aynı koşu tablosuz, tablo + kasa ile ve VRAM, RAM ve diske yayılmış tabloyla |
 | [runs/2026-12-19-samples_TR.md](runs/2026-12-19-samples_TR.md) | o koşunun öğrencisinin yazdıkları, her aşama yan yana |
+| [runs/2026-12-22-autopilot-translation-reading_TR.md](runs/2026-12-22-autopilot-translation-reading_TR.md) | kendini yerleştiren bellek, çevirmenle okunan 2B tablosu, çıkarım sırasında okuma |
 
 ## Vizyon
 

@@ -674,7 +674,7 @@ Yeterli zaman "düşünmek" ve "nefes almak" için verilen kaotik bir nöron orm
 
 ## Katkıda Bulunma
 
-Yeni bir örnek veya deney eklemek mi istiyorsunuz? Standartlar ve en iyi uygulamalar için [CONTRIBUTING.md](CONTRIBUTING.md) dosyasına bakın. Tam kütüphane API referansı için [docs/LIBRARY.md](docs/LIBRARY.md) dosyasına bakın. Vizyon ve bugüne kadarki bulgular için [research/](research/README_TR.md) klasörüne bakın.
+Yeni bir örnek veya deney eklemek mi istiyorsunuz? Standartlar ve en iyi uygulamalar için [CONTRIBUTING.md](CONTRIBUTING.md) dosyasına bakın. Tam kütüphane API referansı için [docs/LIBRARY.md](docs/LIBRARY.md) dosyasına bakın. Projenin neden var olduğu için [manifestoya](research/MANIFESTO_TR.md), vizyon ve bugüne kadarki bulgular için [research/](research/README_TR.md) klasörüne bakın.
 
 ---
 
