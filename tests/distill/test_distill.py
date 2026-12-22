@@ -103,6 +103,22 @@ def test_teacher_pass_records_and_harvests(tmp_path):
     assert int(np.load(str(tmp_path / 'c' / 'counts.npy')).sum()) == len(toks)
 
 
+def test_harvest_tokens_leave_the_tail_unread(tmp_path):
+    toks, teacher, _ = world(3000)
+    t = KnowledgeTable(1 << 12, 8, root=str(tmp_path / 't'))
+    h = ContextHasher(t.rows, orders=(2,), heads=1)
+    cache, _ = run_teacher(teacher, toks, str(tmp_path / 'c'), k=4, window=128,
+                           table=t, hasher=h, fit_rows=500, harvest_tokens=2000,
+                           log_every=0)
+    assert len(cache) == len(toks)
+    head = KnowledgeTable(1 << 12, 8, root=str(tmp_path / 'h'))
+    run_teacher(teacher, toks[:2000], str(tmp_path / 'hc'), k=4, window=128,
+                table=head, hasher=h, fit_rows=500, log_every=0)
+    assert torch.equal(t.counts, head.counts)
+    ids = torch.arange(t.rows)
+    assert torch.allclose(t.read(ids), head.read(ids), atol=1e-6)
+
+
 @pytest.mark.parametrize('with_table', [False, True])
 def test_student_learns_from_the_cache(tmp_path, with_table):
     toks, teacher, _ = world(8000)

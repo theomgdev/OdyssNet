@@ -229,9 +229,12 @@ def mode_teach(args, teacher=None, tokens=None, tokenizer_name=None):
     table = hasher = None
     if cfg['dim'] and cfg['harvest']:
         table, hasher = table_for(cfg, args.run, args.device), hasher_for(cfg)
+    # The tail `Distiller` holds out stays unread by the table.
+    held = min(cfg['eval_tokens'], len(tokens) // 2)
     cache, _ = run_teacher(teacher, tokens, os.path.join(args.run, 'cache'), k=cfg['k'],
                            window=args.window, overlap=args.overlap,
-                           batch_size=args.teacher_batch, table=table, hasher=hasher)
+                           batch_size=args.teacher_batch, table=table, hasher=hasher,
+                           harvest_tokens=len(tokens) - held)
     if table is not None:
         table.place()          # hottest harvested rows to VRAM, next to RAM
         table.save({'hasher': hasher.config()})

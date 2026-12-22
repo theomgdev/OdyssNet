@@ -71,7 +71,8 @@ def _windows(n, window):
 
 def run_teacher(teacher, tokens, cache_root, k=32, window=512, overlap=128,
                 batch_size=8, table=None, hasher=None, projector=None,
-                fit_rows=65536, max_tokens=None, log_every=50, log=print):
+                fit_rows=65536, max_tokens=None, harvest_tokens=None,
+                log_every=50, log=print):
     """
     Run `teacher` over a token stream once.
 
@@ -88,6 +89,9 @@ def run_teacher(teacher, tokens, cache_root, k=32, window=512, overlap=128,
         projector (KnowledgeProjector, optional): Hidden -> table width. Fitted
             on the first `fit_rows` positions when absent and saved next to
             the cache as `projector.npz`.
+        harvest_tokens (int, optional): Harvest only the first this many
+            positions. The rest is cached but never read into the table, so
+            a held-out tail measures text the table has not seen.
 
     Returns:
         `(cache, projector)`.
@@ -116,6 +120,7 @@ def run_teacher(teacher, tokens, cache_root, k=32, window=512, overlap=128,
     if spans and spans[0][0] != done:
         raise ValueError(f"cache length {done} is not on a window boundary")
     c = hasher.context if harvest else 0
+    stop = len(tokens) if harvest_tokens is None else int(harvest_tokens)
     pending = []  # (addresses, hidden) awaiting a fitted projector
     t0, seen = time.time(), 0
 
@@ -144,11 +149,12 @@ def run_teacher(teacher, tokens, cache_root, k=32, window=512, overlap=128,
             seg = tokens[s:e]
             cache.append(seg.numpy(), ids[r, :n].numpy(), logp[r, :n].float().numpy())
             np.add.at(counts, seg.numpy(), 1)
-            if harvest:
+            if harvest and s < stop:
                 prefix = tokens[max(0, s - c):s]
                 prefix = torch.cat((torch.full((c - len(prefix),), -1, dtype=torch.long), prefix))
                 addr = hasher(seg[None], prefix=prefix[None])[0]
-                pending.append((addr, hidden[r, :n]))
+                keep = min(n, stop - s)
+                pending.append((addr[:keep], hidden[r, :keep]))
             seen += n
         if harvest and projector is None and sum(len(a) for a, _ in pending) >= fit_rows:
             projector = KnowledgeProjector.fit(torch.cat([h for _, h in pending])[:fit_rows], table.dim)
