@@ -13,12 +13,19 @@ knowledge table spread over VRAM, RAM and disk.
     # 3. train the student from the cache (resumable)
     python experiment_distill.py --mode train --run runs/qwen --minutes 120
 
+    # or 2 and 3 in one line, which resumes where it stopped
+    python experiment_distill.py --mode auto --teacher Qwen/Qwen3.5-0.8B \\
+        --text corpus.txt --tokens 200M --run runs/qwen --minutes 120
+
     # 4. evaluate and talk to it
     python experiment_distill.py --mode eval --run runs/qwen
     python experiment_distill.py --mode gen  --run runs/qwen --prompt "Once upon a time"
 
     # learn a document into the table at inference time; the weights stay put
     python experiment_distill.py --mode read --run runs/qwen --text notes.txt
+
+    # talk to it: each message is learned into its memory before it answers
+    python experiment_distill.py --mode chat --run runs/qwen
 
     # 5. align it (optional): instructions, preference pairs, the teacher as judge
     python experiment_distill.py --mode sft  --run runs/qwen \\
@@ -253,6 +260,13 @@ def mode_teach(args, teacher=None, tokens=None, tokenizer_name=None):
     print(f"student vocabulary: {vocab.size:,} ids cover {covered:.2%} of corpus tokens")
 
 
+def mode_auto(args):
+    """The teacher pass unless the run has one, then training, resumed where it stopped."""
+    if not os.path.exists(os.path.join(args.run, 'vocab.npz')):
+        mode_teach(args)
+    mode_train(args)
+
+
 def mode_train(args):
     cfg, d = open_run(args.run, args.device, args=args)
     d.train(steps=args.steps, seconds=args.minutes * 60 if args.minutes else None,
@@ -282,6 +296,48 @@ def mode_gen(args, decode=None, encode=None):
     ids = d.generate(encode(args.prompt), length=args.length,
                      temperature=args.sample_temperature)
     print(args.prompt + decode(ids))
+
+
+def mode_chat(args, lines=None, encode=None, decode=None):
+    """
+    Answer each message after reading it into memory with the weights frozen,
+    so the student keeps what it is told; an empty line ends the chat and the
+    memory is saved. Only the user's words are read: the student's own samples
+    would teach it what it already predicts. Returns each message's NLL as read.
+    """
+    cfg, d = open_run(args.run, args.device, weights=args.weights, args=args)
+    if not d.knowledge and d.vault is None:
+        sys.exit("chat learns into the table or the vault; this run has neither")
+    if encode is None:
+        import transformers
+        tok = transformers.AutoTokenizer.from_pretrained(cfg['teacher'])
+        encode = lambda s: tok(s, add_special_tokens=False)['input_ids']
+        decode = lambda ids: tok.decode([i for i in ids if i >= 0])
+    nlls = []
+    for line in typed() if lines is None else lines:
+        ids = encode(line)
+        if not ids:
+            continue
+        nlls.append(d.read(ids)['nll'])
+        print(line + decode(d.generate(ids, length=args.length,
+                                        temperature=args.sample_temperature)))
+    if d.knowledge:
+        d.kw.table.save()
+    if d.vault is not None:
+        d.vault.flush()
+    return nlls
+
+
+def typed():
+    """Lines typed at the prompt, until an empty one or the end of input."""
+    while True:
+        try:
+            line = input('> ')
+        except EOFError:
+            return
+        if not line.strip():
+            return
+        yield line
 
 
 def mode_read(args, tokens=None):
@@ -550,6 +606,11 @@ def mode_smoke(args):
         align.weights, align.steps, align.length = os.path.join(run, 'aligned_dpo.pt'), 4, 6
         align.prompts, align.group = 16, 4
         mode_grpo(align, teacher=teacher)
+        # A message told twice is less surprising the second time.
+        told = mode_chat(smoke, lines=['a', 'a'], encode=lambda s: tokens[-1200:-600].tolist(),
+                         decode=lambda ids: ' ' + ' '.join(map(str, ids)))
+        assert told[1] < told[0], told
+        mode_auto(smoke)       # the run has its teacher pass: training resumes
         print("✅ smoke run finished")
     finally:
         shutil.rmtree(run, ignore_errors=True)
@@ -559,8 +620,8 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--mode', default='smoke',
-                   choices=['plan', 'teach', 'train', 'eval', 'gen', 'read', 'sft', 'dpo',
-                            'grpo', 'smoke'])
+                   choices=['plan', 'teach', 'train', 'auto', 'eval', 'gen', 'read', 'chat',
+                            'sft', 'dpo', 'grpo', 'smoke'])
     p.add_argument('--run', default=None, help='run directory')
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     g = p.add_argument_group('teacher pass')
@@ -637,7 +698,7 @@ def parse_args():
     args = p.parse_args()
     if args.mode not in ('plan', 'smoke') and not args.run:
         p.error('--run is required')
-    if args.mode == 'train' and not args.steps and not args.minutes:
+    if args.mode in ('train', 'auto') and not args.steps and not args.minutes:
         p.error('give --steps or --minutes')
     if args.mode in ('sft', 'dpo', 'grpo') and not args.steps:
         p.error('give --steps')
@@ -654,9 +715,9 @@ def main():
         sys.stdout.reconfigure(errors='replace')
     set_seed(42)
     args = parse_args()
-    {'plan': mode_plan, 'teach': mode_teach, 'train': mode_train, 'eval': mode_eval,
-     'gen': mode_gen, 'read': mode_read, 'sft': mode_sft, 'dpo': mode_dpo, 'grpo': mode_grpo,
-     'smoke': mode_smoke}[args.mode](args)
+    {'plan': mode_plan, 'teach': mode_teach, 'train': mode_train, 'auto': mode_auto,
+     'eval': mode_eval, 'gen': mode_gen, 'read': mode_read, 'chat': mode_chat,
+     'sft': mode_sft, 'dpo': mode_dpo, 'grpo': mode_grpo, 'smoke': mode_smoke}[args.mode](args)
 
 
 if __name__ == '__main__':
