@@ -171,29 +171,34 @@ class StateShard:
         if rows > self.room:
             raise ValueError(f"{self.path}: {rows} rows into {self.room} free slots")
         at = self.count
-        sl = slice(at, at + rows)
+        self._put(slice(at, at + rows), states, keys, meta)
+        # Last, and only now: everything it will point at is already durable.
+        self.count = at + rows
+        self._write_count()
+        return np.arange(at, at + rows, dtype=np.int64)
 
+    def replace(self, slots, states, keys, meta):
+        """Overwrite whole records at `slots`: how a capped store makes room."""
+        self._put(np.asarray(slots, dtype=np.int64), states, keys, meta)
+
+    def _put(self, at, states, keys, meta):
         payload = self.codec.encode(states)
-        self._payload[sl] = payload
-        self._keys[sl] = keys.detach().to(torch.float32).cpu().numpy()
+        self._payload[at] = payload
+        self._keys[at] = keys.detach().to(torch.float32).cpu().numpy()
 
-        records = np.zeros(rows, dtype=META_DTYPE)
+        records = np.zeros(states.shape[0], dtype=META_DTYPE)
         for field in ('uid', 'hits', 'last_access', 'energy', 'tag'):
             if field in meta:
                 records[field] = meta[field]
         # Over the payload only: keys and counters are rewritten in place by
         # merges and touches, and a checksum over them would read as corruption.
-        for i in range(rows):
+        for i in range(states.shape[0]):
             records['crc32'][i] = zlib.crc32(payload[i].tobytes())
-        self._meta[sl] = records
+        self._meta[at] = records
 
         self._payload.flush()
         self._keys.flush()
         self._meta.flush()
-        # Last, and only now: everything it will point at is already durable.
-        self.count = at + rows
-        self._write_count()
-        return np.arange(at, at + rows, dtype=np.int64)
 
     def _write_count(self):
         with open(self.path, 'r+b') as fh:
@@ -301,7 +306,8 @@ class StateShard:
 
 class ShardedStateStore:
     """
-    A directory of shards plus a manifest, presented as one append-only store.
+    A directory of shards plus a manifest, presented as one store that is
+    appended to, and overwritten in place only when a cap makes room.
 
     Locations are `(shard_index, slot)` pairs; `uid` is what a caller holds, and
     the store keeps the mapping so a compaction can move records.
@@ -347,10 +353,13 @@ class ShardedStateStore:
             self._write_manifest()
 
         self._next_uid = 1
+        # The newest access on disk, for a reopened store's clock to run on from.
+        self._clock = 0
         for shard in self.shards:
             meta = shard.meta()
             if meta.size:
                 self._next_uid = max(self._next_uid, int(meta['uid'].max()) + 1)
+                self._clock = max(self._clock, int(meta['last_access'].max()))
 
     # -- manifest ----------------------------------------------------------- #
 
@@ -435,6 +444,17 @@ class ShardedStateStore:
             written += take
         return locations
 
+    def replace(self, locations, states, keys, meta):
+        """Overwrite whole records at `(shard, slot)` pairs, in place."""
+        states = states.detach().to(torch.float32).cpu()
+        keys = keys.detach().to(torch.float32).cpu()
+        locations = np.asarray(locations, dtype=np.int64).reshape(-1, 2)
+        for shard_idx in np.unique(locations[:, 0]):
+            rows = np.flatnonzero(locations[:, 0] == shard_idx)
+            self.shards[int(shard_idx)].replace(
+                locations[rows, 1], states[rows], keys[rows],
+                {k: np.asarray(v)[rows] for k, v in meta.items()})
+
     def read(self, locations):
         """Read `(shard, slot)` pairs back as a `(rows, dim)` float32 tensor."""
         locations = np.asarray(locations, dtype=np.int64).reshape(-1, 2)
@@ -466,6 +486,15 @@ class ShardedStateStore:
         if not metas:
             return np.zeros(0, dtype=META_DTYPE)
         return np.concatenate(metas)
+
+    def meta_at(self, locations):
+        """The metadata records at `(shard, slot)` pairs, in their order."""
+        locations = np.asarray(locations, dtype=np.int64).reshape(-1, 2)
+        out = np.zeros(locations.shape[0], dtype=META_DTYPE)
+        for shard_idx in np.unique(locations[:, 0]):
+            rows = np.flatnonzero(locations[:, 0] == shard_idx)
+            out[rows] = self.shards[int(shard_idx)]._meta[locations[rows, 1]]
+        return out
 
     def touch(self, locations, clock):
         locations = np.asarray(locations, dtype=np.int64).reshape(-1, 2)
@@ -583,6 +612,13 @@ class ShardedStateStore:
     def disk_bytes(self):
         return sum(os.path.getsize(s.path) for s in self.shards
                    if os.path.exists(s.path))
+
+    @property
+    def shard_bytes(self):
+        """The size a shard file is created at: every slot, filled or not."""
+        row = (self.key_dim * 4 + build_codec(self.codec_name).payload_bytes(self.dim)
+               + META_BYTES)
+        return HEADER_BYTES + self.shard_capacity * row
 
     def __repr__(self):
         return (f"ShardedStateStore({self.root}, dim={self.dim}, "

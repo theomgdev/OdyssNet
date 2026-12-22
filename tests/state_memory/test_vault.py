@@ -15,6 +15,7 @@ from odyssnet.state_memory import (AttentionSegmentBridge, ExactCosineIndex,
                                    GatedResidualBridge, StatefulOdyssWrapper,
                                    StateRouter, StateVault, TierBudget,
                                    build_bridge)
+from odyssnet.state_memory.shard import HEADER_BYTES, META_BYTES
 
 DIM = 32
 
@@ -462,6 +463,29 @@ class TestStateVault:
         vault.flush()
         vault.compact(min_hits=1, keep_recent=5)
         assert vault.store.l3.count >= 5
+        vault.close()
+
+    def test_a_capped_disk_tier_keeps_what_is_recalled(self, tmp_path):
+        shard = HEADER_BYTES + 8 * (8 * 4 + DIM * 4 + META_BYTES)
+        # Every commit is a new entry, so a hot state is never merged away.
+        vault = StateVault(dim=DIM, root=str(tmp_path), top_k=1, shard_capacity=8,
+                           write_threshold=0.0, merge_threshold=0.0,
+                           budget=TierBudget(dim=DIM, l1_slots=4, l2_slots=4,
+                                             l3_bytes=2 * shard))
+        hot = states(2, seed=3)
+        vault.commit(hot)
+        for seed in range(20):
+            vault.commit(states(4, seed=100 + seed))
+            vault.recall(hot)
+        assert vault.store.footprint()['l3_bytes'] <= 2 * shard
+        assert vault.store.stats['dropped'] > 0
+        recalled, _ = vault.recall(hot)
+        assert torch.allclose(recalled[:, 0], hot, atol=1e-5)
+        # Followed in place, the cold index is what a rebuild from disk gives.
+        backend = vault.index.backend
+        kept = backend.keys.clone(), backend.payload.clone()
+        vault.index.refresh(force=True)
+        assert torch.equal(kept[0], backend.keys) and torch.equal(kept[1], backend.payload)
         vault.close()
 
     def test_stats_carry_tiers_and_telemetry(self, tmp_path):

@@ -57,6 +57,11 @@ class TierBudget:
     routing key and the metadata columns — so the derived slot count is one
     the allocation actually fits inside rather than one that only accounts for
     the payload.
+
+    `l3_bytes` caps the disk tier by the size of its shard files. Once they
+    are full, a spill overwrites the least useful records that no warm tier
+    holds instead of growing; a store reopened under a smaller cap keeps what
+    it holds. `None` leaves the disk tier uncapped.
     """
 
     #: uid (8) + hits (4) + seen (4) + tag (4) + valid (1) + dirty (1).
@@ -64,7 +69,7 @@ class TierBudget:
 
     def __init__(self, dim=None, key_dim=None, l1_bytes=64 << 20,
                  l2_bytes=512 << 20, l1_slots=None, l2_slots=None,
-                 l1_dtype=torch.float32):
+                 l1_dtype=torch.float32, l3_bytes=None):
         if dim is None:
             raise ValueError("TierBudget needs the state width `dim`")
         self.dim = int(dim)
@@ -74,6 +79,7 @@ class TierBudget:
         self.l1_dtype = l1_dtype
         self.l1_bytes = int(l1_bytes)
         self.l2_bytes = int(l2_bytes)
+        self.l3_bytes = None if l3_bytes is None else int(l3_bytes)
         # L1's element width decides its own row cost: a bf16 slab buys twice
         # the slots from the same VRAM, and assuming fp32 would throw that
         # away. L2 is always fp32, since a pinned staging arena has no reason
@@ -95,10 +101,11 @@ class TierBudget:
             self.l2_bytes = self.l2_slots * self.l2_row_bytes
 
     def __repr__(self):
+        l3 = '' if self.l3_bytes is None else f", l3={self.l3_bytes >> 20} MiB"
         return (f"TierBudget(dim={self.dim}, key_dim={self.key_dim}, "
                 f"l1_dtype={self.l1_dtype}, row={self.row_bytes} B, "
                 f"l1={self.l1_slots} slots/{self.l1_bytes >> 20} MiB, "
-                f"l2={self.l2_slots} slots/{self.l2_bytes >> 20} MiB)")
+                f"l2={self.l2_slots} slots/{self.l2_bytes >> 20} MiB{l3})")
 
     def for_key_dim(self, key_dim, l1_dtype=None):
         """
@@ -117,6 +124,7 @@ class TierBudget:
             l1_bytes=self.l1_bytes, l2_bytes=self.l2_bytes,
             l1_slots=self.l1_slots if self._explicit[0] else None,
             l2_slots=self.l2_slots if self._explicit[1] else None,
+            l3_bytes=self.l3_bytes,
         )
 
 
@@ -411,7 +419,9 @@ class TieredStateStore:
                     if self.l3 is not None and io_workers > 0 else None)
         self._owns_io = self._io is not None
         self.async_max_rows = int(async_max_rows)
-        self.clock = 0
+        # Run on from the disk: against a restarted clock every record on it
+        # would read as used in the future, its age clamped to zero.
+        self.clock = 0 if self.l3 is None else self.l3._clock
         # Tier hit counts are not here: they are reductions over a score
         # matrix, so `VaultTelemetry` owns them and accumulates them on device.
         # A second copy kept here would be either a stale zero or the sync it
@@ -420,12 +430,19 @@ class TieredStateStore:
             'misses': 0,
             'promotions': 0, 'evictions_l1': 0, 'evictions_l2': 0,
             'writes': 0, 'merges': 0, 'transfer_rows': 0,
-            'spilled': 0, 'write_backs': 0,
+            'spilled': 0, 'write_backs': 0, 'dropped': 0,
         }
-        # Called with the rows a spill just appended to L3, so the cold index
-        # can grow by `O(batch)` instead of re-reading every key on disk.
+        # Called with the rows a spill just wrote to L3, appended or over
+        # dropped records, so the cold index follows by `O(batch)` instead of
+        # re-reading every key on disk.
         self._spill_hooks = []
         self._next_uid = 1 if self.l3 is None else self.l3._next_uid
+        # Records L3 may hold: whole shard files within `l3_bytes`.
+        self._l3_cap = (None if self.l3 is None or self.budget.l3_bytes is None else
+                        self.budget.l3_bytes // self.l3.shard_bytes * self.l3.shard_capacity)
+        self._victims = None
+        # Records being admitted: not yet resident, but no longer to be dropped.
+        self._incoming = np.zeros(0, dtype=np.int64)
 
     # -- bookkeeping -------------------------------------------------------- #
 
@@ -466,6 +483,24 @@ class TieredStateStore:
             uncommitted += int((slab.home[live, 0] < 0).sum())
         return cold + uncommitted
 
+    def resident_homes(self):
+        """
+        Flattened `(shard, slot)` of every record a warm tier already holds.
+
+        `shard * capacity + slot` is injective because a slot index is always
+        below the shard capacity, so one integer identifies a record.
+        """
+        stride = self.l3.shard_capacity
+        parts = []
+        for slab in (self.l1, self.l2):
+            if slab.fill == 0:
+                continue
+            home = slab.home[:slab.high]
+            live = home[home[:, 0] >= 0]
+            if live.size:
+                parts.append(live[:, 0] * stride + live[:, 1])
+        return np.concatenate(parts) if parts else np.zeros(0, dtype=np.int64)
+
     def footprint(self):
         return {'l1_bytes': self.l1.bytes, 'l2_bytes': self.l2.bytes,
                 'l3_bytes': 0 if self.l3 is None else self.l3.disk_bytes()}
@@ -496,7 +531,8 @@ class TieredStateStore:
                 self.l2 = self._shrink_or_grow(self.l2, int(l2_slots), self._demote_from_l2)
             self.budget = TierBudget(dim=self.dim, key_dim=self.key_dim,
                                      l1_dtype=self.l1_dtype,
-                                     l1_slots=self.l1.slots, l2_slots=self.l2.slots)
+                                     l1_slots=self.l1.slots, l2_slots=self.l2.slots,
+                                     l3_bytes=self.budget.l3_bytes)
         return self.budget
 
     def _shrink_or_grow(self, slab, slots, demote):
@@ -625,21 +661,7 @@ class TieredStateStore:
         homes = self.l2.home[idx]
         fresh = np.flatnonzero(homes[:, 0] < 0)
         if fresh.size:
-            take = victims[torch.from_numpy(fresh)]
-            rows = int(fresh.size)
-            meta = {
-                'uid': self.l2.uid[take].cpu().numpy().astype(np.uint64),
-                'hits': self.l2.hits[take].cpu().numpy().astype(np.uint32),
-                'last_access': np.full(rows, self.clock, dtype=np.uint32),
-                'energy': self.l2.values[take].pow(2).mean(dim=1).sqrt()
-                            .cpu().numpy().astype(np.float32),
-                'tag': self.l2.tag[take].cpu().numpy().astype(np.uint32),
-            }
-            written = self.l3.append(self.l2.values[take],
-                                     self.l2.keys[take], meta)
-            self.stats['spilled'] += rows
-            self._on_spill(self.l2.keys[take].clone(), written,
-                           self.l2.tag[take].cpu().numpy().astype(np.int64))
+            self._spill(victims[torch.from_numpy(fresh)])
 
         dirty = np.flatnonzero((homes[:, 0] >= 0)
                                & self.l2.dirty[victims].cpu().numpy())
@@ -650,8 +672,91 @@ class TieredStateStore:
         self.stats['write_backs'] += int(dirty.size)
         self.l2.drop(victims)
 
+    def _spill(self, take):
+        """
+        Write the fresh L2 rows `take` to L3: appended while the cap has room,
+        then over the least useful records no warm tier holds.
+        """
+        n = take.numel()
+        room = n if self._l3_cap is None else max(0, self._l3_cap - self.l3.count)
+        spots = self._l3_victims(n - room) if n > room else _EMPTY_LOC
+        if room + len(spots) < n:
+            # Every record left on disk is held by a warm tier: the least
+            # useful rows of the spill itself are the ones dropped.
+            order = torch.argsort(self.l2.utility(take, self.clock), descending=True,
+                                  stable=True)
+            take = take[order[:room + len(spots)]]
+            self.stats['dropped'] += n - take.numel()
+        values, keys = self.l2.values[take], self.l2.keys[take]
+        tags = self.l2.tag[take].cpu().numpy().astype(np.int64)
+        meta = {
+            'uid': self.l2.uid[take].cpu().numpy().astype(np.uint64),
+            'hits': self.l2.hits[take].cpu().numpy().astype(np.uint32),
+            'last_access': np.full(take.numel(), self.clock, dtype=np.uint32),
+            'energy': values.pow(2).mean(dim=1).sqrt().cpu().numpy().astype(np.float32),
+            'tag': tags.astype(np.uint32),
+        }
+        cut = min(room, take.numel())
+        if cut:
+            written = self.l3.append(values[:cut], keys[:cut],
+                                     {k: v[:cut] for k, v in meta.items()})
+            self._on_spill(keys[:cut], written, tags[:cut])
+        if len(spots):
+            self.l3.replace(spots, values[cut:], keys[cut:],
+                            {k: v[cut:] for k, v in meta.items()})
+            self.stats['dropped'] += len(spots)
+            self._on_spill(keys[cut:], spots, tags[cut:])
+        self.stats['spilled'] += take.numel()
+
+    def _l3_victims(self, n):
+        """
+        Up to `n` L3 locations to overwrite: the least useful records by the
+        eviction utility `(hits+1)/(age+1)`, among those no warm tier holds.
+
+        Ranking every record on each spill would read all of L3's metadata
+        per commit, so one ranking serves an eighth of the cap: later spills
+        take its candidates in order, skipping any that has been touched,
+        replaced or taken up by a warm tier since.
+        """
+        held = np.union1d(self.resident_homes(), self._incoming)
+        stride = self.l3.shard_capacity
+        found, ranked = [], False
+        while n > 0:
+            if self._victims is None or not len(self._victims[0]):
+                if ranked:
+                    break
+                self._victims = self._rank_l3(max(n, self._l3_cap // 8), held)
+                ranked = True
+            flat, uid, clock = self._victims
+            self._victims = (flat[n:], uid[n:], clock)
+            flat, uid = flat[:n], uid[:n]
+            # A compaction since the ranking may have shortened L3.
+            inside = flat < self.l3.count
+            flat, uid = flat[inside], uid[inside]
+            loc = np.stack((flat // stride, flat % stride), axis=1)
+            now = self.l3.meta_at(loc)
+            ok = ((now['uid'].astype(np.int64) == uid) & (now['last_access'] <= clock)
+                  & ~np.isin(flat, held))
+            found.append(loc[ok])
+            # Not overwritten until this returns: a second ranking must skip them.
+            held = np.union1d(held, flat[ok])
+            n -= int(ok.sum())
+        return np.concatenate(found) if found else _EMPTY_LOC
+
+    def _rank_l3(self, k, held):
+        """The `k` least useful L3 records outside `held`: `(flat, uid, clock)`."""
+        meta = self.l3.meta_matrix()
+        age = np.maximum(self.clock - meta['last_access'].astype(np.int64), 0)
+        utility = (meta['hits'] + 1.0) / (age + 1.0)
+        # Every shard but the last is full, so record `i` is at flat `i`.
+        utility[held[held < len(utility)]] = np.inf
+        k = min(int(k), int(np.isfinite(utility).sum()))
+        pick = np.argpartition(utility, k - 1)[:k] if k else np.zeros(0, dtype=np.int64)
+        pick = pick[np.argsort(utility[pick], kind='stable')]
+        return pick, meta['uid'][pick].astype(np.int64), self.clock
+
     def _on_spill(self, keys, locations, tags):
-        """Hook: rows just appended to L3. The index adds them incrementally."""
+        """Hook: rows just written to L3. The index follows them incrementally."""
         for callback in self._spill_hooks:
             callback(keys, locations, tags)
 
@@ -818,7 +923,9 @@ class TieredStateStore:
 
         Real `uid`, `hits` and `tag` come along: hardcoding zeros destroys the
         eviction utility `(hits+1)/(age+1)` a promoted row has earned, and
-        makes it invisible to a tag-filtered query.
+        makes it invisible to a tag-filtered query. A row whose record was
+        overwritten since it was read, to keep a capped L3 inside its bytes,
+        is not admitted: its home now holds another state.
         """
         # Under the store lock: an I/O worker reads and touches L3 while a
         # caller's write cascades down into it.
@@ -826,6 +933,15 @@ class TieredStateStore:
             return self._admit(values, keys, locations, meta)
 
     def _admit(self, values, keys, locations, meta=None):
+        locations = np.asarray(locations, dtype=np.int64).reshape(-1, 2)
+        if meta is not None and self.l3 is not None and len(locations):
+            same = (self.l3.meta_at(locations)['uid'].astype(np.int64)
+                    == meta['uid'].cpu().numpy())
+            if not same.all():
+                pick = torch.from_numpy(np.flatnonzero(same))
+                values, keys = values[pick.to(values.device)], keys[pick.to(keys.device)]
+                meta = {k: v[pick.to(v.device)] for k, v in meta.items()}
+                locations = locations[same]
         rows = values.shape[0]
         if rows == 0:
             return
@@ -834,14 +950,18 @@ class TieredStateStore:
         if rows > self.l1.slots:
             keep = slice(rows - self.l1.slots, rows)
             values, keys = values[keep], keys[keep]
-            locations = np.asarray(locations, dtype=np.int64).reshape(-1, 2)[keep]
+            locations = locations[keep]
             if meta is not None:
                 meta = {k: v[keep] for k, v in meta.items()}
             rows = values.shape[0]
         clock = self.tick()
+        if self.l3 is not None:
+            # Not resident until written below, so the cascade must not drop them.
+            self._incoming = locations[:, 0] * self.l3.shard_capacity + locations[:, 1]
         slots, victims = self.l1.free_slots(rows, clock)
         if victims.numel():
             self._demote_from_l1(victims)
+        self._incoming = np.zeros(0, dtype=np.int64)
         target = slots[:rows]
         if meta is None:
             uid = torch.zeros(rows, dtype=torch.int64, device=self.device)
@@ -849,7 +969,7 @@ class TieredStateStore:
         else:
             uid, hits, tag = meta['uid'], meta['hits'], meta['tag']
         self.l1.write(target, values, keys, uid, clock, hits=hits, tag=tag,
-                      home=np.asarray(locations, dtype=np.int64).reshape(-1, 2))
+                      home=locations)
 
     def flush(self):
         """Push every resident row down to disk, so a restart finds them."""
