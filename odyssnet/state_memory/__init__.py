@@ -39,7 +39,8 @@ and what the machinery does and does not claim.
 from .context import ContextHasher
 from .knowledge import (KnowledgeBatch, KnowledgeOdyssWrapper, KnowledgeReader,
                         KnowledgeTable, knowledge_of)
-from .planner import MemoryPlan, plan_memory, probe_hardware, rebalance
+from .planner import (MemoryPlan, budget_bytes, parse_bytes, plan_memory,
+                      probe_hardware, rebalance, share_of)
 from .bridge import (AttentionSegmentBridge, BridgeStrategy,
                      GatedResidualBridge, build_bridge)
 from .codec import (FloatCodec, Int8AffineCodec, StateCodec, build_codec,
@@ -83,5 +84,8 @@ __all__ = [
     'MemoryPlan',
     'probe_hardware',
     'rebalance',
+    'parse_bytes',
+    'share_of',
+    'budget_bytes',
     'knowledge_of',
 ]

@@ -37,13 +37,13 @@ def unit(rows, dim, seed=0):
 def test_plan_without_a_vault_is_the_table_plan():
     p = plan_memory(1 << 20, 64, hardware=HW)
     assert p.vault is None and p.vault_l1_bytes == 0
-    assert p.l1_bytes == min(int(HW['vram'] * 0.9), (1 << 20) * 65 * 4)
+    assert p.l1_bytes == min(HW['vram'], (1 << 20) * 65 * 4)
 
 
 @pytest.mark.parametrize('rows', [1 << 16, 1 << 24])
 def test_table_and_vault_share_one_budget(rows, tmp_path):
     p = plan_memory(rows, 64, root=str(tmp_path), hardware=HW, vault_dim=256)
-    l1_all, l2_all = int(HW['vram'] * 0.9), int(HW['ram'] * 0.5)
+    l1_all, l2_all = HW['vram'], int(HW['ram'] * 0.5)
     assert p.l1_bytes + p.vault_l1_bytes <= l1_all
     assert p.l2_bytes + p.vault_l2_bytes <= l2_all
     table = rows * 65 * 4
@@ -56,7 +56,7 @@ def test_table_and_vault_share_one_budget(rows, tmp_path):
 
 def test_a_vault_that_expects_many_states_takes_what_the_table_leaves():
     p = plan_memory(1 << 16, 64, hardware=HW, vault_dim=256, vault_states=10 ** 7)
-    l1_all = int(HW['vram'] * 0.9)
+    l1_all = HW['vram']
     assert p.l1_bytes == (1 << 16) * 65 * 4
     assert p.vault_l1_bytes == l1_all - p.l1_bytes
 
@@ -65,7 +65,7 @@ def test_a_vault_takes_only_the_states_it_expects():
     p = plan_memory(1 << 24, 64, hardware=HW, vault_dim=256, vault_states=1000)
     b = p.vault_budget()
     assert isinstance(b, TierBudget) and b.l1_slots == 1000
-    assert p.l1_bytes == int(HW['vram'] * 0.9) - 1000 * b.row_bytes
+    assert p.l1_bytes == HW['vram'] - 1000 * b.row_bytes
     assert 'vault' in str(p) and 'table' in str(p)
 
 

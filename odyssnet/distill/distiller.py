@@ -198,34 +198,12 @@ class Distiller:
     def rebalance(self, **kw):
         """
         Re-split the table's and the vault's bytes by what training has read
-        (`odyssnet.state_memory.rebalance`). Batches the loader prefetched
-        point into the old placement, so they are gathered again.
+        (`odyssnet.state_memory.rebalance`). Batches the loader prefetched are
+        gathered again by the table when they are used.
         """
         if not (self.knowledge and self.vault is not None):
             return None
-        pending = []
-        if self._thread is not None:
-            self._stop.set()
-            self._thread.join()
-            self._thread = None
-            while True:
-                try:
-                    pending.append(self._queue.get_nowait())
-                except queue.Empty:
-                    break
-        self.kw.table.drain()
-        split = rebalance(self.kw.table, self.vault, **kw)
-        for b in pending:
-            if not isinstance(b, BaseException):
-                b['knowledge'] = self.kw.table.prefetch(b['addr'], count=False)
-        if self._prefetch:
-            self._stop.clear()
-            self._queue = queue.Queue(maxsize=max(self._prefetch, len(pending)))
-            for b in pending:
-                self._queue.put(b)
-            self._thread = threading.Thread(target=self._loader, daemon=True)
-            self._thread.start()
-        return split
+        return rebalance(self.kw.table, self.vault, **kw)
 
     # -- training ----------------------------------------------------------- #
 

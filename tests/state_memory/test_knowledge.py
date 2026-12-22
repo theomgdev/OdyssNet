@@ -69,9 +69,11 @@ def test_placement_puts_the_most_counted_rows_in_l1():
 
 @pytest.mark.parametrize('io_workers', [0, 1])
 @pytest.mark.parametrize('on_disk', [False, True])
-def test_pipelined_steps_match_a_serial_table(tmp_path, io_workers, on_disk):
+@pytest.mark.parametrize('replace', [False, True])
+def test_pipelined_steps_match_a_serial_table(tmp_path, io_workers, on_disk, replace):
     """Prefetching the next batch before stepping the current one must give
-    exactly what a table with one batch in flight gives."""
+    exactly what a table with one batch in flight gives, also when the table
+    is re-placed while that batch is in flight."""
     g = torch.Generator().manual_seed(0)
     init = torch.randn(1000, DIM, generator=g)
     a = table(tmp_path if on_disk else None, io_workers=io_workers)
@@ -95,6 +97,9 @@ def test_pipelined_steps_match_a_serial_table(tmp_path, io_workers, on_disk):
             u = torch.zeros(len(batch.uniq), DIM).index_add_(
                 0, batch.inverse.reshape(-1), grads[i].reshape(-1, DIM))
             t.step(batch, r, u)
+        if replace and i % 3 == 1:
+            a.resize(l1_bytes=(50 + 40 * (i % 2)) * (DIM + 1) * 4,
+                     l2_bytes=(400 - 100 * (i % 2)) * (DIM + 1) * 4)
     a.flush()
     assert torch.allclose(a.read(torch.arange(1000)), b.read(torch.arange(1000)))
 
@@ -157,7 +162,7 @@ def test_plan_fills_vram_then_ram_then_disk():
     p = plan_memory(1 << 27, 63, device='cuda', root='x', hardware=hw,
                     reserve_vram=2 << 30)
     assert p.row_bytes == 256
-    assert p.l1_bytes == int((10 << 30) * 0.9) - (2 << 30)
+    assert p.l1_bytes == (10 << 30) - (2 << 30)
     assert p.l2_bytes == 16 << 30
     assert p.l3_rows > 0 and p.l1_rows + p.l2_rows + p.l3_rows == 1 << 27
     assert 'L3 disk' in str(p)
@@ -296,6 +301,31 @@ def test_cuda_resize_needs_one_l1_and_keeps_rows():
     torch.cuda.synchronize()
     assert torch.cuda.max_memory_allocated() - base < l1 // 2
     assert torch.equal(t.read(torch.arange(rows)).cpu(), init)
+
+
+def test_budgets_parse_as_bytes_or_shares():
+    from odyssnet.state_memory import budget_bytes, parse_bytes, share_of
+    assert parse_bytes('12G') == 12 << 30 and parse_bytes('512MiB') == 512 << 20
+    assert parse_bytes('1.5T') == int(1.5 * (1 << 40)) and parse_bytes(4096) == 4096
+    assert share_of('max') == 1.0 and share_of('80%') == 0.8 and share_of('2G') is None
+    assert budget_bytes('max', 1000, headroom=0.1) == 900
+    assert budget_bytes('25%', 1000, headroom=0.1) == 250
+    assert budget_bytes('1K', 1000) == 1024
+
+
+@CUDA
+def test_cuda_l1_follows_the_device(tmp_path):
+    rows = 1 << 16
+    init = torch.randn(rows, DIM, generator=torch.Generator().manual_seed(3))
+    t = table(tmp_path, rows=rows, l1_bytes='max', l2_bytes=0, device='cuda')
+    t.write(torch.arange(rows), init)
+    assert t.l1_rows == 0
+    t.after_step()
+    assert t.l1_rows == rows                  # the card holds all of it
+    assert torch.equal(t.read(torch.arange(rows)).cpu(), init)
+    small = table(rows=rows, l1_bytes='0.001%', device='cuda')
+    small.after_step()
+    assert small.l1_rows == 0                 # a share that leaves nothing
 
 
 @CUDA

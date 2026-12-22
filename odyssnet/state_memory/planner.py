@@ -24,6 +24,44 @@ import torch
 
 from .tiers import TierBudget
 
+_UNITS = {'': 1, 'B': 1, 'K': 1 << 10, 'M': 1 << 20, 'G': 1 << 30, 'T': 1 << 40}
+
+
+def parse_bytes(spec):
+    """Bytes from `12 << 30`, `'12G'`, `'512M'` or `'1.5T'`."""
+    if isinstance(spec, str):
+        text = spec.strip().upper().removesuffix('IB').removesuffix('B')
+        unit = text[-1:] if text[-1:] in _UNITS else ''
+        return int(float(text[:len(text) - len(unit)]) * _UNITS[unit])
+    return int(spec)
+
+
+def share_of(spec):
+    """
+    The share of a device a budget asks for: `'max'` is 1, `'80%'` is 0.8. A
+    budget in bytes asks for no share, and gets `None`.
+    """
+    if isinstance(spec, str):
+        text = spec.strip().lower()
+        if text == 'max':
+            return 1.0
+        if text.endswith('%'):
+            return float(text[:-1]) / 100
+    return None
+
+
+def budget_bytes(spec, available, headroom=0.0):
+    """
+    Bytes for a budget against `available`: a share of it, or the bytes
+    given. `'max'` keeps `headroom` of `available` back.
+    """
+    share = share_of(spec)
+    if share is None:
+        return parse_bytes(spec)
+    if share >= 1:
+        share -= headroom
+    return max(0, int(available * share))
+
 
 def _ram_available():
     try:
@@ -86,7 +124,7 @@ class MemoryPlan:
     """
 
     def __init__(self, rows, row_bytes, l1_bytes, l2_bytes, hardware, notes,
-                 vault=None):
+                 vault=None, l1_spec=None):
         self.rows, self.row_bytes = rows, row_bytes
         self.l1_bytes, self.l2_bytes = l1_bytes, l2_bytes
         self.l1_rows = min(rows, l1_bytes // row_bytes) if row_bytes else 0
@@ -94,12 +132,16 @@ class MemoryPlan:
         self.l3_rows = rows - self.l1_rows - self.l2_rows
         self.hardware, self.notes = hardware, notes
         self.vault = vault
+        self.l1_spec = l1_spec
         self.vault_l1_bytes = vault['l1_bytes'] if vault else 0
         self.vault_l2_bytes = vault['l2_bytes'] if vault else 0
 
     def table_kwargs(self):
-        """Arguments for `KnowledgeTable` (`l1_bytes`, `l2_bytes`)."""
-        return {'l1_bytes': self.l1_bytes, 'l2_bytes': self.l2_bytes}
+        """
+        Arguments for `KnowledgeTable` (`l1_bytes`, `l2_bytes`). An L1 that
+        follows the device is passed as its share, for the table to size.
+        """
+        return {'l1_bytes': self.l1_spec or self.l1_bytes, 'l2_bytes': self.l2_bytes}
 
     def vault_budget(self):
         """The vault's `TierBudget`, for `StateVault(budget=...)`."""
@@ -135,20 +177,24 @@ class MemoryPlan:
 
 
 def plan_memory(rows=0, dim=0, device='cpu', root=None, trainable=True,
-                dtype=torch.float32, reserve_vram=0, vram_fraction=0.9,
-                ram_fraction=0.5, hardware=None, vault_dim=None, vault_states=None,
+                dtype=torch.float32, vram='max', ram='50%', reserve_vram=0,
+                hardware=None, vault_dim=None, vault_states=None,
                 vault_key_dim=None, vault_l1_dtype=torch.float32, vault_share=0.25):
     """
     Split a `rows x dim` table and, optionally, a vault across VRAM, pinned
     RAM and disk, from one budget.
 
     Args:
-        reserve_vram (int): Bytes the core, its optimizer and one step's
-            activations need — `measure_peak_vram` of a training step, plus
-            the weights. L1 is what is left of `vram_fraction` of free VRAM.
-        ram_fraction (float): Share of available RAM to pin for L2. Pinned
-            pages cannot be swapped, so the rest is left to the OS and to the
-            data pipeline.
+        vram: The table's L1. A share of the card (`'max'`, `'80%'`) makes it
+            follow the device: the table measures what the run needs once a
+            step has run and fills the rest of that share (`KnowledgeTable`),
+            so nothing has to be reserved by hand, and the split printed is an
+            estimate from the VRAM free now. Bytes (`'2G'`) fix it.
+        ram: Pinned RAM for L2, as a share of the RAM available now (`'max'`
+            keeps a tenth back) or bytes. Pinned pages cannot be swapped, so
+            what is not given is left to the OS and the data pipeline.
+        reserve_vram (int): Bytes the estimate of a following L1 holds back
+            for the core, its optimizer and a step (`measure_peak_vram`).
         hardware (dict, optional): Override `probe_hardware`, to plan for a
             machine other than this one.
         vault_dim (int, optional): State width of a `StateVault` sharing the
@@ -170,8 +216,12 @@ def plan_memory(rows=0, dim=0, device='cpu', root=None, trainable=True,
     row_bytes = (int(dim) + (1 if trainable else 0)) * elem if dim else 0
     total = int(rows) * row_bytes
     notes = []
-    l1_all = max(0, int(hw['vram'] * vram_fraction) - int(reserve_vram))
-    l2_all = int(hw['ram'] * ram_fraction)
+    follow = torch.device(device).type == 'cuda' and share_of(vram) is not None
+    if share_of(vram) is not None:
+        l1_all = max(0, budget_bytes(vram, hw['vram']) - int(reserve_vram))
+    else:
+        l1_all = parse_bytes(vram)
+    l2_all = budget_bytes(ram, hw['ram'], headroom=0.1)
     if root is None and total:
         # Without a root the table's master copy lives in host RAM too.
         l2_all = max(0, l2_all - total)
@@ -207,7 +257,11 @@ def plan_memory(rows=0, dim=0, device='cpu', root=None, trainable=True,
         notes.append("disk tier larger than free disk once filled; shrink rows")
     if torch.device(device).type == 'cuda' and hw['vram'] and l1 + v1 == 0:
         notes.append("reserve_vram leaves no room for L1")
-    return MemoryPlan(int(rows), row_bytes, l1, l2, hw, notes, vault=vault)
+    if follow and total:
+        notes.append(f"L1 follows the device up to {vram} of it, once a step has "
+                     f"been measured; the split above is an estimate")
+    return MemoryPlan(int(rows), row_bytes, l1, l2, hw, notes, vault=vault,
+                      l1_spec=vram if follow else None)
 
 
 def _split(budget, items, floors=(0, 0), caps=(None, None)):
