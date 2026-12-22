@@ -254,3 +254,63 @@ def test_distiller_runs_table_and_vault_and_rebalances(tmp_path):
     assert vault.store.distinct == stored            # evaluation does not commit
     assert after['kl'] < before['kl']
     assert stored > 0 and model.commit_on
+
+
+# -- a vault at token granularity ---------------------------------------------- #
+
+def vault():
+    return StateVault(24, top_k=4, write_threshold=0.0, merge_threshold=0.0,
+                      io_workers=0, budget=TierBudget(dim=24, l1_slots=256, l2_slots=16))
+
+
+def test_a_strided_call_reads_each_token_and_its_rows_once():
+    x = torch.randint(0, V, (2, 5))
+    t = KnowledgeTable(512, 8)
+    h = ContextHasher(512)
+    t.write(torch.arange(512), torch.randn(512, 8))
+
+    def run(model, steps=10):
+        model.reset_state(2)
+        with torch.no_grad():
+            return model(x, steps=steps)[0]
+
+    def strided():
+        return StatefulOdyssWrapper(core(), vault(), stride=2, recall_on=False,
+                                    commit_on=False)
+
+    assert torch.allclose(run(strided()), run(core()), atol=1e-6)
+    read = run(KnowledgeOdyssWrapper(core(), t, h))
+    assert torch.allclose(run(KnowledgeOdyssWrapper(strided(), t, h)), read, atol=1e-6)
+    assert not torch.allclose(read, run(core()))
+    with pytest.raises(ValueError):
+        run(strided(), steps=15)                # three steps a token, two a stride
+
+
+def test_a_strided_call_commits_every_chunk_under_where_it_started():
+    model = StatefulOdyssWrapper(core(), vault(), stride=2, recall_on=False,
+                                 commit_key='start')
+    x = torch.randint(0, V, (2, 3))
+    h0 = torch.randn(2, 24)
+    model(x, steps=6, current_state=h0)
+    assert model.vault.store.distinct == 6      # three tokens, two rows
+    with torch.no_grad():
+        _, h1 = core()(x[:, :1], steps=2, current_state=h0)
+    recalled, _ = model.vault.recall(h0)
+    assert torch.allclose(recalled[:, 0], h1, atol=1e-5)
+
+
+def test_next_files_where_the_core_was_a_token_past_the_one_it_reads():
+    model = StatefulOdyssWrapper(core(), vault(), stride=2, recall_on=False,
+                                 commit_key='next')
+    x = torch.randint(0, V, (2, 3))
+    h0 = torch.randn(2, 24)
+    model(x, steps=6, current_state=h0)
+    assert model.vault.store.distinct == 4      # no chunk before the first
+    with torch.no_grad():
+        _, h2 = core()(x[:, :2], steps=4, current_state=h0)
+    recalled, _ = model.vault.recall(h0)
+    assert torch.allclose(recalled[:, 0], h2, atol=1e-5)
+    model.reset_state(2)
+    model(x[:, :1], steps=2, current_state=h0)
+    assert model.vault.store.distinct == 4
+
