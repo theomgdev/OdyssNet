@@ -4,6 +4,24 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.10.0] — 2026-12-23
+
+What the knowledge table knows, and a text read into memory without a teacher (`research/runs/2026-12-23-table-knowledge.md`).
+
+### Added
+- **`read_tokens(model, tokens)`** reads a text into whatever memory wraps a core, with the weights frozen and no teacher: the table rows a chunk addresses step on its next-token NLL, and a vault commits while its `commit_on` is set. It reads `(L,)` or `(B, L)` streams from a cold state and returns their NLL with each chunk scored before anything learns from it; `hash_tokens=` addresses the table by other ids. `Distiller.read` is `read_tokens` with the teacher's ids as addresses, and `stateful_of(model)` finds the vault wrapper in either stacking order.
+- **`commit_key='next'`** files a state under the one the chunk before it started from, so with a one-token `stride` a recall made before a token returns where the core went after the next one. With a stride the knowledge wrapper goes outside: `KnowledgeOdyssWrapper(StatefulOdyssWrapper(core, vault, stride=1), table, hasher)`.
+- `examples/advanced/convergence_reading_recall.py`: bios of 64 people the weights never met, read at inference with the weights frozen, then asked three ways. The table answers 0.59 in the words read and 0.17-0.33 in other words (chance 0.10, seeds 42 and 123); the vault alone stays at chance.
+- `run_teacher(harvest_tokens=)` harvests only the first that many tokens and caches the teacher's predictions on all of them.
+
+### Changed
+- `experiment_distill.py --mode teach` keeps the tail `Distiller` evaluates on out of the table and starts the table's rows at zero (`harvest` defaults to false). A harvest of the training text teaches the student to trust rows that new text finds written by other contexts: on the Dec 19 run it gives held-out KL 3.65 against 2.74 without a table, and rows trained from zero give 2.62. `--harvest true` keeps a memory of the corpus the teacher read.
+- `Distiller.read` commits to a vault only while the vault's `commit_on` is set.
+
+### Fixed
+- A strided `StatefulOdyssWrapper` gave every chunk the call's whole token tensor and committed once, after the last chunk. It now cuts token ids and `x_extra` with their steps and commits after every chunk, on one graph.
+- The Dec 19 held-out KL of 1.85, and in 4.6.0 the translated 2B table's 60% of the table's gain and one read taking NLL from 4.28 to 3.47, came from harvests that had read the held-out tail. On a table that never read it, one read takes a text's NLL from 4.95 to 3.08. The README, `docs/KNOWLEDGE.md`, `docs/LIBRARY.md` and `research/` now say which text a table had read.
+
 ## [4.9.0] — 2026-12-23
 
 A sparse chaos core, so the same synapses can buy more neurons (`research/runs/2026-12-23-sparse-core.md`).
