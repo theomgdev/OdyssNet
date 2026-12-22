@@ -834,3 +834,15 @@ class StatefulOdyssWrapper(nn.Module):
     @property
     def device(self):
         return self.model.device
+
+
+def stateful_of(model):
+    """
+    The `StatefulOdyssWrapper` in `model`, found through any wrapper that
+    holds its inner model as `.model`, or `None`.
+    """
+    for _ in range(8):
+        if model is None or isinstance(model, StatefulOdyssWrapper):
+            return model
+        model = model.__dict__.get('_modules', {}).get('model')
+    return None

@@ -1,8 +1,8 @@
 """
 One memory budget for a knowledge table and a StateVault: the plan that
 splits it, resizing either side without losing what it holds, the rebalance
-that moves bytes to whoever reads more per byte, and the two wrappers
-stacked on one core.
+that moves bytes to whoever reads more per byte, the two wrappers
+stacked on one core, and a text read into both at inference time.
 """
 
 import numpy as np
@@ -15,7 +15,8 @@ from odyssnet.distill import Distiller, FunctionTeacher, run_teacher
 from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper,
                                    KnowledgeTable, StatefulOdyssWrapper,
                                    StateVault, TieredStateStore, TierBudget,
-                                   knowledge_of, plan_memory, rebalance)
+                                   knowledge_of, plan_memory, read_tokens,
+                                   rebalance, stateful_of)
 
 HW = {'vram': 1 << 30, 'ram': 4 << 30, 'disk': 100 << 30}
 V = 30
@@ -314,3 +315,30 @@ def test_next_files_where_the_core_was_a_token_past_the_one_it_reads():
     model(x[:, :1], steps=2, current_state=h0)
     assert model.vault.store.distinct == 4
 
+
+# -- reading at inference time ------------------------------------------------- #
+
+def test_reading_keeps_a_text_in_the_table_and_the_vault_alone():
+    t = KnowledgeTable(512, 8, lr=0.3)
+    model = KnowledgeOdyssWrapper(StatefulOdyssWrapper(core(), vault(), stride=1), t,
+                                  ContextHasher(512))
+    holder = stateful_of(model)
+    assert holder is model.model and stateful_of(core()) is None
+    text = torch.randint(0, V, (2, 12))
+    weights = {k: v.clone() for k, v in model.state_dict().items()}
+    cold = read_tokens(model, text, seq_len=5, learn=False)
+    assert holder.vault.store.distinct == 0 and t.counts.sum() == 0
+    assert cold['tokens'] == 22
+    read_tokens(model, text, seq_len=5)
+    assert holder.vault.store.distinct > 0 and holder.commit_on and model.training
+    assert t.read(torch.unique(model.hasher(text))).abs().sum() > 0
+    assert read_tokens(model, text, seq_len=5, learn=False)['nll'] < cold['nll']
+    assert all(torch.equal(v, model.state_dict()[k]) for k, v in weights.items())
+    assert all(p.requires_grad for p in model.parameters())
+
+    alone = StatefulOdyssWrapper(core(), vault(), commit_on=False)
+    read_tokens(alone, text)
+    assert alone.vault.store.distinct == 0      # a vault told not to commit does not
+    alone.commit_on = True
+    read_tokens(alone, text, seq_len=4)
+    assert alone.vault.store.distinct > 0
