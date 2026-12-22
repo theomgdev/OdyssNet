@@ -173,6 +173,10 @@ def open_run(run, device, table_mode='r', weights=None, args=None):
     out = out_dir(args) if args is not None else run
     vocab = VocabMap.load(os.path.join(run, 'vocab.npz'))
     core = student_for(cfg, vocab.size, device)
+    if getattr(args, 'compile', False):
+        # The bound method, not the module: the wrappers, checkpoints and
+        # state resets all reach the real core.
+        core.forward = torch.compile(core.forward)
     model = core
     root = os.path.join(run, 'table')
     if use_table and os.path.abspath(out) != os.path.abspath(run):
@@ -649,6 +653,9 @@ def parse_args():
                    help="the table's files and the vault's shards: a share of free disk "
                         "('max', '50%%') or bytes ('100G'); default max")
     g = p.add_argument_group('memory arms (train, eval, gen, align)')
+    g.add_argument('--compile', action='store_true',
+                   help='torch.compile the core (the step is launch-bound; warmup '
+                        'takes minutes, and each new batch shape compiles again)')
     g.add_argument('--table', choices=('on', 'off'), default='on',
                    help='read the knowledge table (off: the same student without it)')
     g.add_argument('--vault', choices=('on', 'off'), default='off',
