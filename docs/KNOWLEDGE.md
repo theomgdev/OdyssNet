@@ -150,7 +150,7 @@ TeacherCache ──► Distiller ──► student core + reader + table rows
 checkpoints whose text decoder `AutoModelForCausalLM` does not map
 (Qwen3.5). `FunctionTeacher` wraps any callable, which is how the tests and the
 knowledge probe use oracles. The end-to-end script is
-`examples/advanced/experiment_distill.py` (`--mode plan|teach|train|eval|gen`,
+`examples/advanced/experiment_distill.py` (`--mode plan|teach|train|eval|gen|read`,
 `--mode sft|dpo|grpo` to align the student afterwards, and `--mode smoke` for
 the whole loop on CPU).
 
@@ -169,6 +169,12 @@ the whole loop on CPU).
   free — scores it on a held-out tenth (`.score`: R², cosine), and
   `dst.merge(src, translator=tr)` folds the translated rows in. `fit(src, dst)`
   takes any paired states, `save`/`load` keep the map.
+- `distiller.read(tokens)` learns a text into the table at inference time:
+  next-token NLL on the text, row-wise Adagrad on the rows it addresses, the
+  weights frozen, and a wrapping vault committing what it sees. It returns the
+  text's NLL with each chunk scored before it is learned from; `learn=False`
+  only scores. `experiment_distill.py --mode read --text notes.txt` reads a
+  file into a run's table and saves it.
 
 ## Measured
 
@@ -249,6 +255,22 @@ held-out rows), and evaluated on the run's held-out KL to the 0.8B teacher.
 Translated, the bigger teacher's rows recover 60% of what the student's own
 table gives over no table; untranslated they are worse than nothing.
 
+Reading at inference time (`distiller.read`, the same student and table): a
+4,096-token stretch of held-out text, read with no teacher and the weights
+frozen, against another held-out stretch it never read.
+
+| reads of text A | NLL on A | NLL on B (unread) |
+|---|---|---|
+| 0 | 4.282 | 4.252 |
+| 1 | 3.473 | 4.206 |
+| 2 | 3.053 | 4.203 |
+| 3 | 2.755 | 4.207 |
+
+The first read also scores 4.217 on A as it goes, below the 4.282 of a cold
+read, since later chunks find rows earlier chunks wrote. The whole probe, ten
+passes over 4,096 tokens plus copying and opening the 2 GB table, took 46 s
+at a 3.1 GB VRAM peak.
+
 ## Not claimed
 
 - The probe's facts are exactly addressable by a two-token context. Real text
@@ -262,5 +284,8 @@ table gives over no table; untranslated they are worse than nothing.
   distilled from, which favours the 0.8B rows. Whether the 2B rows carry
   knowledge the 0.8B ones lack is not separated: merged with the student's own
   table, NLL on the corpus moves from 3.968 to 3.966.
+- Reading lowers NLL on the text read; that is memory of the text. Whether
+  it answers questions about what was read, phrased differently, is not
+  measured.
 - Hash collisions share a row; more rows or more heads dilute them, and no
   collision handling beyond that exists.

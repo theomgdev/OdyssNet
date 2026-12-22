@@ -16,6 +16,9 @@ knowledge table spread over VRAM, RAM and disk.
     python experiment_distill.py --mode eval --run runs/qwen
     python experiment_distill.py --mode gen  --run runs/qwen --prompt "Once upon a time"
 
+    # learn a document into the table at inference time; the weights stay put
+    python experiment_distill.py --mode read --run runs/qwen --text notes.txt
+
     # 5. align it (optional): instructions, preference pairs, the teacher as judge
     python experiment_distill.py --mode sft  --run runs/qwen \\
         --sft-data HuggingFaceH4/ultrachat_200k --split train_sft --steps 3000
@@ -270,6 +273,24 @@ def mode_gen(args, decode=None, encode=None):
     print(args.prompt + decode(ids))
 
 
+def mode_read(args, tokens=None):
+    """Learn a text into the table with the weights frozen; its NLL before and after."""
+    cfg, d = open_run(args.run, args.device, weights=args.weights, args=args)
+    if not d.knowledge:
+        sys.exit("reading learns into the table; this run has none")
+    if tokens is None:
+        import transformers
+        tok = transformers.AutoTokenizer.from_pretrained(cfg['teacher'])
+        tokens = tokenize(tok, args, parse_bytes(args.tokens))
+    before = d.read(tokens, learn=False)
+    for _ in range(args.passes):
+        d.read(tokens)
+    after = d.read(tokens, learn=False)
+    d.kw.table.save()
+    print(f"read {before['tokens']:,} tokens  nll {before['nll']:.4f} -> {after['nll']:.4f}")
+    return before, after
+
+
 # -- alignment ------------------------------------------------------------------- #
 
 def as_text(value):
@@ -491,6 +512,8 @@ def mode_smoke(args):
         mode_train(smoke)
         mode_gen(smoke, encode=lambda s: tokens[:6].tolist(),
                  decode=lambda ids: ' ' + ' '.join(map(str, ids)))
+        before, after = mode_read(smoke, tokens=tokens[-600:])
+        assert after['nll'] < before['nll'], (before, after)
         # The memory arms on the same teacher pass: no table, and table + vault
         # sharing one budget, each in its own directory.
         for name, arm in (('no_table', {'table': 'off'}),
@@ -525,8 +548,8 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--mode', default='smoke',
-                   choices=['plan', 'teach', 'train', 'eval', 'gen', 'sft', 'dpo', 'grpo',
-                            'smoke'])
+                   choices=['plan', 'teach', 'train', 'eval', 'gen', 'read', 'sft', 'dpo',
+                            'grpo', 'smoke'])
     p.add_argument('--run', default=None, help='run directory')
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     g = p.add_argument_group('teacher pass')
@@ -596,6 +619,7 @@ def parse_args():
     g.add_argument('--prompt', default='Once upon a time')
     g.add_argument('--length', type=int, default=80)
     g.add_argument('--sample-temperature', type=float, default=0.8)
+    g.add_argument('--passes', type=int, default=1, help='times read goes over --text')
     args = p.parse_args()
     if args.mode not in ('plan', 'smoke') and not args.run:
         p.error('--run is required')
@@ -617,7 +641,7 @@ def main():
     set_seed(42)
     args = parse_args()
     {'plan': mode_plan, 'teach': mode_teach, 'train': mode_train, 'eval': mode_eval,
-     'gen': mode_gen, 'sft': mode_sft, 'dpo': mode_dpo, 'grpo': mode_grpo,
+     'gen': mode_gen, 'read': mode_read, 'sft': mode_sft, 'dpo': mode_dpo, 'grpo': mode_grpo,
      'smoke': mode_smoke}[args.mode](args)
 
 
