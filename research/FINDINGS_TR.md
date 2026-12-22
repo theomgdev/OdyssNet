@@ -161,11 +161,27 @@ Ayrıntılı anlatım: [runs/2026-12-23-table-knowledge_TR.md](runs/2026-12-23-t
 
 **Gösterdiği:** bir metnin tabloya bıraktığı bilgiye başka sözcüklerle de ulaşılabiliyor; bunu kişinin adının adreslediği satır sağlıyor ve ağırlıkların yalnızca onu okumayı öğrenmesi gerekti. Duruma göre bulunan kasa tek başına şansta kalıyor, çünkü bir sorunun durumları biyografininkilere benzemiyor.
 
+## 18. Damıtmada token başına adım (23 Aralık 2026)
+
+Tam anlatım: [runs/2026-12-23-steps-per-token_TR.md](runs/2026-12-23-steps-per-token_TR.md). 19 Aralık'ın tablosuz öğrencisi dört `think_gap` değerinde, her biri 2.000 adım; yani her derinlik aynı 4.096.000 tokenı görüyor.
+
+- En iyi derinlik token başına bir fazladan adım: dışarıda tutulan KL 2.74; hiç fazladan adım olmadan 3.78, üç adımla 3.42.
+- Derin açılımlar yalnızca daha yavaş değil, eğitilmesi de daha zor: üç fazladan adımla kayıp 700 adım yerinde sayıp ancak sonra düşüyor, yedi adımla kayıp sıçraması freni beslendiği halde 250. adımdan sonra ıraksıyor.
+- Adımları token başına dağıtan bir kural, eğitilebilen derin açılımları beklemek zorunda.
+
+## 19. Duruma bağlı tablo okuması (23 Aralık 2026)
+
+Tam anlatım: [runs/2026-12-23-state-gate_TR.md](runs/2026-12-23-state-gate_TR.md). Çekirdeğin durumu, birden başlayan bir kapı üzerinden, bir tokenın okuduğu her satırı ölçekliyor.
+
+- Kapı, hasat edilmiş bir tabloda dışarıda tutulan KL'de 0.08 nat değerinde (başka metnin hasadında 2.70'ten 2.62'ye, eğitim metninin hasadında 3.65'ten 3.58'e), sıfırdan eğitilen satırlarda ise hiçbir şey kazandırmıyor (2.62); en iyi tablo hâlâ bu.
+- Eğitim metni hasadının zararını geri almıyor: öğrenci eğitilirken kısması gereken bir satırla hiç karşılaşmıyor.
+- Kapı kütüphanenin dışında kalıyor.
+
 ## Açık sorular
 
 - Eğitim metninin hasadı öğrenciye satırlara güvenmeyi öğretiyor; oysa yeni metinde o satırları başka bağlamlar yazmış. Kat dışı (out-of-fold) bir hasat belleğini zararsız korur mu, okumadığı metinde bir hasat hangi külliyat boyutundan itibaren sıfırdan eğitilen satırları geçer?
 - CPU'da soğuk diskten okunan, RAM'den büyük bir tablo aramalarda sayfa önbelleğindekinin 20 katına mal oluyor, önden getirme de bunun yarısından fazlasını 20 ms'lik hesabın arkasına saklıyor. Adımı daha kısa olan bir GPU koşusuna maliyeti ne, paralel disk okumaları bunu düşürür mü?
-- Kalite ve hız çekirdek boyutuyla (10M ile 1B arası), derlem boyutuyla ve düşünme adımlarıyla nasıl ölçekleniyor?
+- Kalite ve hız çekirdek boyutuyla (10M ile 1B arası) ve derlem boyutuyla nasıl ölçekleniyor? Eşit tokenda token başına bir fazladan adım, hiç adımı da üç adımı da geçiyor; derin açılımları eğitilebilir kılan ne?
 - Büyük bir öğretmenin çevrilmiş tablosu, iki hasadın da okuduğu metinde, yeniden eğitmeden okunabiliyor. Öğrencinin kendi tablosunda olmayan bilgi taşıyor mu, öğrencinin öğretmeni dışında bir ölçüte karşı?
 - Eşit parametre bütçesinde, nöron sıkıntısı olan yerde daha geniş ve seyrek bir çekirdek kazanıyor. Bu rekor yapılandırmalarında, ölçekte ve %10'un altında hareketli bir maskeyle (budayıp yeniden büyüterek) geçerli mi?
 - Okumak, küçük bir öğrencinin sentetik bir dünya hakkında başka sözcüklerle cevap vermesini sağlıyor. Damıtılmış bir öğrencinin gerçek metin hakkında cevap vermesini sağlıyor mu?

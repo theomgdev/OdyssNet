@@ -13,6 +13,10 @@ This folder is the research record of OdyssNet: what the project is trying to bu
 | [runs/2026-12-19-memory-arms.md](runs/2026-12-19-memory-arms.md) | the same run with no table, a table + vault, and a table over VRAM, RAM and disk |
 | [runs/2026-12-19-samples.md](runs/2026-12-19-samples.md) | what that run's student writes, every stage side by side |
 | [runs/2026-12-22-autopilot-translation-reading.md](runs/2026-12-22-autopilot-translation-reading.md) | memory that places itself, a 2B table read through a translator, reading at inference time |
+| [runs/2026-12-23-sparse-core.md](runs/2026-12-23-sparse-core.md) | more neurons at the same synapse budget |
+| [runs/2026-12-23-table-knowledge.md](runs/2026-12-23-table-knowledge.md) | what the knowledge table knows, and reading on tables that never read the text |
+| [runs/2026-12-23-steps-per-token.md](runs/2026-12-23-steps-per-token.md) | `think_gap` at equal tokens |
+| [runs/2026-12-23-state-gate.md](runs/2026-12-23-state-gate.md) | a table read gated by the core's state |
 
 ## Vision
 
@@ -59,6 +63,8 @@ The long-range hypothesis is in the main README: a model that thinks for more st
 | A sparse core | done in 4.9.0: at an equal synapse budget, 4 times the neurons at 6.25% density gain 2.0pp on neuron-limited MNIST at every seed |
 | What the table knows | done in 4.10.0: the Dec 19 gain was the harvest reading the held-out text; on text it has not read, a harvest of the training text hurts (KL 3.65 against 2.74) and rows trained from zero help (2.62) |
 | Reading recall | done in 4.10.0: reading at inference with the weights frozen, a small student answers about a synthetic world at 0.59 in the words read and 0.17-0.33 in others (chance 0.10) |
+| Steps per token at LLM scale | measured: at equal tokens one extra step per token is best (KL 2.74; 3.78 with none, 3.42 with three), and seven diverge |
+| A table read gated by the state | measured and left out: 0.08 nats on harvested tables, nothing on rows trained from zero |
 | P2P state sharing | later |
 
 See [FINDINGS.md](FINDINGS.md) for the numbers behind each line.

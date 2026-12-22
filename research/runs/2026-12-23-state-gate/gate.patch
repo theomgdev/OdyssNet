@@ -1,0 +1,164 @@
+diff --git a/examples/advanced/experiment_distill.py b/examples/advanced/experiment_distill.py
+index e3065e1..b9507d3 100644
+--- a/examples/advanced/experiment_distill.py
++++ b/examples/advanced/experiment_distill.py
+@@ -50,7 +50,7 @@ from odyssnet import OdyssNet, OdyssNetTrainer, set_seed
+ from odyssnet.align import DPOTrainer, GRPOTrainer, SFTTrainer, TeacherReward
+ from odyssnet.distill import (Distiller, FunctionTeacher, HFTeacher, TeacherCache,
+                               VocabMap, run_teacher)
+-from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper,
++from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper, KnowledgeReader,
+                                    KnowledgeTable, StatefulOdyssWrapper, StateVault,
+                                    parse_bytes, plan_memory)
+ 
+@@ -175,9 +175,14 @@ def open_run(run, device, table_mode='r', weights=None, args=None):
+     plan = memory_plan(cfg if use_table else {**cfg, 'rows': 0, 'dim': 0}, root, device,
+                        vault=use_vault, vault_states=getattr(args, 'vault_states', None))
+     if use_table:
++        hasher = hasher_for(cfg)
++        reader = None
++        if getattr(args, 'gate', 'off') == 'on':
++            reader = KnowledgeReader(hasher.width, cfg['dim'], len(core.input_ids),
++                                     device=device, state_dim=core.num_neurons)
+         model = KnowledgeOdyssWrapper(core, table_for(cfg, run, device, table_mode,
+                                                       plan=plan, root=root),
+-                                      hasher_for(cfg), token_map=vocab.to_teacher)
++                                      hasher, reader=reader, token_map=vocab.to_teacher)
+     elif use_vault:
+         print(plan)
+     if use_vault:
+@@ -576,6 +581,9 @@ def parse_args():
+     g = p.add_argument_group('memory arms (train, eval, gen, align)')
+     g.add_argument('--table', choices=('on', 'off'), default='on',
+                    help='read the knowledge table (off: the same student without it)')
++    g.add_argument('--gate', choices=('on', 'off'), default='off',
++                   help="gate each table row by the core's state (an arm's choice; "
++                        "keep it the same when resuming or evaluating)")
+     g.add_argument('--vault', choices=('on', 'off'), default='off',
+                    help='attach a StateVault that shares the table\'s memory budget')
+     g.add_argument('--vault-states', type=int, default=None,
+diff --git a/odyssnet/core/network.py b/odyssnet/core/network.py
+index c2d9ddf..e4a0821 100644
+--- a/odyssnet/core/network.py
++++ b/odyssnet/core/network.py
+@@ -511,7 +511,9 @@ class OdyssNet(nn.Module):
+ 
+         `x_extra` (vocab mode only), shaped `(B, Seq, len(input_ids))`, is
+         added to each token's embedded vector before the encoder activation
+-        and input scaling: the channel a knowledge table reads through.
++        and input scaling: the channel a knowledge table reads through. It may
++        instead be a callable `(state, seq_idx) -> (B, len(input_ids))`,
++        called with the state the token arrives into.
+         """
+         if (self.attn is not None and torch.compiler.is_compiling()
+                 and not torch.is_grad_enabled()):
+@@ -739,7 +741,9 @@ class OdyssNet(nn.Module):
+                         # 3. Map to Network State
+                         if vector is not None:
+                             if x_extra is not None:
+-                                vector = vector + x_extra[:, seq_idx].to(vector.dtype)
++                                extra = (x_extra(h_t, seq_idx) if callable(x_extra)
++                                         else x_extra[:, seq_idx])
++                                vector = vector + extra.to(vector.dtype)
+                             vector = self.enc_dec_act(vector)
+                             vector = vector * self._get_input_scale(vector.dtype)
+                             # Sparse tuple payload: (Flag, Data)
+diff --git a/odyssnet/state_memory/knowledge.py b/odyssnet/state_memory/knowledge.py
+index a8326eb..f23485e 100644
+--- a/odyssnet/state_memory/knowledge.py
++++ b/odyssnet/state_memory/knowledge.py
+@@ -31,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
+ import numpy as np
+ import torch
+ import torch.nn as nn
++import torch.nn.functional as F
+ 
+ from .context import ContextHasher
+ from .planner import budget_bytes, parse_bytes, probe_hardware, share_of
+@@ -603,15 +604,35 @@ class KnowledgeReader(nn.Module):
+     A zero row reads as zero input, so a fresh table changes nothing and the
+     core at a given seed is the core without a table; the projection is built
+     under a forked RNG for the same reason.
++
++    With `state_dim`, the core's state when the token arrives gates each row
++    first: `2 * sigmoid(<query(state), rms(key(row))> / sqrt(dim))`, so the
++    context can turn down a row that does not fit it (a collision, a context
++    the table never read). The query starts at zero, so the gate starts at
++    exactly one and a gated reader reads as an ungated one until it learns.
+     """
+ 
+-    def __init__(self, heads, dim, out_dim, device='cpu'):
++    def __init__(self, heads, dim, out_dim, device='cpu', state_dim=None):
+         super().__init__()
+         devices = [torch.device(device)] if torch.device(device).type == 'cuda' else []
+         with torch.random.fork_rng(devices=devices):
+             self.proj = nn.Linear(heads * dim, out_dim, bias=False, device=device)
++            if state_dim:
++                # `_proj` puts them with the reader in ChaosGrad's projections.
++                self.key_proj = nn.Linear(dim, dim, bias=False, device=device)
++                self.query_proj = nn.Linear(state_dim, dim, bias=False, device=device)
++                nn.init.zeros_(self.query_proj.weight)
+ 
+-    def forward(self, values):
++    @property
++    def gated(self):
++        return hasattr(self, 'query_proj')
++
++    def forward(self, values, state=None):
++        if state is not None:
++            d = values.shape[-1]
++            key = F.rms_norm(self.key_proj(values), (d,))
++            score = (key @ self.query_proj(state.to(key.dtype)).unsqueeze(-1)).squeeze(-1)
++            values = values * (2 * torch.sigmoid(score / d ** 0.5)).unsqueeze(-1)
+         return self.proj(values.flatten(-2))
+ 
+ 
+@@ -708,7 +729,11 @@ class KnowledgeOdyssWrapper(nn.Module):
+         if learn:
+             vals.requires_grad_(True)
+             self._pending.append((batch, rows, vals))
+-        extra = self.reader(vals[batch.inverse])
++        read = vals[batch.inverse]
++        if self.reader.gated:
++            extra = lambda state, i: self.reader(read[:, i], state)
++        else:
++            extra = self.reader(read)
+         return self.model(x_input, steps=steps, current_state=current_state,
+                           return_sequence=return_sequence, x_extra=extra)
+ 
+diff --git a/tests/state_memory/test_knowledge.py b/tests/state_memory/test_knowledge.py
+index 904ef11..67275b0 100644
+--- a/tests/state_memory/test_knowledge.py
++++ b/tests/state_memory/test_knowledge.py
+@@ -11,7 +11,7 @@ import torch.nn as nn
+ 
+ from odyssnet import ChaosGrad, OdyssNet, OdyssNetTrainer, set_seed
+ from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper,
+-                                   KnowledgeTable, plan_memory)
++                                   KnowledgeReader, KnowledgeTable, plan_memory)
+ 
+ CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+ DIM = 8
+@@ -256,6 +256,22 @@ def test_train_batch_divides_the_loss_scale_out_of_row_steps():
+     assert seen == [1024.0]
+ 
+ 
++def test_a_gated_reader_starts_as_the_ungated_one_and_learns():
++    t = table(rows=512)
++    t.write(torch.arange(512), torch.randn(512, DIM))
++    h = ContextHasher(512)
++    plain = KnowledgeOdyssWrapper(core(), t, h)
++    reader = KnowledgeReader(h.width, DIM, 6, state_dim=24)
++    gated = KnowledgeOdyssWrapper(core(), t, h, reader=reader)
++    assert torch.equal(reader.proj.weight, plain.reader.proj.weight)
++    x = torch.randint(0, 30, (3, 9))
++    a, _ = plain(x, steps=9)
++    b, _ = gated(x, steps=9)
++    assert torch.equal(a, b)
++    b.square().mean().backward()
++    assert reader.query_proj.weight.grad.abs().sum() > 0
++
++
+ def test_optimizer_groups_include_the_reader():
+     model = KnowledgeOdyssWrapper(core(), table(rows=256), ContextHasher(256))
+     opt = ChaosGrad.from_model(model)
