@@ -599,9 +599,10 @@ class StateVault(nn.Module):
 
     def absorb(self, other, translator=None, chunk=4096):
         """
-        Commit every state `other` holds into this vault, through the same
-        novelty gate as any commit, so states both already hold merge instead
-        of duplicating. Two runs' memories become one this way.
+        Commit every state `other` — another vault, or a `MemoryPack` — holds
+        into this vault, through the same novelty gate as any commit, so
+        states both already hold merge instead of duplicating. Two runs'
+        memories become one this way.
 
         `other` may belong to another core: `translator` (a
         `StateTranslator` fitted on the two cores' states for the same

@@ -169,6 +169,20 @@ the whole loop on CPU).
   free — scores it on a held-out tenth (`.score`: R², cosine), and
   `dst.merge(src, translator=tr)` folds the translated rows in. `fit(src, dst)`
   takes any paired states, `save`/`load` keep the map.
+- `MemoryPack.write(root, table, hasher, basis=..., vault=..., provenance=...)`
+  packs what a run knows into one directory: the table as `export` writes it,
+  the vault's states, the hasher's config, the basis the rows live in, any
+  JSON provenance and a SHA-256 of every file. `MemoryPack.open(root)` refuses
+  a pack whose files do not match. `pack.merge_into(table, hasher, basis=...)`
+  refuses another hasher; it merges rows as they are when the pack is in the
+  same basis, or when no basis is given and the table is empty, and otherwise
+  translates them — with `translator=`, or with one `StateTranslator.between`
+  fits on the rows both filled, returned so `.score` says how well it carried.
+  Name a harvest's basis after its projector, `MemoryPack.digest('cache/projector.npz')`:
+  two machines that harvest halves of a corpus through one projector then
+  merge into the table one harvest of both would fill. The Dec 19 harvest
+  (8.4M rows) packs to 1.1 GB in 2.1 s and merges into an empty table in 0.9 s
+  on CPU.
 - `distiller.read(tokens)` learns a text into the table at inference time:
   next-token NLL on the text, row-wise Adagrad on the rows it addresses, the
   weights frozen, and a wrapping vault committing what it sees. It returns the
@@ -287,5 +301,10 @@ at a 3.1 GB VRAM peak.
 - Reading lowers NLL on the text read; that is memory of the text. Whether
   it answers questions about what was read, phrased differently, is not
   measured.
+- A pack's hasher check does not cover the tokenizer: two tables keyed by
+  different tokenizers' ids under one hasher config address different contexts
+  with the same rows. Name the teacher in `provenance`.
+- A pack's checksums catch corruption, not tampering: `pack.json` itself is
+  not signed.
 - Hash collisions share a row; more rows or more heads dilute them, and no
   collision handling beyond that exists.

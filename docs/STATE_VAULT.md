@@ -234,7 +234,10 @@ hold merge rather than duplicate, and returns `(written, merged)`. Across
 cores, `absorb(other, translator=tr)` maps each state first, with a
 `StateTranslator` fitted on the two cores' states for the same inputs. States
 are re-filed under their own keys with no hits: a key is a projection of the
-state, and the other vault's projection means nothing here.
+state, and the other vault's projection means nothing here. A `MemoryPack`
+carries them to another machine: `MemoryPack.write(..., vault=vault)` stores
+the states as `states()` yields them, with their tags and a checksum, and
+`vault.absorb(pack)` commits them like any vault's.
 
 ## What this is and is not
 
