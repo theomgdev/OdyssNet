@@ -305,8 +305,12 @@ class TransferHandle:
              self.keys, self.meta) = self._future.result()
             self._future = None
         if self.event is not None:
-            torch.cuda.current_stream().wait_event(self.event)
+            here = torch.cuda.current_stream()
+            here.wait_event(self.event)
             self.event = None
+            # Allocated on the side stream: without this, freeing it lets the
+            # next transfer overwrite it while this stream still reads it.
+            self.tensor.record_stream(here)
         return self.tensor
 
     @property
@@ -799,8 +803,14 @@ class TieredStateStore:
                 values[start:start + run], locations[start:start + run],
                 async_)
             parts.append(out)
+        if event is not None:
+            # The join runs here, so it waits for the last upload itself.
+            here = torch.cuda.current_stream()
+            here.wait_event(event)
+            for p in parts:
+                p.record_stream(here)
         # Ordered as `locations` is, so the caller sees one block.
-        return torch.cat(parts, dim=0), event, None, keys, meta
+        return torch.cat(parts, dim=0), None, None, keys, meta
 
     def admit(self, values, keys, locations, meta=None):
         """

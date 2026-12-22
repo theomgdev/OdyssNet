@@ -385,6 +385,11 @@ class KnowledgeTable:
     def assemble(self, batch):
         """Rows `(U, width)` for a batch's unique addresses, on the device."""
         staged = self._patch(batch, batch.handle.wait())
+        if self._cuda:
+            here = torch.cuda.current_stream()
+            for t in (batch.uniq, batch.inverse, batch.hot_pos, batch.hot_slot,
+                      batch.stage_pos):
+                t.record_stream(here)
         rows = torch.empty(len(batch.uniq), self.width, dtype=self.dtype,
                            device=self.device)
         rows[batch.hot_pos] = self._l1[batch.hot_slot]
