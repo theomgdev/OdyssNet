@@ -17,6 +17,7 @@ Bu klasör OdyssNet'in araştırma kaydıdır: projenin neyi neden kurmaya çal�
 | [runs/2026-12-23-table-knowledge_TR.md](runs/2026-12-23-table-knowledge_TR.md) | bilgi tablosunun ne bildiği, ve metni hiç okumamış tablolarda okuma |
 | [runs/2026-12-23-steps-per-token_TR.md](runs/2026-12-23-steps-per-token_TR.md) | eşit tokenda `think_gap` |
 | [runs/2026-12-23-state-gate_TR.md](runs/2026-12-23-state-gate_TR.md) | çekirdeğin durumuna bağlı bir tablo okuması |
+| [runs/2026-12-23-generation-prefetch_TR.md](runs/2026-12-23-generation-prefetch_TR.md) | üretim sırasında sonraki tokenın tablo satırlarını tahmin etmek |
 
 ## Vizyon
 
@@ -65,6 +66,7 @@ Uzun vadeli hipotez ana README'de: daha fazla adım düşünen bir model, kendis
 | Okuyarak hatırlama | 4.10.0'da tamam: ağırlıklar donukken çıkarımda okuyan küçük bir öğrenci, sentetik bir dünya hakkında okunan sözcüklerle 0.59, başkalarıyla 0.17-0.33 cevap veriyor (şans 0.10) |
 | LLM ölçeğinde token başına adım | ölçüldü: eşit tokenda en iyisi token başına bir fazladan adım (KL 2.74; adımsız 3.78, üç adımla 3.42), yedi adım ıraksıyor |
 | Duruma bağlı tablo okuması | ölçüldü ve dışarıda bırakıldı: hasat tablolarında 0.08 nat, sıfırdan eğitilen satırlarda hiçbir şey |
+| Üretim sırasında satır tahmini | ölçüldü ve dışarıda bırakıldı: CPU ve NVMe'de tahminler gizledikleri kadarına mal oluyor; üretim bunun yerine satırları saymadan okuyor (4.11.0) |
 | P2P durum paylaşımı | daha sonra |
 
 Her satırın arkasındaki sayılar için [FINDINGS_TR.md](FINDINGS_TR.md) dosyasına bakın.

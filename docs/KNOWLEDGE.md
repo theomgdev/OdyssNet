@@ -160,7 +160,8 @@ TeacherCache ──► Distiller ──► student core + reader + table rows
    teacher's renormalised top-k, plus `hard_weight` of the corpus's next token.
    `evaluate()` reports held-out KL, perplexity and top-1 agreement with the
    teacher; `generate()` samples (never the unknown id unless
-   `allow_unknown=True`); `save()`/`load()` resume.
+   `allow_unknown=True`) and reads rows without counting them, as `evaluate()`
+   does; `save()`/`load()` resume.
 
 `HFTeacher` wraps any Hugging Face causal LM, including image-text-to-text
 checkpoints whose text decoder `AutoModelForCausalLM` does not map

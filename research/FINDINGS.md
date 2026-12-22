@@ -177,6 +177,14 @@ Full account: [runs/2026-12-23-state-gate.md](runs/2026-12-23-state-gate.md). Th
 - It does not undo the harm of a harvest of the training text: the student never meets a row it should turn down while it trains.
 - The gate stays out of the library.
 
+## 20. Guessing rows during generation (4.11.0, Dec 23, 2026)
+
+Full account: [runs/2026-12-23-generation-prefetch.md](runs/2026-12-23-generation-prefetch.md). Generation knows a token's rows only once it is sampled; a thread gathers the rows of the four likeliest next tokens during each forward.
+
+- On a CPU with the table on a cold NVMe disk, the guesses hide 16-43% of the wait for rows and cost about as much in hashing and bookkeeping: −0.45 to +0.61 ms per token across three paired runs.
+- Counting the rows generation reads cost more than the guesses saved; generation now reads them uncounted, 0.8-1.4 ms per token faster.
+- The guessing stays out of the library.
+
 ## Open questions
 
 - A harvest of the training text teaches the student to trust rows that new text finds written by other contexts. Does an out-of-fold harvest keep its memory without the harm, and from what corpus size does a harvest beat rows trained from zero on text it has not read?

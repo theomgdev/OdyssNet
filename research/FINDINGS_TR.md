@@ -177,6 +177,14 @@ Tam anlatım: [runs/2026-12-23-state-gate_TR.md](runs/2026-12-23-state-gate_TR.m
 - Eğitim metni hasadının zararını geri almıyor: öğrenci eğitilirken kısması gereken bir satırla hiç karşılaşmıyor.
 - Kapı kütüphanenin dışında kalıyor.
 
+## 20. Üretim sırasında satır tahmini (4.11.0, 23 Aralık 2026)
+
+Tam anlatım: [runs/2026-12-23-generation-prefetch_TR.md](runs/2026-12-23-generation-prefetch_TR.md). Üretim bir tokenın satırlarını ancak o token örneklenince bilir; bir iş parçacığı her ileri geçiş sırasında en olası dört sonraki tokenın satırlarını topluyor.
+
+- Tablo soğuk bir NVMe diskteyken CPU'da tahminler satır bekleyişinin %16-43'ünü gizliyor ve hash ile defter tutmada aşağı yukarı aynı kadarına mal oluyor: üç eşli koşuda token başına −0.45 ile +0.61 ms.
+- Üretimin okuduğu satırları saymak, tahminlerin kazandırdığından fazlasına mal oluyordu; üretim artık onları saymadan okuyor, token başına 0.8-1.4 ms daha hızlı.
+- Tahmin kütüphanenin dışında kalıyor.
+
 ## Açık sorular
 
 - Eğitim metninin hasadı öğrenciye satırlara güvenmeyi öğretiyor; oysa yeni metinde o satırları başka bağlamlar yazmış. Kat dışı (out-of-fold) bir hasat belleğini zararsız korur mu, okumadığı metinde bir hasat hangi külliyat boyutundan itibaren sıfırdan eğitilen satırları geçer?

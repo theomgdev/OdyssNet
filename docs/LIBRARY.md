@@ -656,7 +656,7 @@ d.train(seconds=2 * 3600, eval_every=1000, checkpoint='run/')
 | `run_teacher` | the teacher pass: `TeacherCache` + harvest through `KnowledgeProjector` |
 | `VocabMap` | teacher ids -> a student vocabulary of the most frequent ids + one unknown |
 | `SparseKDLoss` | cross-entropy to the renormalised top-k, plus an optional hard-label weight |
-| `Distiller` | stream readers, prefetching loader, `train` (`rebalance_every` with a table and a vault), `evaluate` (KL, PPL, agreement; a vault recalls but does not commit there), `generate` (never samples the unknown id unless `allow_unknown`), `read` (learns a text into the table at inference time, weights frozen), `save`/`load` |
+| `Distiller` | stream readers, prefetching loader, `train` (`rebalance_every` with a table and a vault), `evaluate` (KL, PPL, agreement; a vault recalls but does not commit there), `generate` (never samples the unknown id unless `allow_unknown`; reads rows uncounted), `read` (learns a text into the table at inference time, weights frozen), `save`/`load` |
 
 Measured on CPU with `examples/advanced/convergence_knowledge_transfer.py`: a
 student trained on facts about half of 400 subjects recalls **79.5%** of the
