@@ -123,9 +123,14 @@ def main():
         # zero pages without touching the disk.
         t0 = time.perf_counter()
         fill = torch.full((1 << 20, args.dim), 1e-3)
-        for s in range(0, rows, len(fill)):
+        # Written back every 4 GiB, so a fill larger than RAM never holds more
+        # than that in dirty pages.
+        every = max(1, (4 << 30) // (len(fill) * row_bytes))
+        for i, s in enumerate(range(0, rows, len(fill))):
             ids = torch.arange(s, min(s + len(fill), rows))
             table.write(ids, fill[:len(ids)])
+            if i % every == every - 1:
+                table.flush()
         table.flush()
         print(f"wrote {rows:,} rows ({rows * (row_bytes + 4) / (1 << 30):.1f} GiB) "
               f"in {time.perf_counter() - t0:.0f} s")
