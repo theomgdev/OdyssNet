@@ -32,6 +32,10 @@ sizes the table and the vault together, `StatefulOdyssWrapper(model, vault)`
 wraps the knowledge wrapper, and `rebalance(table, vault)` moves bytes to
 whichever reads more per byte.
 
+What a run knows travels as a `MemoryPack`: the table, the vault's states and
+the hasher and basis they were written under, each file checksummed, so
+another run can check it and fold it in (`pack.merge_into`, `vault.absorb`).
+
 See `docs/STATE_VAULT.md` and `docs/KNOWLEDGE.md` for the state contract, the `.ostate` shard layout
 and what the machinery does and does not claim.
 """
@@ -39,6 +43,7 @@ and what the machinery does and does not claim.
 from .context import ContextHasher
 from .knowledge import (KnowledgeBatch, KnowledgeOdyssWrapper, KnowledgeReader,
                         KnowledgeTable, knowledge_of)
+from .pack import MemoryPack
 from .planner import (MemoryPlan, budget_bytes, parse_bytes, plan_memory,
                       probe_hardware, rebalance, share_of)
 from .bridge import (AttentionSegmentBridge, BridgeStrategy,
@@ -90,4 +95,5 @@ __all__ = [
     'budget_bytes',
     'knowledge_of',
     'StateTranslator',
+    'MemoryPack',
 ]
