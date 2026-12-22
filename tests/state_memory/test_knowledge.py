@@ -287,6 +287,19 @@ def test_cuda_resize_needs_one_l1_and_keeps_rows():
     assert torch.equal(t.read(torch.arange(rows)).cpu(), init)
 
 
+@CUDA
+def test_cuda_l2_pins_the_bytes_it_holds():
+    psutil = pytest.importorskip('psutil')
+    proc = psutil.Process()
+    rows = (65 << 20) // ((DIM + 1) * 4)
+    t = table(rows=rows, l1_bytes=0, l2_bytes=(DIM + 1) * 4, device='cuda')
+    before = proc.memory_info().rss
+    t.resize(l2_bytes=rows * t.row_bytes)
+    assert t._l2.is_pinned()
+    # A power-of-two caching allocator would pin 128 MiB for these 65.
+    assert proc.memory_info().rss - before < 100 << 20
+
+
 def test_hit_rates_of_a_table_held_in_l1_are_one():
     t = table(rows=100, l1_bytes=100 * (DIM + 1) * 4)
     t.resolve(t.prefetch(torch.randint(0, 100, (4, 8, 2))))

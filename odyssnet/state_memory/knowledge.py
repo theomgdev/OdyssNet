@@ -33,7 +33,7 @@ import torch
 import torch.nn as nn
 
 from .context import ContextHasher
-from .tiers import TransferHandle
+from .tiers import TransferHandle, pinned
 
 _NP = {torch.float32: np.float32, torch.float16: np.float16,
        torch.bfloat16: np.uint16}
@@ -171,7 +171,8 @@ class KnowledgeTable:
         self._l1 = self._l2 = None
         self._l1 = torch.empty(len(self._l1_ids), self.width, dtype=self.dtype,
                                device=self.device)
-        self._l2 = _empty_host((len(self._l2_ids), self.width), self.dtype, self._cuda)
+        shape = (len(self._l2_ids), self.width)
+        self._l2 = pinned(shape, self.dtype) if self._cuda else torch.empty(shape, dtype=self.dtype)
         for ids, tier in ((self._l1_ids, self._l1), (self._l2_ids, self._l2)):
             for s in range(0, len(ids), _CHUNK):
                 tier[s:s + _CHUNK].copy_(self._l3.index_select(0, ids[s:s + _CHUNK]))
