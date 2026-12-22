@@ -56,6 +56,7 @@ Uzun vadeli hipotez ana README'de: daha fazla adım düşünen bir model, kendis
 | Kendini yerleştiren bellek; öğretmenler arası tablolar; çıkarım sırasında okuma | 4.6.0'da tamam: bayraksız kart doluyor; çevrilmiş 2B tablosu tablo kazancının %60'ını veriyor; bir metnin tek okuması NLL'sini 0.8 düşürüyor |
 | Taşınabilir bellek paketleri (P2P'nin zemini, ağ yok) | 4.7.0'da tamam: 8.4M satırlık hasat 1.1 GB'lık bir pakete giriyor ve boş bir tabloya 0.9 sn'de katlanıyor |
 | Disk bütçesi ve RAM'den büyük bir tablo | 4.8.0'da tamam: soğuk diskten okunan 77.3 GiB'lık bir tablo CPU'da 8,192 aramayı 91 ms'de karşılıyor, önden getirme bunun %57'sini 20 ms'lik hesabın arkasına saklıyor |
+| Seyrek bir çekirdek | 4.9.0'da tamam: eşit sinaps bütçesinde, %6.25 yoğunlukta 4 kat nöron, nöron sıkıntısı çeken MNIST'te her tohumda 2.0 puan kazandırıyor |
 | P2P durum paylaşımı | daha sonra |
 
 Her satırın arkasındaki sayılar için [FINDINGS_TR.md](FINDINGS_TR.md) dosyasına bakın.
