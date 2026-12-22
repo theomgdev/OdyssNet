@@ -4,6 +4,21 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.8.0] — 2026-12-23
+
+Disk is a budget like VRAM and RAM, and a table larger than RAM is measured.
+
+### Added
+- **`TierBudget(l3_bytes=)`** caps a vault's disk tier in whole shard files. Once they are full, a spill overwrites the least useful records no warm tier holds, by the eviction utility `(hits+1)/(age+1)`; when every record is held, the spill drops its own least useful rows. `stats['dropped']` counts both. A promotion whose record was overwritten after it was read is not admitted, and the cold index follows a replacement in place.
+- **`plan_memory(disk=)`** takes bytes or a share like `vram=` and `ram=` (default `'max'`: nine tenths of the disk free under `root` plus what the table's files hold there). The table's files are counted whole, the vault's disk tier gets the rest (`vault_budget().l3_bytes`), and a table that does not fit is noted with the rows that would. `experiment_distill.py --disk`.
+- `benchmark_knowledge.py --cold --root` reopens the table with its files out of the page cache. A 300M-row, 77.3 GiB table on a 63 GB machine serves 8,192 lookups in 91.2 ms cold, against 4.44 ms for a 1 GiB table in the page cache, and the prefetch hides 57% of it behind 20 ms of compute.
+
+### Fixed
+- `StateVault.compact()` left the rows L1 and L2 hold pointing at their records' old `(shard, slot)`, so a later dirty write-back landed on another record and the rebuilt index excluded the wrong ones. The store now compacts L3 and re-homes those rows; a row whose record was pruned spills again.
+- A reopened store's clock restarted at zero, so every record on disk read as age zero; it continues from the newest access on disk.
+- `benchmark_knowledge.py` timed rows it never wrote, which the OS serves as zero pages without reading the disk, and every pass reused one set of batches.
+- The docs called a fresh `rows.bin` sparse; NTFS allocates it whole.
+
 ## [4.7.0] — 2026-12-23
 
 Memory that travels: what a run knows, in one directory another run can check and fold in.

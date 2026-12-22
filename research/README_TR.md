@@ -50,11 +50,12 @@ Uzun vadeli hipotez ana README'de: daha fazla adım düşünen bir model, kendis
 | Bilgi tabloları ve damıtma | tamam; öğrencinin hiç görmediği bilgilerin %79.5'i hatırlanıyor (CPU deneyi) |
 | Hizalama (SFT, DPO, GRPO) | tamam; tercihler görülmemiş promptlara ulaşıyor (CPU deneyi) |
 | İlk gerçek LLM koşusu | 19 Aralık 2026'da yapıldı: Qwen3.5-0.8B, 8 GB'ta 18M parametreli bir çekirdeğe |
-| GPU'da tabloların RAM ve diskten akması | ölçüldü: bit bit aynı, %1 yavaş, yarı VRAM; soğuk disk ölçülmedi |
+| GPU'da tabloların RAM ve diskten akması | ölçüldü: bit bit aynı, %1 yavaş, yarı VRAM; soğuk disk yalnızca CPU'da ölçüldü (4.8.0) |
 | Daha büyük çekirdekler, daha uzun derlemler, LLM ölçeğinde tablosuz karşılaştırma | sırada |
 | Bilgi tabloları ve StateVault için tek bellek planlayıcısı | 4.5.0 ile kuruldu, 4.5.1'de GPU'da ölçüldü: kasa 2.000 adımda bir şey katmadı |
 | Kendini yerleştiren bellek; öğretmenler arası tablolar; çıkarım sırasında okuma | 4.6.0'da tamam: bayraksız kart doluyor; çevrilmiş 2B tablosu tablo kazancının %60'ını veriyor; bir metnin tek okuması NLL'sini 0.8 düşürüyor |
 | Taşınabilir bellek paketleri (P2P'nin zemini, ağ yok) | 4.7.0'da tamam: 8.4M satırlık hasat 1.1 GB'lık bir pakete giriyor ve boş bir tabloya 0.9 sn'de katlanıyor |
+| Disk bütçesi ve RAM'den büyük bir tablo | 4.8.0'da tamam: soğuk diskten okunan 77.3 GiB'lık bir tablo CPU'da 8,192 aramayı 91 ms'de karşılıyor, önden getirme bunun %57'sini 20 ms'lik hesabın arkasına saklıyor |
 | P2P durum paylaşımı | daha sonra |
 
 Her satırın arkasındaki sayılar için [FINDINGS_TR.md](FINDINGS_TR.md) dosyasına bakın.
