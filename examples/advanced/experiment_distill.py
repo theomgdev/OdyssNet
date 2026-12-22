@@ -5,7 +5,8 @@ knowledge table spread over VRAM, RAM and disk.
     # 1. plan the table for this machine
     python experiment_distill.py --mode plan --rows 64M --dim 64
 
-    # 2. one teacher pass: top-k cache + harvested table + student vocabulary
+    # 2. one teacher pass: top-k cache + table + student vocabulary; with
+    #    --harvest true the table also keeps what the teacher read
     python experiment_distill.py --mode teach --teacher Qwen/Qwen3.5-0.8B \\
         --text corpus.txt --tokens 200M --run runs/qwen
 
@@ -58,7 +59,7 @@ DEFAULTS = dict(
     # student core
     neurons=1024, n_in=256, n_out=512, think_gap=1, attn_heads=0,
     # knowledge table
-    rows='16M', dim=64, orders='2,3', heads=2, table_lr=0.05, harvest=True,
+    rows='16M', dim=64, orders='2,3', heads=2, table_lr=0.05, harvest=False,
     # distillation
     k=32, student_vocab=16384, seq_len=64, batch=32, temperature=1.0,
     hard_weight=0.1, cold_start_every=32, eval_tokens=1 << 18,
@@ -227,16 +228,22 @@ def mode_teach(args, teacher=None, tokens=None, tokenizer_name=None):
     with open(os.path.join(args.run, 'config.json'), 'w') as f:
         json.dump(cfg, f, indent=1)
     table = hasher = None
-    if cfg['dim'] and cfg['harvest']:
+    if cfg['dim']:
         table, hasher = table_for(cfg, args.run, args.device), hasher_for(cfg)
-    # The tail `Distiller` holds out stays unread by the table.
+    # A harvest is a memory of what the teacher read: rows written where the
+    # student trains teach it to trust rows that new text finds written by
+    # other contexts, so rows start at zero unless asked. The tail `Distiller`
+    # holds out stays unread either way.
+    harvest = table is not None and cfg['harvest']
     held = min(cfg['eval_tokens'], len(tokens) // 2)
     cache, _ = run_teacher(teacher, tokens, os.path.join(args.run, 'cache'), k=cfg['k'],
                            window=args.window, overlap=args.overlap,
-                           batch_size=args.teacher_batch, table=table, hasher=hasher,
+                           batch_size=args.teacher_batch, table=table if harvest else None,
+                           hasher=hasher if harvest else None,
                            harvest_tokens=len(tokens) - held)
     if table is not None:
-        table.place()          # hottest harvested rows to VRAM, next to RAM
+        if harvest:
+            table.place()      # hottest harvested rows to VRAM, next to RAM
         table.save({'hasher': hasher.config()})
         print(table.stats())
     counts = np.load(os.path.join(args.run, 'cache', 'counts.npy'))

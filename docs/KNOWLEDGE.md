@@ -143,7 +143,12 @@ TeacherCache ──► Distiller ──► student core + reader + table rows
    table width (`KnowledgeProjector`, fitted on the first 65k states), folded
    into every row the context addresses as a count-weighted running mean.
    Each row ends as what the teacher thought after the contexts that land on
-   it. The pass is resumable and writes token counts for `VocabMap`.
+   it, a memory of the text it read: a student trained where every row was
+   written at its own position learns to trust rows that new text finds
+   written by other contexts. `experiment_distill.py --mode teach` therefore
+   harvests only with `--harvest true`, and `harvest_tokens=` keeps the
+   evaluation tail unread either way. The pass is resumable and writes token
+   counts for `VocabMap`.
 2. **A student vocabulary** (`VocabMap.from_counts`). The most frequent teacher
    ids keep their own student id and the rest share one unknown id, so a
    student does not carry a 248k-row embedding to speak one corpus. Tables
@@ -245,7 +250,7 @@ table of 2.03 GB held entirely in L1):
 |---|---|---|
 | teach | 4M tokens, VRAM peak | 19.1 min, 7.9 GB |
 | distill, 2,000 steps (batch 32 x 64) | KD loss | 9.77 -> 2.63 (4.10 by step 60, no spike after the first table step) |
-| distill | held-out KL / perplexity / top-1 agreement | 1.85 / 52.9 / 0.49 |
+| distill | KL / perplexity / top-1 on the held-out tail, which the harvest also read | 1.86 / 58.0 / 0.48 |
 | distill | throughput, VRAM peak | 12-15k tokens/s, 4.6 GB |
 | SFT on ultrachat_200k, 1,000 steps | held-out answer NLL | 6.80 -> 4.64 |
 | DPO on ultrafeedback_binarized, 500 steps | preference accuracy | 0.50 -> 0.55 |
@@ -260,7 +265,8 @@ to the student's UNK, so on a wiki corpus it trains like the plain `role:
 text` format (NLL 4.64 against 4.66).
 
 The same distillation with the memory arms (`--table`, `--vault`, `--vram` /
-`--ram`), each from the same harvested table:
+`--ram`), each from the same harvest, which had read the held-out tail, and
+scored by a 32,768-token final evaluation:
 
 | arm | held-out KL / ppl / top-1 | tokens/s | peak VRAM |
 |---|---|---|---|
@@ -282,6 +288,7 @@ A table from a bigger teacher, read by the same student with no retraining:
 Qwen3.5-2B harvested over the same 4M tokens on the run's hasher, translated
 into the student's table by `StateTranslator.between` (R² 0.75, cosine 0.87 on
 held-out rows), and evaluated on the run's held-out KL to the 0.8B teacher.
+Both harvests had read that tail.
 
 | table the student reads | held-out KL / NLL / top-1 |
 |---|---|
@@ -292,31 +299,49 @@ held-out rows), and evaluated on the run's held-out KL to the 0.8B teacher.
 | the 2B harvest, translated | 2.189 / 4.215 / 0.423 |
 | its own merged with the translated 2B | 1.886 / 3.966 / 0.478 |
 
-Translated, the bigger teacher's rows recover 60% of what the student's own
-table gives over no table; untranslated they are worse than nothing.
+Translated, the bigger teacher's memory of the scored text recovers 60% of
+what the student's own gives over no table; untranslated it is worse than
+nothing.
 
-Reading at inference time (`distiller.read`, the same student and table): a
-4,096-token stretch of held-out text, read with no teacher and the weights
-frozen, against another held-out stretch it never read.
+What the table knows: the same student trained from other tables, scored on
+the whole 262,144-token tail (`research/runs/2026-12-23-table-knowledge.md`).
 
-| reads of text A | NLL on A | NLL on B (unread) |
-|---|---|---|
-| 0 | 4.282 | 4.252 |
-| 1 | 3.473 | 4.206 |
-| 2 | 3.053 | 4.203 |
-| 3 | 2.755 | 4.207 |
+| table | held-out KL / NLL / top-1 |
+|---|---|
+| harvest of the whole corpus, tail included | 1.863 / 4.061 / 0.478 |
+| harvest of the training text | 3.652 / 5.718 / 0.309 |
+| same, rows written fewer than 4 times emptied | 2.647 / 4.764 / 0.400 |
+| harvest of other text | 2.699 / 4.802 / 0.401 |
+| rows trained from zero | 2.618 / 4.720 / 0.417 |
+| none | 2.743 / 4.845 / 0.397 |
 
-The first read also scores 4.217 on A as it goes, below the 4.282 of a cold
-read, since later chunks find rows earlier chunks wrote. The whole probe, ten
-passes over 4,096 tokens plus copying and opening the 2 GB table, took 46 s
-at a 3.1 GB VRAM peak.
+On text it has read, the table is a memory. On text it has not, a harvest of
+the training text costs 1.58 nats of NLL at the 59% of positions whose context
+the training text never had, and the best table is rows trained from zero, a
+small n-gram model.
+
+Reading at inference time (`distiller.read`): a 4,096-token stretch A of
+held-out text, read with no teacher and the weights frozen, against another
+held-out stretch B it never read, by students whose tables never read either.
+NLL on A / B:
+
+| reads of A | rows trained from zero | written at least 4 times | harvest of other text |
+|---|---|---|---|
+| 0 | 4.948 / 4.824 | 4.941 / 4.857 | 4.977 / 4.885 |
+| 1 | 3.080 / 4.774 | 3.764 / 4.820 | 4.277 / 4.842 |
+| 2 | 2.391 / 4.792 | 3.258 / 4.820 | 3.925 / 4.831 |
+| 3 | 2.012 / 4.806 | 2.926 / 4.825 | 3.674 / 4.827 |
+
+The first read also scores 4.849 on A as it goes, below the cold 4.948, since
+later chunks find rows earlier chunks wrote. A student whose harvest had read
+both stretches learns A slower, from 4.282 to 3.473 in one read.
 
 ## Not claimed
 
 - The probe's facts are exactly addressable by a two-token context. Real text
-  spreads knowledge over longer and fuzzier contexts. On the LLM run the table
-  lowers held-out KL from 2.69 to 1.85; whether that is the teacher's
-  knowledge or its n-gram statistics is not separated.
+  spreads knowledge over longer and fuzzier contexts, and on the LLM run a
+  harvest helps only the text its teacher read. Whether a harvest the student
+  meets out of fold keeps that memory without the harm is not measured.
 - A vault beside the table did not change held-out KL on a 2,000-step run
   (two runs: 1.844 and 1.855 against 1.854). Longer runs and tasks that recall
   earlier context are not measured.
@@ -324,9 +349,10 @@ at a 3.1 GB VRAM peak.
   distilled from, which favours the 0.8B rows. Whether the 2B rows carry
   knowledge the 0.8B ones lack is not separated: merged with the student's own
   table, NLL on the corpus moves from 3.968 to 3.966.
-- Reading lowers NLL on the text read; that is memory of the text. Whether
-  it answers questions about what was read, phrased differently, is not
-  measured.
+- Reading lets a small student answer about a synthetic world in other words
+  (`examples/advanced/convergence_reading_recall.py`: 0.59 in the words read,
+  0.17-0.33 in others, chance 0.10). A distilled student asked about real text
+  is not measured.
 - A pack's hasher check does not cover the tokenizer: two tables keyed by
   different tokenizers' ids under one hasher config address different contexts
   with the same rows. Name the teacher in `provenance`.
