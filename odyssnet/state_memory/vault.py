@@ -684,7 +684,7 @@ class StatefulOdyssWrapper(nn.Module):
     #: work on a wrapped model without knowing the wrapper exists.
     _PROXIED = ('num_neurons', 'input_ids', 'output_ids', 'vocab_size',
                 'pulse_mode', 'attn', 'hebb_type', 'get_num_params',
-                'regenerate_weak_weights', 'reset_rows', 'W',
+                'regenerate_weak_weights', 'reset_rows', 'W', 'W_mask',
                 # A knowledge wrapper inside: the trainer steps its rows and
                 # a distiller queues its prefetched rows through these.
                 'knowledge_step', 'queue', 'table', 'hasher', 'token_map',

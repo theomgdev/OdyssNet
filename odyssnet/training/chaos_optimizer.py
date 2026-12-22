@@ -19,7 +19,7 @@ The "learning teacher" rebuilt on provable ground. ChaosGrad combines:
    (core, projections), never to Hebbian plasticity logits, gates, biases,
    or norm weights — their zero is not a neutral point. The chaos core's
    zero-diagonal constraint (self-connections live in ``memory_feedback``,
-   not ``W``) is enforced inside the step.
+   not ``W``) is enforced inside the step, with a sparse core's mask.
 
 Zero mandatory hyperparameters: ``ChaosGrad.from_model(model)`` is all a
 user needs. Every knob remains available for experts.
@@ -165,6 +165,7 @@ class ChaosGrad(torch.optim.Optimizer):
             use_bias_correction=use_bias_correction,
             safeguard_warmup=safeguard_warmup,
             zero_diag=False,
+            mask=None,
             group_name='default',
             k=0,
         )
@@ -220,7 +221,8 @@ class ChaosGrad(torch.optim.Optimizer):
         Classifies OdyssNet parameters into semantically distinct families.
 
         Families:
-            chaos_core      — the NxN recurrent matrix ``W`` (zero-diagonal).
+            chaos_core      — the NxN recurrent matrix ``W`` (zero-diagonal);
+                              a masked core is a group of its own.
             memory_feedback — per-neuron self-connections.
             projections     — embed / proj / output_decoder matrices.
             attention       — temporal attention q/k/v/o projections.
@@ -230,6 +232,7 @@ class ChaosGrad(torch.optim.Optimizer):
         Returns a list of param-group dicts suitable for ``ChaosGrad(...)``.
         """
         families = {name: [] for name in cls.FAMILY_WEIGHT_DECAY}
+        masks = {}
 
         for name, param in model.named_parameters():
             if not param.requires_grad:
@@ -237,6 +240,8 @@ class ChaosGrad(torch.optim.Optimizer):
             leaf = name.split('.')[-1]
             if leaf == 'W':
                 families['chaos_core'].append(param)
+                owner = model.get_submodule(name.rpartition('.')[0])
+                masks[param] = getattr(owner, 'W_mask', None)
             elif leaf == 'memory_feedback':
                 families['memory_feedback'].append(param)
             elif 'attn' in name:
@@ -262,12 +267,17 @@ class ChaosGrad(torch.optim.Optimizer):
         for family, params in families.items():
             if not params:
                 continue
-            groups.append({
-                'params': params,
+            policy = {
                 'group_name': family,
                 'weight_decay': cls.FAMILY_WEIGHT_DECAY[family],
                 'zero_diag': family == 'chaos_core',
-            })
+            }
+            # A group holds one mask, so a masked core gets a group of its own.
+            dense = [p for p in params if masks.get(p) is None]
+            if dense:
+                groups.append({'params': dense, **policy})
+            groups.extend({'params': [p], **policy, 'mask': masks[p]}
+                          for p in params if masks.get(p) is not None)
         return groups
 
     @classmethod
@@ -303,15 +313,23 @@ class ChaosGrad(torch.optim.Optimizer):
         construction, not part of ``defaults``) is preserved from the
         pre-load groups by position — the traction anchor must keep
         pointing at the *initial* weight scale, and torch already requires
-        the group count to match.
+        the group count to match. A core's ``mask`` is kept the same way: it
+        is the model's buffer, saved with the model, not optimizer state.
         """
-        pre_rms0 = [g.get('rms0') for g in self.param_groups]
+        pre = [(g.get('rms0'), g.get('mask')) for g in self.param_groups]
         super().load_state_dict(state_dict)
-        for group, rms0 in zip(self.param_groups, pre_rms0):
+        for group, (rms0, mask) in zip(self.param_groups, pre):
             for key, value in self.defaults.items():
                 group.setdefault(key, value)
             if 'rms0' not in group and rms0 is not None:
                 group['rms0'] = rms0
+            group['mask'] = mask
+
+    def state_dict(self):
+        state = super().state_dict()
+        for group in state['param_groups']:
+            group.pop('mask', None)
+        return state
 
     # ------------------------------------------------------------------ #
     # Step                                                                #
@@ -373,6 +391,8 @@ class ChaosGrad(torch.optim.Optimizer):
                     # the optimizer must not rely on model-side wiring.
                     grad = grad.clone()
                     grad.fill_diagonal_(0.0)
+                    if group['mask'] is not None:
+                        grad.mul_(group['mask'])
 
                 state = self.state[p]
                 if 'step' not in state:
@@ -494,7 +514,8 @@ class ChaosGrad(torch.optim.Optimizer):
             batch[2].extend(self.state[p]['exp_avg_sq'] for p in params)
 
             if group['zero_diag']:
-                diagonals.extend(p for p in params if p.dim() == 2 and p.shape[0] == p.shape[1])
+                diagonals.extend((p, group['mask']) for p in params
+                                 if p.dim() == 2 and p.shape[0] == p.shape[1])
 
         for alpha, params in decays.items():
             torch._foreach_add_(params, params, alpha=alpha)
@@ -502,8 +523,10 @@ class ChaosGrad(torch.optim.Optimizer):
             denom = torch._foreach_sqrt(exp_avg_sqs)
             torch._foreach_add_(denom, d_eps)
             torch._foreach_addcdiv_(params, numerators, denom, value=value)
-        for p in diagonals:
+        for p, mask in diagonals:
             p.fill_diagonal_(0.0)
+            if mask is not None:
+                p.mul_(mask)
 
         return loss
 

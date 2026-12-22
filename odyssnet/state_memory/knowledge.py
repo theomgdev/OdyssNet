@@ -657,7 +657,7 @@ class KnowledgeOdyssWrapper(nn.Module):
 
     _PROXIED = ('num_neurons', 'input_ids', 'output_ids', 'vocab_size',
                 'pulse_mode', 'attn', 'hebb_type', 'get_num_params',
-                'regenerate_weak_weights', 'W', 'embed', 'output_decoder')
+                'regenerate_weak_weights', 'W', 'W_mask', 'embed', 'output_decoder')
 
     def __init__(self, model, table, hasher, reader=None, token_map=None):
         super().__init__()

@@ -203,9 +203,13 @@ def transplant_weights(model, checkpoint_path, device='cpu', verbose=True, init_
     
     # Load the modified state
     model.load_state_dict(target_state)
-    # The init strategy above fills the new region's diagonal too.
+    # The init strategy above fills the new region's diagonal, and any
+    # synapse the mask removes, too. A mask is copied like a weight, so a
+    # sparse source brings its connectivity into the overlap.
     with torch.no_grad():
         model.W.fill_diagonal_(0.0)
+        if getattr(model, 'W_mask', None) is not None:
+            model.W.mul_(model.W_mask)
 
     if verbose:
         print(f"Weight Transplantation Complete. (New regions initialized with: {init_new})")
@@ -245,15 +249,18 @@ def get_checkpoint_info(path, device='cpu'):
     
     # Calculate model size
     if 'model_state_dict' in checkpoint:
-        # Index tables and the Hebbian carry are buffers, not parameters.
+        # Index tables, the Hebbian carry and the core's mask are buffers,
+        # not parameters.
         total_params = sum(
             t.numel() for key, t in checkpoint['model_state_dict'].items()
-            if key.rsplit('.', 1)[-1] not in ('input_pos', 'output_pos') and '_hebb_state_' not in key
+            if key.rsplit('.', 1)[-1] not in ('input_pos', 'output_pos', 'W_mask') and '_hebb_state_' not in key
         )
         # The core's W sits at 'W', or at 'model.W' inside a wrapper.
         w_key = next((k for k in ('W', 'model.W') if k in checkpoint['model_state_dict']), None)
         if w_key is not None:
-            total_params -= checkpoint['model_state_dict'][w_key].shape[0]
+            mask = checkpoint['model_state_dict'].get(w_key + '_mask')
+            total_params -= (checkpoint['model_state_dict'][w_key].shape[0] if mask is None
+                             else int((~mask).sum()))
 
         info['total_params'] = total_params
 

@@ -105,6 +105,14 @@ class Neurogenesis:
         new_W[old_n:, :old_n] = torch.randn(amount, old_n, device=device) * noise_std
         new_W[old_n:, old_n:] = torch.randn(amount, amount, device=device) * noise_std
         new_W.fill_diagonal_(0.0)
+
+        # A sparse core grows new synapses at its own density; the old ones
+        # stay exactly as they were.
+        new_mask = None
+        if getattr(model, 'W_mask', None) is not None:
+            new_mask = model._draw_mask(new_n, model.density)
+            new_mask[:old_n, :old_n] = model.W_mask
+            new_W.mul_(new_mask)
         
         # Expand B
         new_B = torch.zeros(new_n, device=device)
@@ -141,14 +149,13 @@ class Neurogenesis:
         model.W = nn.Parameter(new_W)
         model.B = nn.Parameter(new_B)
         model.memory_feedback = nn.Parameter(new_memory)
+        if new_mask is not None:
+            model.register_buffer('W_mask', new_mask)
 
         # Preserve W diagonal constraints after replacing parameter
         with torch.no_grad():
             model.W.fill_diagonal_(0.0)
-
-        def _zero_diagonal_grad(grad):
-            return grad.clone().fill_diagonal_(0.0)
-        model.W.register_hook(_zero_diagonal_grad)
+        model._hook_core()
         
         # StepNorm
         model.norm = new_norm
