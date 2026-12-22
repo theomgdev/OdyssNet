@@ -128,11 +128,20 @@ Ayrıntılı anlatım: [runs/2026-12-22-autopilot-translation-reading_TR.md](run
 - 63 GB'lık bir makinede 300M satırlık, 77.3 GiB'lık bir tablo, dosyaları sayfa önbelleğinin dışındayken bir adımın aramalarını 91.2 ms'de karşılıyor; sayfa önbelleğindeki 1 GiB'lık bir tablo için bu 4.44 ms. 20 ms'lik hesabın arkasında önden getirme bunun %57'sini saklıyor: adım başına 49.2 ms, karşısında 22.97 ms.
 - `plan_memory(disk=)` diski VRAM ve RAM gibi bir bütçe yapıyor, `TierBudget(l3_bytes=)` de bir kasanın disk katmanını en az işe yarayan kayıtlarının üzerine yazarak sınırlıyor.
 
+## 15. Seyrek bir çekirdek (4.9.0, 23 Aralık 2026)
+
+Ayrıntılı anlatım: [runs/2026-12-23-sparse-core_TR.md](runs/2026-12-23-sparse-core_TR.md). CPU'da MNIST.
+
+- 794 nöron, sinapslarının sekizde birine kadar doğruluğunu koruyor (−0.46 puan, iki tohum arasındaki farktan az); on altıda birde sabit bir maske 2.9 puan kaybettiriyor.
+- Eşit sinaps bütçesinde, görevin nöron sıkıntısı çektiği yerde daha geniş ve seyrek bir çekirdek kazanıyor. 20 bin görüntülük 14×14 MNIST'te 206 yoğun nöronun ~42 bin sinapsı %92.64'e ulaşıyor; 412 nörona yayılınca %94.24'e, 824 nörona yayılınca %94.65'e, 4 tohumun hepsinde daha iyi. 3 bin görüntülük 28×28'de aynı takas nötr.
+- Adım yoğun bir matris çarpımı olarak kalıyor, bu yüzden %6.25'te 4N nöron FLOP'larının 16 katına mal oluyor.
+
 ## Açık sorular
 
 - Tablo gerçek metinde dışarıda tutulan KL'yi 2.69'dan 1.85'e indiriyor. Bu öğretmenin bilgisi mi, yoksa n-gram istatistikleri mi?
 - CPU'da soğuk diskten okunan, RAM'den büyük bir tablo aramalarda sayfa önbelleğindekinin 20 katına mal oluyor, önden getirme de bunun yarısından fazlasını 20 ms'lik hesabın arkasına saklıyor. Adımı daha kısa olan bir GPU koşusuna maliyeti ne, paralel disk okumaları bunu düşürür mü?
 - Kalite ve hız çekirdek boyutuyla (10M ile 1B arası), derlem boyutuyla ve düşünme adımlarıyla nasıl ölçekleniyor?
 - Büyük bir öğretmenin çevrilmiş tablosu yeniden eğitmeden okunabiliyor. Öğrencinin kendi tablosunda olmayan bilgi taşıyor mu, öğrencinin öğretmeni dışında bir ölçüte karşı?
+- Eşit parametre bütçesinde, nöron sıkıntısı olan yerde daha geniş ve seyrek bir çekirdek kazanıyor. Bu rekor yapılandırmalarında, ölçekte ve %10'un altında hareketli bir maskeyle (budayıp yeniden büyüterek) geçerli mi?
 - Bir metni okumak NLL'sini düşürüyor. Öğrencinin onun hakkındaki sorulara cevap vermesini sağlıyor mu?
 - Tablonun yanındaki kasa 2.000 adımlık damıtmada bir şey katmadı. Daha uzun koşularda ya da önceki bağlamın tekrar ettiği metinde katıyor mu? Ortak bütçedeki tabanı her katmanın bir payı yerine tuttuğu şeye göre mi belirlenmeli?

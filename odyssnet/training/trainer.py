@@ -213,13 +213,16 @@ class OdyssNetTrainer:
         # Synaptic Noise
         if self.synaptic_noise > 0.0:
             with torch.no_grad():
+                core, core_mask = getattr(self.model, 'W', None), getattr(self.model, 'W_mask', None)
                 for name, param in self.model.named_parameters():
                     if param.requires_grad:
                         noise = torch.randn_like(param) * self.synaptic_noise
                         param.add_(noise)
-                        # Protect the core matrix diagonal from noise injection
+                        # Keep noise off the core's absent synapses
                         if 'W' in name and param.dim() == 2 and param.shape[0] == param.shape[1]:
                             param.fill_diagonal_(0.0)
+                            if param is core and core_mask is not None:
+                                param.mul_(core_mask)
 
         x_input, batch_size = self._prepare_inputs(input_features)
 
@@ -298,7 +301,8 @@ class OdyssNetTrainer:
             self._step_count += 1
 
             # Enforce zero diagonal on chaos core weight matrix.
-            # Self-connections are handled by memory_feedback, not W.
+            # Self-connections are handled by memory_feedback, not W, and a
+            # mask's absent synapses stay absent.
             with torch.no_grad():
                 core_weight = self._core_weight
                 current_weight = getattr(self.model, 'W', None)
@@ -307,6 +311,9 @@ class OdyssNetTrainer:
                     self._core_weight = current_weight
                 if isinstance(core_weight, torch.Tensor) and core_weight.dim() == 2 and core_weight.shape[0] == core_weight.shape[1]:
                     core_weight.fill_diagonal_(0.0)
+                    core_mask = getattr(self.model, 'W_mask', None)
+                    if core_mask is not None:
+                        core_weight.mul_(core_mask)
 
         # Return loss for logging
         loss_val = (step_loss if step_now else loss.item()) * gradient_accumulation_steps

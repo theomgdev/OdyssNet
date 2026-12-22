@@ -128,11 +128,20 @@ Full account: [runs/2026-12-22-autopilot-translation-reading.md](runs/2026-12-22
 - A 300M-row, 77.3 GiB table on a 63 GB machine, its files out of the page cache, serves a step's lookups in 91.2 ms, against 4.44 ms for a 1 GiB table in the page cache. Behind 20 ms of compute the prefetch hides 57% of it: 49.2 ms a step, against 22.97 ms.
 - `plan_memory(disk=)` makes the disk a budget like VRAM and RAM, and `TierBudget(l3_bytes=)` caps a vault's disk tier by overwriting its least useful records.
 
+## 15. A sparse core (4.9.0, Dec 23, 2026)
+
+Full account: [runs/2026-12-23-sparse-core.md](runs/2026-12-23-sparse-core.md). MNIST on the CPU.
+
+- 794 neurons keep their accuracy down to an eighth of the synapses (−0.46pp, less than the spread between two seeds); at a sixteenth a fixed mask loses 2.9pp.
+- At an equal synapse budget a wider, sparser core wins where the task is short of neurons. On 14×14 MNIST with 20k images the ~42k synapses of 206 dense neurons reach 92.64%, spread over 412 neurons 94.24% and over 824 neurons 94.65%, better at all 4 seeds. On 28×28 with 3k images the same trade is neutral.
+- The step stays a dense matmul, so 4N neurons at 6.25% cost 16 times its FLOPs.
+
 ## Open questions
 
 - The table lowers held-out KL from 2.69 to 1.85 on real text. Is that the teacher's knowledge or its n-gram statistics?
 - On the CPU a table larger than RAM, read cold, costs 20 times the lookups of one in the page cache, and the prefetch hides more than half of it behind 20 ms of compute. What does it cost a GPU run, whose step is shorter, and do parallel disk reads cut it?
 - How do quality and speed scale with core size (10M to 1B), corpus size and thinking steps?
 - A bigger teacher's translated table is readable without retraining. Does it carry knowledge the student's own lacks, measured against something other than the student's teacher?
+- A wider, sparser core wins at an equal parameter budget where neurons are short. Does it hold on the record configurations, at scale, and with a mask that moves (pruning and regrowing) below 10% density?
 - Reading a text lowers its NLL. Does it let the student answer questions about it?
 - A vault beside the table added nothing in 2,000 steps of distillation. Does it over longer runs, or on text whose earlier context recurs? And should its floor in the shared budget follow what it holds rather than a share of each tier?

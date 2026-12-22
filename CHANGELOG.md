@@ -4,6 +4,14 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.9.0] — 2026-12-23
+
+A sparse chaos core, so the same synapses can buy more neurons (`research/runs/2026-12-23-sparse-core.md`).
+
+### Added
+- **`OdyssNet(density=d)`** keeps each off-diagonal synapse of `W` with probability d. The mask (`W_mask`, a buffer; `None` and not saved when dense) is drawn under a forked RNG, so a sparse core at a seed is the dense one with synapses removed, and the survivors are scaled by 1/√d. An absent synapse is held at zero by the diagonal's three guards: the grad hook, ChaosGrad (a masked core is a group of its own, and the mask is not optimizer state) and the trainer after the step and under synaptic noise. `model.density` reads the realized share back. Neurogenesis grows new synapses at the core's density, `transplant_weights` copies the mask like a weight, revival only revives synapses that exist, and `get_num_params` and `get_checkpoint_info` count only those. A plastic sparse core is refused, because the Hebbian trace is dense. A dense core trains bit for bit as before.
+- On 14×14 MNIST (20k images, 4 seeds) the ~42k synapses of a 206-neuron dense core reach 94.24% on 412 neurons at 25% and 94.65% on 824 at 6.25%, against 92.64%: +1.6 and +2.0pp at every seed. On 28×28 with 3k images, which is not short of neurons, the trade is neutral. The step stays a dense matmul, so 4N neurons at 6.25% cost 16 times its FLOPs.
+
 ## [4.8.0] — 2026-12-23
 
 Disk is a budget like VRAM and RAM, and a table larger than RAM is measured.

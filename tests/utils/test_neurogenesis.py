@@ -126,6 +126,24 @@ class TestStructuralInvariants:
         Neurogenesis.expand(model, opt, amount=3, verbose=False)
         assert torch.all(model.W.diag() == 0.0)
 
+    def test_a_sparse_core_grows_at_its_density(self):
+        from odyssnet import OdyssNetTrainer
+        model = _model(n=60, in_ids=[0, 1, 2, 3], density=0.25)
+        trainer = OdyssNetTrainer(model, device="cpu")
+        old_mask, old_W = model.W_mask.clone(), model.W.detach().clone()
+        trainer.expand(amount=60, verbose=False)
+        mask = model.W_mask
+        assert torch.equal(mask[:60, :60], old_mask)
+        assert torch.equal(model.W[:60, :60], old_W)
+        assert not mask.diagonal().any()
+        assert abs(mask[60:, :60].float().mean().item() - 0.25) < 0.05
+        assert torch.all(model.W[~mask] == 0.0)
+        out, _ = model(torch.randn(2, 120), steps=2)
+        out.sum().backward()
+        assert torch.all(model.W.grad[~mask] == 0.0)
+        core = next(g for g in trainer.optimizer.param_groups if g['group_name'] == 'chaos_core')
+        assert core['mask'] is mask
+
     def test_input_ids_unchanged(self):
         model = _model(n=5, in_ids=[0, 1])
         opt = _adamw(model)

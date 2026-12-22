@@ -402,3 +402,24 @@ class TestWeightsOnlyAndWrappers:
         reader = sum(p.numel() for p in model.reader.parameters())
         assert info["num_neurons"] == 12
         assert info["total_params"] == core.get_num_params() + reader
+
+    def test_a_sparse_core_round_trips_and_transplants(self, tmp_path):
+        from odyssnet import ChaosGrad
+        sparse = lambda n, seed: (torch.manual_seed(seed), OdyssNet(
+            num_neurons=n, input_ids=[0], output_ids=[29], density=0.3, device="cpu"))[1]
+        model = sparse(30, 0)
+        path = str(tmp_path / "s.pt")
+        save_checkpoint(model, ChaosGrad.from_model(model), epoch=0, loss=0.0, path=path)
+        assert get_checkpoint_info(path)["total_params"] == model.get_num_params()
+
+        twin = sparse(30, 1)
+        opt = ChaosGrad.from_model(twin)
+        load_checkpoint(twin, opt, path)
+        assert torch.equal(twin.W_mask, model.W_mask) and torch.equal(twin.W, model.W)
+        assert opt.param_groups[0]['mask'] is twin.W_mask
+
+        big = sparse(50, 2)
+        transplant_weights(big, path, verbose=False)
+        assert torch.equal(big.W_mask[:30, :30], model.W_mask)
+        assert torch.equal(big.W[:30, :30], model.W)
+        assert torch.all(big.W[~big.W_mask] == 0.0)

@@ -46,6 +46,7 @@ model = OdyssNet(
     attn_rope=True,      # Rotary positions, applied when an entry is written
     attn_qk_norm=True,   # RMSNorm on queries and keys
     attn_dropout=0.0,    # Dropout on the attention weights
+    density=None,        # Share of synapses that exist: None is a dense core
     debug=False,         # NaN/Inf diagnosis — raises RuntimeError at the first offending operation
 )
 ```
@@ -162,6 +163,7 @@ Two protocol properties transfer to any use of the buffer this way:
 *   `attn_rope` (bool): Rotary position embedding, applied to each key at write time against its absolute position. Default `True`. With it off, attention is a pure content lookup with no sense of *when*.
 *   `attn_qk_norm` (bool): RMSNorm on queries and keys before the dot product. Default `True` — the core is chaotic and its state norm is only bounded at the end of a step.
 *   `attn_dropout` (float): Dropout on the attention weights during training. Default `0.0`.
+*   `density` (float or None): Share of the N(N−1) possible synapses in `W` that exist. Default `None` (dense; `1.0` is the same). Each off-diagonal synapse is kept with this probability, drawn once under a forked RNG, so a sparse core at a seed is the dense one with synapses removed, and the survivors are scaled by 1/√density, which keeps each neuron's summed input at dense variance. An absent synapse is held at zero the way the diagonal is: by the gradient hook, inside ChaosGrad's step, and by the trainer after the step and under synaptic noise. The mask is the boolean buffer `W_mask`, saved with the model (`None`, and not saved, when dense), and `model.density` reads the realized share back. Storage and the step's matmul stay dense: a sparse core has fewer parameters, not fewer FLOPs. Not available with `hebb_type`, because the Hebbian trace is dense. At an equal synapse budget a wider, sparser core is the better buy where the task is short of neurons: on 14×14 MNIST (20k images, 3 epochs, 4 seeds) the ~42k synapses of 206 dense neurons reach 92.64%, on 412 neurons at 25% 94.24% and on 824 neurons at 6.25% 94.65% (`research/runs/2026-12-23-sparse-core.md`).
 *   `debug` (bool): Enables NaN/Inf diagnosis mode. Default is `False`. When `True`, every critical operation in the forward pass (linear recurrence, memory feedback, activation, StepNorm, Hebbian correlation and accumulation) is checked after execution; the first non-finite value raises `RuntimeError` with the operation name and step index. Also automatically calls `torch.autograd.set_detect_anomaly(True)` so backward-pass NaN is caught with a full stack trace. Disable after the root cause is found — overhead is zero when `False`.
 
 ### Vocabulary Decoupling
@@ -245,7 +247,7 @@ output = model(tokens, steps=640)
 ### Key Methods
 
 #### `model.get_num_params()`
-Returns the **effective** trainable parameter count of the network. It accounts for the `memory_feedback` separation by discounting the inactive diagonal of the `W` matrix — and only while `W` is being trained, so a frozen core is counted as zero rather than as minus its diagonal.
+Returns the **effective** trainable parameter count of the network. It accounts for the `memory_feedback` separation by discounting the synapses of `W` that do not exist (its diagonal, and on a sparse core every synapse the mask removes) — and only while `W` is being trained, so a frozen core is counted as zero rather than as minus its diagonal.
 
 #### `model.compile()`
 Optimizes the model using `torch.compile` (PyTorch 2.0+) for faster execution. Returns the compiled model.
@@ -352,6 +354,7 @@ Runs inference in evaluation mode from a reset state and puts the model back in 
 Triggers **Darwinian Regeneration**. Instead of pruning weak weights, this method **re-initializes** them.
 *   **Logic**: If $|W| < threshold$, the synapse is considered "dead/useless". It is wiped and assigned a new random value using the model's original initialization strategy (e.g., Xavier/Orthogonal).
 *   **Purpose**: Allows the network to escape local minima and constantly explore new pathways. Transforms "dead" capacity into "fresh" capacity.
+*   **Sparse cores**: only existing synapses are revived, at the sparse init scale; the mask never moves.
 *   **Returns**: `(revived_count, total_synapses)`
 
 #### `trainer.get_diagnostics(debug=False)`
@@ -381,7 +384,7 @@ ChaosGrad is OdyssNet's bespoke zero-config optimizer — "the learning teacher.
 
 1.  **Per-synapse preconditioning** (Adam-style second moment): temporal weight reuse across thinking steps makes gradient scales wildly heterogeneous across the NxN matrix; every synapse gets its own effective step size.
 2.  **Online distance adaptation** (D-adaptation class estimator): the global step scale is *estimated* from the observed distance traveled toward the solution. No learning rate is ever required.
-3.  **Architecture-aware policy**: parameters are auto-classified into families — `chaos_core` (W), `memory_feedback`, `projections` (embed/proj/decoder), `plasticity` (Hebbian logits), and `modulation` (gates, scales, bias, norms). Weight decay applies only to connective structure; the chaos core's zero-diagonal constraint is enforced inside the step.
+3.  **Architecture-aware policy**: parameters are auto-classified into families — `chaos_core` (W), `memory_feedback`, `projections` (embed/proj/decoder), `plasticity` (Hebbian logits), and `modulation` (gates, scales, bias, norms). Weight decay applies only to connective structure; the chaos core's zero-diagonal constraint, and a sparse core's mask, are enforced inside the step. A masked core is a parameter group of its own; its mask is the model's buffer, not optimizer state, so `state_dict()` leaves it out and `load_state_dict` keeps the live one.
 
 Two safety systems keep the estimator honest on chaotic landscapes:
 
@@ -1006,6 +1009,7 @@ Loads a checkpoint. Set `strict=False` to skip missing or unexpected keys; a siz
 *   **Scaling Down**: Compress a 1024-neuron model into a 256-neuron model. The first 256×256 block (neurons 0–255) is kept.
 *   **Warm Starts**: Any learned weights are better than random. Gradients will find their way faster.
 *   **New regions**: the non-overlapping part of `W` and the core projections is filled with the `init_new` strategy.
+*   **Masks**: a mask is copied like a weight, so a sparse source brings its connectivity into the overlap; synapses the target's mask removes are zeroed after the load.
 
 ```python
 from odyssnet import OdyssNet, transplant_weights
@@ -1033,6 +1037,7 @@ Dynamically adds `amount` empty neurons to the model.
 *   **Continuity**: Optimizers are migrated, so momentum and history are preserved.
 *   **State**: The training state is preserved.
 *   **Wrappers**: on a `KnowledgeOdyssWrapper` the core grows and the reader keeps its optimizer state.
+*   **Sparse cores**: new synapses are drawn at the core's density; the existing block of the mask is kept.
 
 ```python
 # Add 1 neuron if loss stagnates

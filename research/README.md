@@ -56,6 +56,7 @@ The long-range hypothesis is in the main README: a model that thinks for more st
 | Memory that places itself; tables across teachers; reading at inference time | done in 4.6.0: no flags fill the card; a translated 2B table gives 60% of the table's gain; one read of a text cuts its NLL by 0.8 |
 | Portable memory packs (P2P groundwork, no networking) | done in 4.7.0: the 8.4M-row harvest packs to 1.1 GB and merges into an empty table in 0.9 s |
 | A disk budget, and a table larger than RAM | done in 4.8.0: a 77.3 GiB table read cold serves 8,192 lookups in 91 ms on CPU, and the prefetch hides 57% of it behind 20 ms of compute |
+| A sparse core | done in 4.9.0: at an equal synapse budget, 4 times the neurons at 6.25% density gain 2.0pp on neuron-limited MNIST at every seed |
 | P2P state sharing | later |
 
 See [FINDINGS.md](FINDINGS.md) for the numbers behind each line.

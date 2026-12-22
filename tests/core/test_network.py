@@ -9,13 +9,14 @@ Covers:
 - State management (reset, detach)
 - Utility methods (get_num_params, regenerate_weak_weights, device property)
 - Structural invariants (diagonal constraint on W)
+- Sparse cores (the connectivity mask and its three guards)
 """
 
 import pytest
 import torch
 import torch.nn as nn
 
-from odyssnet import OdyssNet
+from odyssnet import ChaosGrad, OdyssNet, OdyssNetTrainer
 
 
 # ---------------------------------------------------------------------------
@@ -533,6 +534,99 @@ class TestDiagonalConstraint:
         out.sum().backward()
         opt.step()
         assert torch.all(model.W.diag() == 0.0)
+
+
+# ===========================================================================
+# Sparse Core
+# ===========================================================================
+
+class TestSparseCore:
+    def test_a_dense_core_has_no_mask_to_save(self):
+        for density in (None, 1.0):
+            model = _make(6, density=density)
+            assert model.W_mask is None and model.density is None
+            assert "W_mask" not in model.state_dict()
+
+    def test_a_sparse_core_is_the_dense_one_masked(self):
+        """One variable: the mask draws nothing from the seed's stream, so the
+        same seed gives the same core, cut and rescaled, and the same
+        everything built after it."""
+        kw = dict(in_ids=list(range(8)), attn_heads=1, attn_head_dim=4)
+        torch.manual_seed(3)
+        dense, after_dense = _make(40, **kw), torch.rand(4)
+        torch.manual_seed(3)
+        sparse, after_sparse = _make(40, density=0.25, **kw), torch.rand(4)
+        assert torch.equal(after_dense, after_sparse)
+        assert torch.equal(sparse.W, dense.W * sparse.W_mask / sparse.density ** 0.5)
+        assert torch.equal(sparse.attn.q_proj.weight, dense.attn.q_proj.weight)
+
+    def test_absent_synapses_are_not_parameters(self):
+        model = _make(200, density=0.1)
+        assert not model.W_mask.diagonal().any()
+        assert abs(model.density - 0.1) < 0.01
+        raw = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        assert model.get_num_params() == raw - int((~model.W_mask).sum())
+
+    def test_absent_synapses_stay_zero_through_training(self):
+        model = _make(30, in_ids=list(range(6)), density=0.3)
+        trainer = OdyssNetTrainer(model, device="cpu", synaptic_noise=1e-3,
+                                  gradient_persistence=0.5)
+        before = model.W.detach().clone()
+        x, y = torch.randn(8, 6), torch.randn(8, 1)
+        for _ in range(5):
+            trainer.train_batch(x, y, thinking_steps=4)
+        assert torch.all(model.W[~model.W_mask] == 0.0)
+        assert (model.W != before)[model.W_mask].all()
+
+    def test_the_hook_masks_the_gradient(self):
+        model = _make(20, density=0.3)
+        out, _ = model(torch.randn(3, 20), steps=4)
+        out.sum().backward()
+        assert torch.all(model.W.grad[~model.W_mask] == 0.0)
+        assert model.W.grad[model.W_mask].abs().sum() > 0
+
+    def test_chaosgrad_holds_the_mask_on_its_own(self):
+        model = _make(20, density=0.3)
+        opt = ChaosGrad.from_model(model, lr=1e-2)
+        absent = ~model.W_mask
+        with torch.no_grad():
+            model.W.normal_()                   # written past every guard
+        for p in model.parameters():
+            p.grad = torch.randn_like(p)        # never passes the hook
+        opt.step()
+        assert torch.all(model.W[absent] == 0.0)
+        # An absent synapse leaves no trace in the moments either.
+        assert torch.all(opt.state[model.W]['exp_avg'][absent] == 0.0)
+
+    def test_the_trainer_holds_the_mask_behind_a_plain_optimizer(self):
+        model = _make(20, in_ids=list(range(4)), density=0.3)
+        model.W.register_hook(lambda g: g + 1.0)    # leaks onto absent synapses
+        trainer = OdyssNetTrainer(model, optimizer=torch.optim.SGD(model.parameters(), lr=0.1),
+                                  device="cpu")
+        trainer.train_batch(torch.randn(3, 4), torch.randn(3, 1), thinking_steps=3)
+        assert torch.all(model.W[~model.W_mask] == 0.0)
+
+    def test_revive_never_creates_a_synapse(self):
+        model = _make(30, density=0.3)
+        live = int(model.W_mask.sum())
+        with torch.no_grad():
+            model.W.zero_()
+        revived, _ = model.regenerate_weak_weights(threshold=0.01)
+        assert revived == live
+        assert torch.all(model.W[~model.W_mask] == 0.0)
+        assert torch.all(model.W[model.W_mask] != 0.0)
+        # A share is a share of the synapses that exist.
+        revived, _ = model.regenerate_weak_weights(percentage=0.5)
+        assert abs(revived - live / 2) <= 1
+
+    @pytest.mark.parametrize("density", [0.0, -0.5, 1.5])
+    def test_density_outside_the_unit_interval_raises(self, density):
+        with pytest.raises(ValueError, match="density"):
+            _make(6, density=density)
+
+    def test_a_plastic_sparse_core_is_refused(self):
+        with pytest.raises(ValueError, match="plastic"):
+            _make(6, density=0.5, hebb_type="temporal")
 
 
 # ===========================================================================

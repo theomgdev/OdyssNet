@@ -8,7 +8,7 @@ from .attention import TemporalAttention
 from .plasticity import PlasticTrace
 
 class OdyssNet(nn.Module):
-    def __init__(self, num_neurons, input_ids, output_ids, pulse_mode=True, dropout_rate=0.0, device='cpu', weight_init=None, activation=None, gradient_checkpointing=False, vocab_size=None, vocab_mode='hybrid', tie_embeddings=False, gate=None, hebb_type=None, hebb_res='neuron', attn_heads=None, attn_head_dim=None, attn_kv_heads=1, attn_window=256, attn_rope=True, attn_qk_norm=True, attn_dropout=0.0, attn_write='token', attn_read='step', debug=False):
+    def __init__(self, num_neurons, input_ids, output_ids, pulse_mode=True, dropout_rate=0.0, device='cpu', weight_init=None, activation=None, gradient_checkpointing=False, vocab_size=None, vocab_mode='hybrid', tie_embeddings=False, gate=None, hebb_type=None, hebb_res='neuron', attn_heads=None, attn_head_dim=None, attn_kv_heads=1, attn_window=256, attn_rope=True, attn_qk_norm=True, attn_dropout=0.0, attn_write='token', attn_read='step', density=None, debug=False):
         super(OdyssNet, self).__init__()
         
         # Auto-size to unique input+output IDs
@@ -132,9 +132,19 @@ class OdyssNet(nn.Module):
             self._apply_init(self.memory_feedback, self.mem_weight_init)
             self.W.fill_diagonal_(0.0)
 
-        def _zero_diagonal_grad(grad):
-            return grad.clone().fill_diagonal_(0.0)
-        self.W.register_hook(_zero_diagonal_grad)
+        # Connectivity (optional): `density` is the expected share of the
+        # N(N-1) synapses that exist. An absent synapse is held at zero the
+        # way the diagonal is: by the grad hook, ChaosGrad and the trainer.
+        if density is not None and not 0.0 < density <= 1.0:
+            raise ValueError(f"density must be in (0, 1], got {density}")
+        sparse = density is not None and density < 1.0
+        if sparse and hebb_type is not None:
+            raise ValueError("a sparse core cannot be plastic: the Hebbian trace is dense")
+        self.register_buffer('W_mask', self._draw_mask(num_neurons, density) if sparse else None)
+        if self.W_mask is not None:
+            with torch.no_grad():
+                self._sparsify(self.W)
+        self._hook_core()
 
         # Temporal attention (optional); `attn_heads=None` builds nothing.
         # Must stay after the core's init: constructing it earlier consumes RNG
@@ -430,17 +440,55 @@ class OdyssNet(nn.Module):
             else:
                 raise ValueError(f"Unknown weight init strategy: {strategy!r}")
 
+    @property
+    def density(self):
+        """Share of the N(N-1) possible synapses that exist; `None` if dense."""
+        if self.W_mask is None:
+            return None
+        n = self.W_mask.shape[0]
+        return float(self.W_mask.sum()) / max(n * (n - 1), 1)
+
+    def _draw_mask(self, n, density):
+        """`(n, n)` connectivity at `density`, without self-connections.
+
+        Drawn on the CPU under a forked RNG, so it takes nothing from the
+        stream the weights come from: a sparse core at a seed is the dense
+        one, masked, and whatever is built after it is unchanged.
+        """
+        with torch.random.fork_rng(devices=[]):
+            mask = torch.rand(n, n) < density
+        return mask.fill_diagonal_(False).to(self.device)
+
+    def _sparsify(self, tensor):
+        # Survivors scaled by 1/sqrt(density) keep a neuron's summed input at
+        # the variance a dense core gives it; unscaled, a sparse core starts
+        # quieter and a comparison measures the init, not the connectivity.
+        tensor.mul_(self.W_mask).div_(self.density ** 0.5)
+
+    def _hook_core(self):
+        # Read through the module, so the mask follows `.to()` and growth.
+        def _mask_grad(grad):
+            if self.W_mask is None:
+                return grad.clone().fill_diagonal_(0.0)
+            return grad * self.W_mask
+        self.W.register_hook(_mask_grad)
+
     def regenerate_weak_weights(self, threshold=0.01, percentage=None):
         with torch.no_grad():
             current_threshold = threshold
             if percentage is not None:
-                current_threshold = torch.quantile(torch.abs(self.W), percentage).item()
+                live = self.W if self.W_mask is None else self.W[self.W_mask]
+                current_threshold = torch.quantile(torch.abs(live), percentage).item()
 
             fresh_W = torch.empty_like(self.W)
             self._apply_init(fresh_W, self.weight_init_strategy)
             
             weak_mask = torch.abs(self.W) < current_threshold
             weak_mask.fill_diagonal_(False)
+            if self.W_mask is not None:
+                # Only existing synapses are revived, at the sparse scale.
+                weak_mask &= self.W_mask
+                self._sparsify(fresh_W)
             
             count = weak_mask.sum().item()
             if count > 0:
@@ -460,10 +508,11 @@ class OdyssNet(nn.Module):
             
     def get_num_params(self):
         total = sum(p.numel() for p in self.parameters() if p.requires_grad)
-        # The zero diagonal is not a parameter, but it only counts against the
-        # total while W itself is being trained.
+        # Absent synapses (the diagonal, and whatever a mask removes) are not
+        # parameters, but they only count against the total while W itself
+        # is being trained.
         if hasattr(self, 'W') and self.W.requires_grad:
-            total -= self.W.shape[0]
+            total -= self.W.shape[0] if self.W_mask is None else int((~self.W_mask).sum())
         return total
 
     def compile(self):

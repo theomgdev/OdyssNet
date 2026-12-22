@@ -130,6 +130,17 @@ class TestClassification:
         assert id(m.embed.weight) in proj_params
         assert id(m.output_decoder.weight) in proj_params
 
+    def test_a_masked_core_is_a_group_of_its_own(self):
+        cores = torch.nn.ModuleList([_model(density=0.5), _model(density=0.5), _model()])
+        opt = ChaosGrad.from_model(cores)
+        masks = lambda: [g['mask'] for g in opt.param_groups if g['group_name'] == 'chaos_core']
+        assert masks()[0] is None
+        assert masks()[1] is cores[0].W_mask and masks()[2] is cores[1].W_mask
+        saved = opt.state_dict()
+        assert all('mask' not in g for g in saved['param_groups'])
+        opt.load_state_dict(saved)
+        assert masks()[1] is cores[0].W_mask and masks()[2] is cores[1].W_mask
+
     def test_from_model_builds_chaosgrad(self):
         m = _model()
         opt = ChaosGrad.from_model(m)
