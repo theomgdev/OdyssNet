@@ -342,7 +342,8 @@ class Distiller:
         """
         Continue `prompt` (teacher ids) by `length` tokens; returns teacher ids.
         The student's unknown id stands for every token it dropped, so it is
-        not sampled unless `allow_unknown` (then it comes back as `-1`).
+        not sampled unless `allow_unknown` (then it comes back as `-1`). Table
+        rows are read, never counted.
         """
         was = self.model.training
         self.model.eval()
@@ -354,6 +355,8 @@ class Distiller:
         out = []
         try:
             self.model.reset_state(1)
+            if self.knowledge:
+                self.kw.queue(self.kw.table.prefetch(self.kw.addresses(ids), count=False))
             logits, _ = self.model(ids.to(dev), steps=ids.shape[1] * gap)
             for _ in range(length):
                 z = logits[0, -1].float()
@@ -368,7 +371,10 @@ class Distiller:
                 else:
                     nxt = int(z.argmax())
                 out.append(nxt)
-                logits, _ = self.model(torch.tensor([[nxt]], device=dev), steps=gap)
+                x = torch.tensor([[nxt]])
+                if self.knowledge:
+                    self.kw.queue(self.kw.table.prefetch(self.kw.addresses(x), count=False))
+                logits, _ = self.model(x.to(dev), steps=gap)
         finally:
             self.model.train(was)
         return self.vocab.to_teacher(torch.tensor(out, dtype=torch.long)).tolist()
