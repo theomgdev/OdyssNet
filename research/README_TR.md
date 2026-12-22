@@ -13,6 +13,10 @@ Bu klasör OdyssNet'in araştırma kaydıdır: projenin neyi neden kurmaya çal�
 | [runs/2026-12-19-memory-arms_TR.md](runs/2026-12-19-memory-arms_TR.md) | aynı koşu tablosuz, tablo + kasa ile ve VRAM, RAM ve diske yayılmış tabloyla |
 | [runs/2026-12-19-samples_TR.md](runs/2026-12-19-samples_TR.md) | o koşunun öğrencisinin yazdıkları, her aşama yan yana |
 | [runs/2026-12-22-autopilot-translation-reading_TR.md](runs/2026-12-22-autopilot-translation-reading_TR.md) | kendini yerleştiren bellek, çevirmenle okunan 2B tablosu, çıkarım sırasında okuma |
+| [runs/2026-12-23-sparse-core_TR.md](runs/2026-12-23-sparse-core_TR.md) | aynı sinaps bütçesinde daha çok nöron |
+| [runs/2026-12-23-table-knowledge_TR.md](runs/2026-12-23-table-knowledge_TR.md) | bilgi tablosunun ne bildiği, ve metni hiç okumamış tablolarda okuma |
+| [runs/2026-12-23-steps-per-token_TR.md](runs/2026-12-23-steps-per-token_TR.md) | eşit tokenda `think_gap` |
+| [runs/2026-12-23-state-gate_TR.md](runs/2026-12-23-state-gate_TR.md) | çekirdeğin durumuna bağlı bir tablo okuması |
 
 ## Vizyon
 
@@ -59,6 +63,8 @@ Uzun vadeli hipotez ana README'de: daha fazla adım düşünen bir model, kendis
 | Seyrek bir çekirdek | 4.9.0'da tamam: eşit sinaps bütçesinde, %6.25 yoğunlukta 4 kat nöron, nöron sıkıntısı çeken MNIST'te her tohumda 2.0 puan kazandırıyor |
 | Tablo ne biliyor | 4.10.0'da tamam: 19 Aralık kazancı, hasadın dışarıda tutulan metni okumasından geliyordu; okumadığı metinde eğitim metninin hasadı zarar veriyor (KL 2.74'e karşı 3.65), sıfırdan eğitilen satırlar yardım ediyor (2.62) |
 | Okuyarak hatırlama | 4.10.0'da tamam: ağırlıklar donukken çıkarımda okuyan küçük bir öğrenci, sentetik bir dünya hakkında okunan sözcüklerle 0.59, başkalarıyla 0.17-0.33 cevap veriyor (şans 0.10) |
+| LLM ölçeğinde token başına adım | ölçüldü: eşit tokenda en iyisi token başına bir fazladan adım (KL 2.74; adımsız 3.78, üç adımla 3.42), yedi adım ıraksıyor |
+| Duruma bağlı tablo okuması | ölçüldü ve dışarıda bırakıldı: hasat tablolarında 0.08 nat, sıfırdan eğitilen satırlarda hiçbir şey |
 | P2P durum paylaşımı | daha sonra |
 
 Her satırın arkasındaki sayılar için [FINDINGS_TR.md](FINDINGS_TR.md) dosyasına bakın.

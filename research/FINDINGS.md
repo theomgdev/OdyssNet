@@ -161,11 +161,27 @@ Full account: [runs/2026-12-23-table-knowledge.md](runs/2026-12-23-table-knowled
 
 **What it shows:** a fact that a text left in the table can be reached in other words, through the row the person's name addresses; the weights only had to learn to read it. The vault, found by state, stays at chance on its own, since a question's states do not resemble the bio's.
 
+## 18. Steps per token in distillation (Dec 23, 2026)
+
+Full account: [runs/2026-12-23-steps-per-token.md](runs/2026-12-23-steps-per-token.md). The Dec 19 student with no table at four values of `think_gap`, 2,000 steps each, so every depth sees the same 4,096,000 tokens.
+
+- One extra step per token is the best depth: held-out KL 2.74, against 3.78 with none and 3.42 with three.
+- Deeper unrolls are harder to train, not only slower: with three extra steps the loss sits still for 700 steps before falling, and with seven it diverges after step 250 although the loss-spike brake is fed.
+- A rule that hands out steps per token has to wait for deep unrolls that train.
+
+## 19. A state-gated table read (Dec 23, 2026)
+
+Full account: [runs/2026-12-23-state-gate.md](runs/2026-12-23-state-gate.md). The core's state, through a gate that starts at one, scales each row a token reads.
+
+- The gate is worth 0.08 nats of held-out KL on a harvested table (2.70 to 2.62 on a harvest of other text, 3.65 to 3.58 on one of the training text) and nothing on rows trained from zero (2.62), still the best table.
+- It does not undo the harm of a harvest of the training text: the student never meets a row it should turn down while it trains.
+- The gate stays out of the library.
+
 ## Open questions
 
 - A harvest of the training text teaches the student to trust rows that new text finds written by other contexts. Does an out-of-fold harvest keep its memory without the harm, and from what corpus size does a harvest beat rows trained from zero on text it has not read?
 - On the CPU a table larger than RAM, read cold, costs 20 times the lookups of one in the page cache, and the prefetch hides more than half of it behind 20 ms of compute. What does it cost a GPU run, whose step is shorter, and do parallel disk reads cut it?
-- How do quality and speed scale with core size (10M to 1B), corpus size and thinking steps?
+- How do quality and speed scale with core size (10M to 1B) and corpus size? At equal tokens one extra step per token beats none and three; what makes deeper unrolls train?
 - A bigger teacher's translated table is readable without retraining, on text both harvests read. Does it carry knowledge the student's own lacks, measured against something other than the student's teacher?
 - A wider, sparser core wins at an equal parameter budget where neurons are short. Does it hold on the record configurations, at scale, and with a mask that moves (pruning and regrowing) below 10% density?
 - Reading lets a small student answer about a synthetic world in other words. Does it let a distilled student answer about real text?
