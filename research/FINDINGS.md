@@ -112,10 +112,20 @@ Qwen/Qwen3.5-0.8B as teacher, an **18M-parameter** student, **4M tokens** of wik
 
 **What it shows:** the table is most of the result (KL 2.69 without it, 1.85 with it). A table spread over VRAM, RAM and disk trains bit for bit like one in VRAM, at 1% lower throughput and half the peak VRAM; its disk file was served from the page cache, so a cold disk is not measured. A vault beside the table added nothing measurable in 2,000 steps and cost 6% of the throughput, and rebalance gave it about twelve times the bytes its 10,700 states use. The run found `resize` holding two copies of the table's L1, which put the vault arm's peak VRAM at 4.24 GiB; 4.5.1 fixes it.
 
+## 13. Memory that places itself, tables across teachers, reading at inference time (4.6.0, Dec 22, 2026)
+
+Full account: [runs/2026-12-22-autopilot-translation-reading.md](runs/2026-12-22-autopilot-translation-reading.md). Same teacher pass and student as finding 11.
+
+- **Budgets as shares.** With no memory flags L1 follows the card and took all 8.4M rows after two steps; held to `--vram 30% --ram 0.52G` it took 49% of the rows, served 98.5% of lookups from VRAM and peaked at 2.27 GiB. Both train bit for bit like the table in VRAM (KL 1.8536), at 12,483 and 12,110 tokens/s against 12,678.
+- **Tables across teachers.** A Qwen3.5-2B harvest, translated by an affine map fitted on the rows both tables filled (held-out R² 0.75), is read by the 0.8B student with no retraining at KL 2.19 against 2.69 with no table and 1.85 with its own: 60% of the table's gain. Untranslated it gives 8.50.
+- **Reading at inference time.** One read of 4,096 held-out tokens, weights frozen, takes their NLL from 4.28 to 3.47 and three reads to 2.76, while unread held-out text goes from 4.25 to 4.21.
+- A side-stream race in the prefetch pipeline aborted 3 of 4 test runs while another process loaded the card; fixed.
+
 ## Open questions
 
 - The table lowers held-out KL from 2.69 to 1.85 on real text. Is that the teacher's knowledge or its n-gram statistics?
 - Does a table streamed from a cold disk, or one larger than RAM, keep its throughput? Streaming from RAM and a page-cached file costs 1% on a GPU.
 - How do quality and speed scale with core size (10M to 1B), corpus size and thinking steps?
-- Does merging tables from different corpora or students add knowledge without retraining the core?
+- A bigger teacher's translated table is readable without retraining. Does it carry knowledge the student's own lacks, measured against something other than the student's teacher?
+- Reading a text lowers its NLL. Does it let the student answer questions about it?
 - A vault beside the table added nothing in 2,000 steps of distillation. Does it over longer runs, or on text whose earlier context recurs? And should its floor in the shared budget follow what it holds rather than a share of each tier?

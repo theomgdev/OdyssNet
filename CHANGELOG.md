@@ -4,6 +4,29 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.6.0] — 2026-12-22
+
+Memory that places itself, tables that cross teachers, and a student that learns from what it reads after training (`research/runs/2026-12-22-autopilot-translation-reading.md`).
+
+### Added
+- **Budgets as bytes or shares.** `plan_memory(vram=, ram=)` and `KnowledgeTable(l1_bytes=, l2_bytes=)` take bytes (`'2G'`, `2 << 30`) or a share (`'max'`, `'30%'`); `parse_bytes`, `share_of` and `budget_bytes` are exported. The defaults are `vram='max'`, `ram='50%'`.
+- **An L1 that follows the card.** Given a share, a CUDA table measures the peak its process reserves without the table's own L1 after the first steps and then every 100 (`after_step`, called by the wrapper and `knowledge_step`), and grows or shrinks L1 into the rest, keeping the larger of 256 MiB and 4% of the card free. With no flags, the December 19 run's 8.4M rows moved into VRAM after two steps and trained bit for bit like the hand-placed table.
+- **`StateTranslator`**: an affine map between two spaces. `between(src_table, dst_table)` fits on the rows both tables filled (one hasher gives them the same addresses), weighted by the smaller count, and scores a held-out tenth into `.score`; `fit(src, dst)` takes any paired states; `save`/`load`. A Qwen3.5-2B harvest translated into the 0.8B student's table is read with no retraining at held-out KL 2.19, against 2.69 with no table and 8.50 untranslated.
+- `KnowledgeTable.merge(other, translator=)` folds a table of another width or basis in.
+- `StateVault.states()` yields every distinct state once; `StateVault.absorb(other, translator=)` commits another vault's states through the novelty gate and returns `(written, merged)`.
+- **`Distiller.read(tokens, learn=True)`** learns a text into the table at inference time: each chunk is scored, then the rows it addressed step on its next-token NLL with the weights frozen, and a wrapping vault commits. One read of 4,096 held-out tokens takes their NLL from 4.28 to 3.47. `experiment_distill.py --mode read --text FILE` reads a file into a run's table and saves it; `--passes` repeats.
+- `KnowledgeTable.stats()` reports `placements`.
+
+### Changed
+- `plan_memory`'s `vram_fraction` and `ram_fraction`, and `experiment_distill.py`'s `--reserve-vram` and `--ram-fraction`, are replaced by `vram=`/`ram=` and `--vram`/`--ram`.
+- Host tiers are pinned at their own size (`cudaHostRegister` on a numpy buffer) instead of through torch's pinned allocator, which rounds each block up to a power of two and keeps freed ones: a 0.52 GiB L2 held 1.43 GiB of private memory and now holds 0.94 GiB.
+- A table re-placed while a batch is in flight gathers that batch again in `resolve`, and `step` refuses a batch from an older placement; `Distiller.rebalance` no longer restarts its loader. Write-back after a placement writes only the rows that changed.
+
+### Fixed
+- **Prefetched rows could be overwritten while the compute stream read them.** Their tensors were allocated on the side stream that copied them, and nothing recorded the compute stream, so the next prefetch could reuse the memory under queued kernels. With another process on the card, 3 of 4 full test runs aborted with a device-side index assert; with `record_stream` on the consumer, 7 of 7 passed. A vault promotion split into runs also joined its parts before the last upload landed.
+- A step served entirely from L1 left an empty record that crashed the next prefetched batch's patch.
+- A plan whose L1 follows the card no longer subtracts L1 from the RAM tier, which left L2 empty and cost a quarter of the throughput.
+
 ## [4.5.1] — 2026-12-19
 
 The 4.5.0 memory arms on the GPU against the December 19 distillation (`research/runs/2026-12-19-memory-arms.md`).
