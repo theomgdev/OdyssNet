@@ -163,6 +163,12 @@ the whole loop on CPU).
 - `table.merge(other)` folds another table with the same hasher in, row by row,
   weighted by each row's count. Two runs over different corpora, or a harvest
   and a trained table, combine into one.
+- A table harvested from another teacher lives in another basis.
+  `StateTranslator.between(src, dst)` fits an affine map on the rows both
+  tables filled — one hasher gives them the same addresses, so the pairs come
+  free — scores it on a held-out tenth (`.score`: R², cosine), and
+  `dst.merge(src, translator=tr)` folds the translated rows in. `fit(src, dst)`
+  takes any paired states, `save`/`load` keep the map.
 
 ## Measured
 
@@ -226,6 +232,23 @@ took 49% of the rows into L1, served 98.5% of lookups from there, and stayed
 at 2.27 GiB. Those two ran with 3 GB of the card held by other applications. The L3 file was served from the OS page cache on a
 machine with 40 GB of free RAM, so a cold disk is not measured.
 
+A table from a bigger teacher, read by the same student with no retraining:
+Qwen3.5-2B harvested over the same 4M tokens on the run's hasher, translated
+into the student's table by `StateTranslator.between` (R² 0.75, cosine 0.87 on
+held-out rows), and evaluated on the run's held-out KL to the 0.8B teacher.
+
+| table the student reads | held-out KL / NLL / top-1 |
+|---|---|
+| its own, trained | 1.854 / 3.968 / 0.488 |
+| the 0.8B harvest, untrained | 1.870 / 3.993 / 0.477 |
+| none | 2.687 / — / 0.412 |
+| the 2B harvest, untranslated | 8.504 / 10.346 / 0.031 |
+| the 2B harvest, translated | 2.189 / 4.215 / 0.423 |
+| its own merged with the translated 2B | 1.886 / 3.966 / 0.478 |
+
+Translated, the bigger teacher's rows recover 60% of what the student's own
+table gives over no table; untranslated they are worse than nothing.
+
 ## Not claimed
 
 - The probe's facts are exactly addressable by a two-token context. Real text
@@ -235,5 +258,9 @@ machine with 40 GB of free RAM, so a cold disk is not measured.
 - A vault beside the table did not change held-out KL on a 2,000-step run
   (two runs: 1.844 and 1.855 against 1.854). Longer runs and tasks that recall
   earlier context are not measured.
+- The translated 2B table is scored against the 0.8B teacher the student was
+  distilled from, which favours the 0.8B rows. Whether the 2B rows carry
+  knowledge the 0.8B ones lack is not separated: merged with the student's own
+  table, NLL on the corpus moves from 3.968 to 3.966.
 - Hash collisions share a row; more rows or more heads dilute them, and no
   collision handling beyond that exists.

@@ -571,7 +571,10 @@ zero-initialized gate instead. Both leave `W` bit-identical at construction, so
 
 A commit is not an append: novelty below `write_threshold` merges into the
 resonant entry by EMA rather than storing a near-duplicate, which is what keeps
-L3 bounded. `compact()` prunes what nothing ever recalled.
+L3 bounded. `compact()` prunes what nothing ever recalled. `vault.absorb(other)`
+commits every state another vault holds through that same gate, so two runs'
+memories become one; with `translator=` the other vault may belong to another
+core.
 
 By default a state is filed under its own key, so a recall answers "where have I
 been like this". `StatefulOdyssWrapper(model, vault, commit_key='start')` files a
@@ -633,11 +636,12 @@ d.train(seconds=2 * 3600, eval_every=1000, checkpoint='run/')
 | piece | what it does |
 |---|---|
 | `ContextHasher` | `(B, T)` tokens -> `(B, T, M)` addresses; chunked calls with a prefix match one whole call |
-| `KnowledgeTable` | rows over L1 VRAM / L2 pinned RAM / L3 memmap; `prefetch`, `assemble`, row-wise Adagrad `step`, `accumulate`, `place`, `save`/`open`, `export` (fp16, frozen), `merge` (count-weighted) |
+| `KnowledgeTable` | rows over L1 VRAM / L2 pinned RAM / L3 memmap; `prefetch`, `assemble`, row-wise Adagrad `step`, `accumulate`, `place`, `save`/`open`, `export` (fp16, frozen), `merge` (count-weighted; `translator=` across teachers) |
 | `KnowledgeOdyssWrapper` | core + table + reader; `train_batch` steps the rows a batch read (custom loops call `knowledge_step(grad_scale)`), `queue()` for a prefetched batch |
 | `plan_memory` | splits a table, and with `vault_dim` a StateVault beside it, across this machine's free VRAM, RAM and disk from one budget; `vram=`/`ram=` take bytes (`'2G'`) or a share (`'max'`, `'30%'`), and a share of the card makes L1 follow the device (`KnowledgeTable.after_step`); `plan.table_kwargs()`, `plan.vault_budget()` |
 | `rebalance(table, vault)` | re-splits the L1 and L2 bytes both hold by reads per byte (lookup counts against recall hits); `vault_floor`, `vault_weight`, `apply=False` for a dry run |
 | `knowledge_of(model)` | the `KnowledgeOdyssWrapper` inside any wrapper, e.g. `StatefulOdyssWrapper(KnowledgeOdyssWrapper(core, ...), vault)` |
+| `StateTranslator` | affine map between two spaces: `between(src_table, dst_table)` fits on the rows both filled and scores a held-out tenth (`.score`); `fit(src, dst)` for any paired states; feeds `table.merge` and `vault.absorb` |
 | `HFTeacher`, `FunctionTeacher` | `(tokens, k) -> (top-k ids, top-k log p, hidden)` |
 | `run_teacher` | the teacher pass: `TeacherCache` + harvest through `KnowledgeProjector` |
 | `VocabMap` | teacher ids -> a student vocabulary of the most frequent ids + one unknown |

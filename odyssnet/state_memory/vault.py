@@ -572,6 +572,59 @@ class StateVault(nn.Module):
         self.index.mark_dirty()
         return moved
 
+    def states(self, chunk=1 << 16):
+        """
+        Every distinct state the vault holds, once, as `(values, tags)`
+        chunks on the host. A resident copy is newer than its disk record
+        (merges land in the warm tiers first), so it is the one given.
+        """
+        store, seen = self.store, []
+        for slab in (store.l1, store.l2):
+            live = slab.live()
+            if live.numel():
+                seen.append(slab.uid[live].cpu().numpy())
+                yield slab.values[live].float().cpu(), slab.tag[live].cpu()
+        if store.l3 is None:
+            return
+        seen = np.concatenate(seen) if seen else np.zeros(0, dtype=np.int64)
+        for shard in store.l3.shards:
+            if not shard.count:
+                continue
+            meta = shard.meta()
+            slots = np.flatnonzero(~np.isin(meta['uid'].astype(np.int64), seen))
+            for s in range(0, len(slots), chunk):
+                part = slots[s:s + chunk]
+                yield (torch.as_tensor(shard.read(part, verify=store.l3.verify_reads)).float(),
+                       torch.from_numpy(meta['tag'][part].astype(np.int32)))
+
+    def absorb(self, other, translator=None, chunk=4096):
+        """
+        Commit every state `other` holds into this vault, through the same
+        novelty gate as any commit, so states both already hold merge instead
+        of duplicating. Two runs' memories become one this way.
+
+        `other` may belong to another core: `translator` (a
+        `StateTranslator` fitted on the two cores' states for the same
+        inputs) carries each state into this core's space first. States are
+        re-filed under their own keys and start with no hits, since a key
+        is a projection of the state it was filed under and cannot be carried
+        across. Returns `(written, merged)`.
+        """
+        written = merged = 0
+        device = self.store.device
+        for values, tags in other.states():
+            if translator is not None:
+                values = translator(values)
+            if values.shape[1] != self.dim:
+                raise ValueError(f"states are {values.shape[1]} wide, this vault holds "
+                                 f"{self.dim}; give a translator")
+            for t in torch.unique(tags).tolist():
+                rows = values[tags == t]
+                for s in range(0, len(rows), chunk):
+                    w, m = self.commit(rows[s:s + chunk].to(device), tag=int(t))
+                    written, merged = written + w, merged + m
+        return written, merged
+
     def compact(self, min_hits=1, keep_recent=None):
         """
         Prune L3 of entries nothing ever recalled.

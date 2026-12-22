@@ -49,6 +49,7 @@ from .index import ExactCosineIndex, IndexBackend, StateIndex, StateRouter
 from .shard import ColdStore, ShardedStateStore, StateShard
 from .telemetry import OverlapTimer, VaultTelemetry
 from .tiers import TierBudget, TieredStateStore, TransferHandle
+from .translate import StateTranslator
 from .vault import StatefulOdyssWrapper, StateVault
 
 __all__ = [
@@ -88,4 +89,5 @@ __all__ = [
     'share_of',
     'budget_bytes',
     'knowledge_of',
+    'StateTranslator',
 ]

@@ -537,15 +537,22 @@ class KnowledgeTable:
         out.save(getattr(self, 'manifest', {}).get('extra'))
         return out
 
-    def merge(self, other, chunk=1 << 16):
+    def merge(self, other, chunk=1 << 16, translator=None):
         """
         Fold `other` into this table, row by row, weighted by each side's
         counts: two tables harvested or trained on different text become one
-        that knows both. Both must share rows, width and — for the result to
-        mean anything — hasher and projection.
+        that knows both. Both must share rows and — for the result to mean
+        anything — hasher and projection.
+
+        A table harvested from another teacher has another projection;
+        `translator` (`StateTranslator.between(other, self)`) carries its
+        rows into this one's first. Merged into an empty table, that is a
+        translated copy. Rows `other` never filled stay out either way.
         """
-        if (other.rows, other.dim) != (self.rows, self.dim):
-            raise ValueError("tables differ in rows or dim")
+        if other.rows != self.rows:
+            raise ValueError("tables differ in rows")
+        if translator is None and other.dim != self.dim:
+            raise ValueError("tables differ in dim; give a translator")
         self.flush()
         other.flush()
         # L3 now holds every row; drop the resident copies so `place` below
@@ -555,7 +562,9 @@ class KnowledgeTable:
             ca = self.counts[s:s + chunk].unsqueeze(1)
             cb = other.counts[s:s + chunk].unsqueeze(1)
             va = self._l3[s:s + chunk, :self.dim].float()
-            vb = other._l3[s:s + chunk, :self.dim].float()
+            vb = other._l3[s:s + chunk, :other.dim].float()
+            if translator is not None:
+                vb = torch.where(cb > 0, translator(vb), torch.zeros(()))
             tot = ca + cb
             merged = torch.where(tot > 0, (ca * va + cb * vb) / tot.clamp_min(1e-12), va)
             self._l3[s:s + chunk, :self.dim] = merged.to(self.dtype)
