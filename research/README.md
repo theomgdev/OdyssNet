@@ -6,11 +6,13 @@ This folder is the research record of OdyssNet: what the project is trying to bu
 
 | file | what it holds |
 | :--- | :--- |
+| [MANIFESTO.md](MANIFESTO.md) | why OdyssNet exists: vision, mission, philosophy, approach and the dream |
 | [README.md](README.md) | vision, mission and principles (this page) |
 | [FINDINGS.md](FINDINGS.md) | every finding to date, by theme, with its version and date |
 | [runs/2026-12-19-qwen3.5-distillation.md](runs/2026-12-19-qwen3.5-distillation.md) | the first GPU run with a real LLM teacher |
 | [runs/2026-12-19-memory-arms.md](runs/2026-12-19-memory-arms.md) | the same run with no table, a table + vault, and a table over VRAM, RAM and disk |
 | [runs/2026-12-19-samples.md](runs/2026-12-19-samples.md) | what that run's student writes, every stage side by side |
+| [runs/2026-12-22-autopilot-translation-reading.md](runs/2026-12-22-autopilot-translation-reading.md) | memory that places itself, a 2B table read through a translator, reading at inference time |
 
 ## Vision
 
