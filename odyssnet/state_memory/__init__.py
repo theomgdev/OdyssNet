@@ -55,7 +55,8 @@ from .shard import ColdStore, ShardedStateStore, StateShard
 from .telemetry import OverlapTimer, VaultTelemetry
 from .tiers import TierBudget, TieredStateStore, TransferHandle
 from .translate import StateTranslator
-from .vault import StatefulOdyssWrapper, StateVault
+from .vault import StatefulOdyssWrapper, StateVault, stateful_of
+from .reading import read_tokens
 
 __all__ = [
     'StateVault',
@@ -94,6 +95,8 @@ __all__ = [
     'share_of',
     'budget_bytes',
     'knowledge_of',
+    'stateful_of',
+    'read_tokens',
     'StateTranslator',
     'MemoryPack',
 ]

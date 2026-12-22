@@ -585,7 +585,11 @@ By default a state is filed under its own key, so a recall answers "where have I
 been like this". `StatefulOdyssWrapper(model, vault, commit_key='start')` files a
 call's end state under the state it started from instead, so a recall answers
 "what came next from here"; `vault.commit(states, key_states=...)` is the same
-choice for a caller-driven loop.
+choice for a caller-driven loop. `commit_key='next'` files a state one chunk
+earlier still, which is what a one-token `stride` needs for next-token use.
+`read_tokens(model, tokens)` reads a text into whatever memory wraps a core,
+weights frozen, and `stateful_of(model)` finds the vault wrapper in either
+stacking order.
 
 `StatefulOdyssWrapper` also wraps a `KnowledgeOdyssWrapper`, so one core reads a
 knowledge table per token and recalls vault states per call; the trainer steps
@@ -656,16 +660,19 @@ d.train(seconds=2 * 3600, eval_every=1000, checkpoint='run/')
 
 Measured on CPU with `examples/advanced/convergence_knowledge_transfer.py`: a
 student trained on facts about half of 400 subjects recalls **79.5%** of the
-facts about the other half when its table was harvested from a teacher that
-read them, against 0.1-0.3% for the same core without a table, with a table
-trained from zero, or 5x wider (chance 0.5%). `examples/advanced/experiment_distill.py`
+facts about the other half when its table was harvested from a teacher that read
+them, against 0.1-0.3% for the same core without a table, with a table trained
+from zero, or 5x wider (chance 0.5%). `examples/advanced/experiment_distill.py`
 is the end-to-end script (`--mode smoke` runs the whole loop on CPU with a tiny
 Qwen3.5-architecture teacher). On an RTX 3060 Ti (8 GB) with Qwen3.5-0.8B as
 teacher, 4M wikisent2 tokens and an 8M-row table held in VRAM, an 18M-parameter
-student reaches held-out KL 1.85, perplexity 52.9 and top-1 agreement 0.49
-after 2,000 steps at 12-15k tokens/s. Qwen3.5 needs a recent `transformers`
-(5.27.1 works, 5.0.0.dev0 does not). `docs/KNOWLEDGE.md` covers the tiers, the
-pipeline's exactness guarantee, the full GPU run and what is not yet measured.
+student reaches held-out KL 2.62, perplexity 112 and top-1 agreement 0.42 after
+2,000 steps at 12-15k tokens/s, with the table's rows trained from zero (2.74
+without a table). A harvest is a memory of the text the teacher read: with the
+held-out text harvested too, the same student reaches 1.86 there. Qwen3.5 needs a
+recent `transformers` (5.27.1 works, 5.0.0.dev0 does not). `docs/KNOWLEDGE.md`
+covers the tiers, the pipeline's exactness guarantee, the full GPU run and what
+is not yet measured.
 `experiment_distill.py` runs memory arms on one teacher pass: `--table off`,
 `--vault on` (a StateVault sharing the table's budget, `--rebalance-every N`),
 each in its own `--out` with its own copy of the table (`--table-from`), and

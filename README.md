@@ -33,7 +33,7 @@ OdyssNet achieves its efficiency through **Space-Time Trade-off**. Instead of ad
 - Achieves **89.89% MNIST accuracy** with **634 parameters**, and **96.05%** on 7x7 MNIST with 4,669.
 - It runs as a *hive*. Eight bodies run the same core with no contact between them (separate states, separate caches, separate forward passes) and share one pooled Hebbian trace. Each is shown one edge of a ring drawn fresh per episode; every body then recalls edges it never observed and composes chains up to four edges long, **1.000 against 0.125 chance**, with no gradient step at run time. Run apart, the same weights on the same inputs fall to chance.
 - Demonstrates memory, rhythm, attractor stability, and transferable skills across tasks.
-- On an 8 GB GPU an 18M-parameter core with a knowledge table distils Qwen3.5-0.8B to a held-out KL of 1.85 and goes through SFT, DPO and GRPO.
+- On an 8 GB GPU an 18M-parameter core distils Qwen3.5-0.8B to a held-out KL of 2.62 with a knowledge table (2.74 without) and goes through SFT, DPO and GRPO. On text the teacher read, a table harvested from its states takes that KL to 1.86.
 - Start with [examples](examples) for proofs, then use the library API in [odyssnet](odyssnet) for your own workloads.
 
 ---
@@ -47,9 +47,9 @@ OdyssNet achieves its efficiency through **Space-Time Trade-off**. Instead of ad
 *   **Sparse Core:** Optional connectivity (`density=0.25`): each neuron reaches a share of the others, so the same synapses can buy more neurons. Where a task is short of neurons that is the better buy: on 14×14 MNIST the synapses of 206 dense neurons, spread over 824 at 6.25%, gain 2.0pp at every one of 4 seeds.
 *   **Heterogeneous Synaptic Plasticity:** Optional online Hebbian learning (`hebb_type='temporal'|'spatial'|'both'`, `hebb_res='neuron'|'global'`): the network accumulates correlations *per example* and learns *how fast to learn* via fully differentiable logit parameters (`t_hebb_factor`, `s_hebb_decay`, etc.). The plastic contribution is scaled by a zero-initialized gain, so switching it on changes nothing until training decides otherwise, which makes `hebb_type` an exact control. The trace is kept as the writes it is made of rather than as a matrix, so it costs `steps x batch x N` and never assembles one. Ablate it: measured, it helps on sequential tasks and hurts where attention already covers the same ground.
 *   **Collective Memory Across Bodies:** The persistent Hebbian buffer holds the batch mean of the live traces and is handed back to every row on the next call, so a batch can be run as a *colony*: independent bodies with private inputs and outputs, one shared memory living on the core. What one body learns at run time (no gradient, no weight update) every other body can read, including a body built after the fact. Measured in `convergence_hive_mind.py`.
-*   **Knowledge Tables and Distillation:** The core reasons; a table knows. Each token reads rows addressed by a hash of its last few tokens, so a chunk's rows are known before it runs and stream in from RAM or disk while the previous chunk computes, which lets the table outgrow VRAM. `odyssnet.distill` runs a teacher LLM (e.g. Qwen3.5-0.8B) once, folds its hidden states into those rows and trains the student to read them. See `docs/KNOWLEDGE.md`.
+*   **Knowledge Tables and Distillation:** The core reasons; a table knows. Each token reads rows addressed by a hash of its last few tokens, so a chunk's rows are known before it runs and stream in from RAM or disk while the previous chunk computes, which lets the table outgrow VRAM. `odyssnet.distill` runs a teacher LLM (e.g. Qwen3.5-0.8B) once and trains the student from its predictions; folding the teacher's hidden states into those rows keeps a memory of what it read. See `docs/KNOWLEDGE.md`.
 *   **One Memory Budget:** A knowledge table and a StateVault can run on one core together. `plan_memory` splits free VRAM, RAM and disk between them from one budget (the vault first, since its states cannot be prefetched), and `rebalance` moves bytes to whichever reads more per byte as training goes. Budgets are bytes or a share of the device (`vram='max'`, `vram='30%'`, `ram='50%'`, `disk='100G'`): given a share of the card, the table measures what the run needs after its first step and fills the rest itself, and a full vault overwrites its least useful states on disk instead of growing. Zero-config by default; every share, floor and ceiling can be set by hand.
-*   **Memory That Crosses Teachers and Keeps What It Reads:** `StateTranslator.between` maps one teacher's table into another's basis from the rows both filled, so an 18M student distilled from Qwen3.5-0.8B reads a translated Qwen3.5-2B table with no retraining (held-out KL 2.19 against 2.69 with no table; 8.50 untranslated); `vault.absorb` does the same for StateVault memories. `Distiller.read` learns a text into the table at inference time with the weights frozen: one read of 4,096 held-out tokens takes their NLL from 4.28 to 3.47. `MemoryPack` carries a table and a vault's states to another machine with their hasher, basis and a checksum per file, and folds them into the memory there.
+*   **Memory That Crosses Teachers and Keeps What It Reads:** `StateTranslator.between` maps one teacher's table into another's basis from the rows both filled, so an 18M student distilled from Qwen3.5-0.8B reads a translated Qwen3.5-2B table with no retraining (KL 2.19 on text both teachers read, against 2.69 with no table; 8.50 untranslated); `vault.absorb` does the same for StateVault memories. `read_tokens` learns a text into a core's memory at inference time, with the weights frozen and no teacher: on a table that never read it, one read of 4,096 held-out tokens takes their NLL from 4.95 to 3.08, while unread text stays at 4.8. `MemoryPack` carries a table and a vault's states to another machine with their hasher, basis and a checksum per file, and folds them into the memory there.
 *   **Alignment (SFT, DPO, GRPO):** `odyssnet.align` tunes a pretrained or distilled core on instruction data, preference pairs or a reward, with the distillation teacher available as the judge. Knowledge tables stay frozen while aligning, so behaviour changes and the facts do not.
 *   **Skill Transfer via Transplantation:** Learned temporal skills can be transplanted across model sizes and re-used in new tasks.
 *   **Living Dynamics:** Demonstrates **Willpower** (Latch), **Rhythm** (Stopwatch), and **Resonance** (Sine Wave).
@@ -74,6 +74,7 @@ In these tests, the Input Layer is directly connected to the Output Layer (and i
 | **Skill Transfer**| Needs Re-Training | **Add -> Multiply Transplant** | **1.7x Lower Final Loss** | `convergence_skill_transfer.py` |
 | **Hive Mind**| Needs Re-Training to Share | **Pooled Plastic Trace** (Collective Memory) | **1.000 on Facts No Body Saw** (chance 0.125) | `convergence_hive_mind.py` |
 | **Knowledge Transfer** | Facts Must Live in Weights | **Harvested Teacher States** (knowledge table) | **79.5% on Facts It Never Trained On** (chance 0.5%) | `convergence_knowledge_transfer.py` |
+| **Reading Recall** | Needs Fine-Tuning to Learn a Text | **Memory Written at Inference** (weights frozen) | **0.59 on the Sentence Read, 0.17-0.33 in Other Words** (chance 0.10) | `convergence_reading_recall.py` |
 | **Alignment** | Needs a Separate Reward Model + PPO | **DPO / GRPO on the Same Core** | **93-94% Preferred Behaviour on Unseen Prompts** (base 47%) | `convergence_alignment.py` |
 | **Image Diffusion** | Needs a UNet + VAE | **573k-Param Denoiser** (trajectory memory) | **~86% Class Fidelity in 15 min** | `experiment_diffusion.py` |
 
@@ -646,14 +647,35 @@ We tested OdyssNet's vision under four conditions: full scale, continuous regene
     | :--- | :--- | :--- | :--- |
     | teach (4M tokens) | time, VRAM peak | | 19.1 min, 7.9 GB |
     | distill (2,000 steps) | KD loss | 9.77 | 2.63 (4.10 by step 60) |
-    | distill | held-out KL / perplexity / top-1 agreement | | **1.85 / 52.9 / 0.49** |
     | SFT (1,000 steps) | held-out answer NLL | 6.80 | 4.64 |
     | DPO (500 steps) | preference accuracy | 0.50 | 0.55 |
     | GRPO (60 steps) | teacher log-prob of the answers | -14.4 | -8.0 |
 
-    Distillation ran at 12-15k tokens/s with a 4.6 GB VRAM peak.
+    Distillation ran at 12-15k tokens/s with a 4.6 GB VRAM peak. Held-out KL / perplexity / top-1 agreement after 2,000 steps, on the 262,144-token tail, by the table the student reads:
+
+    | table | KL / ppl / top-1 |
+    | :--- | :--- |
+    | harvested from the whole corpus, tail included (the run above) | 1.86 / 58.0 / 0.48 |
+    | harvested from the training text only | 3.65 / 304.4 / 0.31 |
+    | **rows trained from zero** (`--mode teach`'s default) | **2.62 / 112.2 / 0.42** |
+    | none | 2.74 / 127.1 / 0.40 |
 *   **Script:** `examples/advanced/experiment_distill.py`
-*   **Insight:** The whole chain (teach, distill, SFT, DPO, GRPO) runs end to end on a consumer card, and an 18M-parameter student follows a 0.8B teacher's next-token distribution to a held-out KL of 1.85, picking the teacher's top token about half the time, from 4M tokens. At this size its text is fluent but carries little meaning. The table never left VRAM in this run, so streaming rows from RAM and disk on a GPU is still to be measured. GRPO's KL to the starting model grows fast at the default `--beta`; raise it for longer runs. The full account is in [research/](research/README.md).
+*   **Insight:** The whole chain (teach, distill, SFT, DPO, GRPO) runs end to end on a consumer card. A harvested table is a memory of what the teacher read: on the tail it had read, the student picks the teacher's top token about half the time. A harvest of the training text alone teaches the student to trust rows that new text finds written by other contexts, which is worse than no table; on text nobody read, rows trained from zero are the best table, a small n-gram model. At this size the student's text is fluent but carries little meaning. GRPO's KL to the starting model grows fast at the default `--beta`; raise it for longer runs. The full account is in [research/](research/README.md).
+
+### R. Reading Recall (Learning a Text at Inference Time)
+*   **Target:** Answer questions about a text read at inference time, with the weights frozen.
+*   **The Setup:** Every episode draws a new world of 64 people with a birthplace and an employer, so no fact can sit in the weights. The student reads one bio sentence per fact through `read_tokens`: the table rows the text addresses take one step on its next-token loss, and the vault commits the core's state after every token. The state is then wiped and each fact is asked three ways: the sentence read, cut before the value; another bio template; a question. The weights train over 600 worlds to answer from what was read; the test worlds hold 64 people never trained on.
+*   **Result (CPU, 128 neurons, 44,672 parameters, seeds 42 / 123, chance 0.10):**
+
+    | memory read into | the sentence read | another template | a question |
+    | :--- | :--- | :--- | :--- |
+    | nothing | 0.104 / 0.098 | 0.082 / 0.090 | 0.098 / 0.096 |
+    | **table** | **0.594 / 0.592** | **0.275 / 0.166** | **0.330 / 0.225** |
+    | vault | 0.096 / 0.109 | 0.082 / 0.082 | 0.096 / 0.113 |
+    | table and vault | 0.674 / 0.650 | 0.307 / 0.188 | 0.340 / 0.223 |
+
+*   **Script:** `examples/advanced/convergence_reading_recall.py`
+*   **Insight:** What a text leaves in the table can be reached in other words: a question shares one row with the bio, the one the person's name addresses, and that row carries the fact. The vault, found by state, stays at chance on its own, because a question's states do not resemble the bio's. The facts live in memory the text wrote; the weights only learned to read it.
 
 ---
 

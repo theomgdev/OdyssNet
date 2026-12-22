@@ -36,9 +36,16 @@ Granularity is therefore **per call**, not per step: one recall before a chunk o
 `T` steps and one commit after. This is a judgment call worth naming. A per-step
 hook would need a Python callback inside `_single_step`, and that loop is
 kernel-launch-bound at every size measured here — paying a callback per step to
-buy finer addressing is a trade with evidence on only one side. `stride` lets a
-caller split a call into sub-chunks, each recalling with the state it starts
-from, and measure the other side; the core stays untouched either way.
+buy finer addressing is a trade with evidence on only one side. `stride` splits
+a call into sub-chunks on one graph, each recalling with the state it starts
+from and committing the state it reaches, with token ids and `x_extra` cut
+alongside, so `stride=think_gap + 1` reads and writes at every token. There
+`'start'` recalls the state after the token the chunk is about to read;
+`'next'` files each state one chunk earlier, so a recall returns where the core
+went after the next token. With a stride the table wrapper goes outside,
+`KnowledgeOdyssWrapper(StatefulOdyssWrapper(core, vault, stride=1), table,
+hasher)`, so the table still gathers a call's rows at once. The core stays
+untouched either way.
 
 ## Read path: the vault is another attention segment
 

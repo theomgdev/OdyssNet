@@ -33,7 +33,7 @@ OdyssNet verimliliğini **Uzay-Zaman Takası** (Space-Time Trade-off) ile sağla
 - **634 parametre** ile **%89.89 MNIST doğruluğu**, 4,669 parametre ile 7x7 MNIST'te **%96.05** elde eder.
 - Bir *kovan* olarak koşar. Sekiz beden aynı çekirdeği koşuyor ve birbirine hiç değmiyor (ayrı durumlar, ayrı önbellekler, ayrı forward geçişleri), tek bir havuzlanmış Hebbian izi paylaşıyorlar. Her bedene her bölümde yeniden çizilen bir halkanın tek bir kenarı gösteriliyor; sonrasında her beden hiç görmediği kenarları hatırlıyor ve dört kenara kadar uzanan zincirleri birleştiriyor: **0.125 şansa karşı 1.000**, üstelik çalışma anında tek bir gradyan adımı olmadan. Ayrı ayrı koşulduklarında aynı ağırlıklar aynı girdilerle şansa düşüyor.
 - Bellek, ritim, çekici kararlılığı ve görevler arası beceri transferi sergiler.
-- 8 GB'lık bir GPU'da, bilgi tablolu 18M parametreli bir çekirdek Qwen3.5-0.8B'den dışarıda tutulan veride 1.85 KL'ye kadar damıtılıyor ve SFT, DPO, GRPO'dan geçiyor.
+- 8 GB'lık bir GPU'da 18M parametreli bir çekirdek, bilgi tablosuyla Qwen3.5-0.8B'den dışarıda tutulan veride 2.62 KL'ye kadar damıtılıyor (tablosuz 2.74) ve SFT, DPO, GRPO'dan geçiyor. Öğretmenin okuduğu metinde, onun durumlarından hasat edilen bir tablo bu KL'yi 1.86'ya indiriyor.
 - Kanıtlar için [örnekler](examples), kendi kullanımınız için [odyssnet kütüphanesi](odyssnet) başlangıç noktasıdır.
 
 ---
@@ -47,9 +47,9 @@ OdyssNet verimliliğini **Uzay-Zaman Takası** (Space-Time Trade-off) ile sağla
 *   **Seyrek Çekirdek:** İsteğe bağlı bağlantı (`density=0.25`): her nöron ötekilerin bir payına ulaşır, böylece aynı sinapslar daha çok nöron satın alabilir. Görev nöron sıkıntısı çekiyorsa bu daha iyi bir alım: 14×14 MNIST'te 206 yoğun nöronun sinapsları %6.25 yoğunlukla 824 nörona yayılınca 4 tohumun her birinde 2.0 puan kazandırıyor.
 *   **Heterojen Sinaptik Plastisitesi:** İsteğe bağlı çevrimiçi Hebbian öğrenmesi (`hebb_type='temporal'|'spatial'|'both'`, `hebb_res='neuron'|'global'`): ağ korelasyonları *örnek başına* biriktirir ve global veya nöron başına çözünürlükte tamamen türevlenebilir logit parametreleri (`t_hebb_factor`, `s_hebb_decay`, vb.) aracılığıyla *ne kadar hızlı öğreneceğini* öğrenir. Plastik katkı sıfırdan başlayan öğrenilebilir bir kazançla ölçeklenir; yani plastisiteyi açmak, eğitim aksine karar verene dek hiçbir şeyi değiştirmez; bu da `hebb_type`'ı tam bir kontrol hâline getirir. İz, bir matris olarak değil kendisini oluşturan yazımlar olarak tutulur; maliyeti `adım x batch x N`'dir ve matris hiç kurulmaz. Ablasyonunu yapın: ölçümlerde ardışık görevlerde kazandırıyor, attention'ın zaten kapladığı yerde kaybettiriyor.
 *   **Bedenler Arası Kolektif Bellek:** Kalıcı Hebbian tamponu, canlı izlerin batch ortalamasını tutar ve bir sonraki çağrıda her satıra geri verir; yani bir batch *koloni* olarak koşulabilir: özel girdi ve çıktıları olan bağımsız bedenler, çekirdeğin üzerinde duran tek bir ortak bellek. Bir bedenin çalışma anında öğrendiğini (gradyan yok, ağırlık güncellemesi yok) diğer bütün bedenler okuyabilir; sonradan inşa edilmiş bir beden dahil. `convergence_hive_mind.py` içinde ölçülüyor.
-*   **Bilgi Tabloları ve Damıtma:** Çekirdek akıl yürütür, tablo bilir. Her token, son birkaç tokenının hash'iyle adreslenen satırları okur; bir parçanın satırları o parça koşmadan bilindiği için önceki parça hesaplanırken RAM'den ya da diskten akar ve tablo VRAM'i aşabilir. `odyssnet.distill`, bir öğretmen LLM'i (ör. Qwen3.5-0.8B) bir kez koşturur, gizli durumlarını bu satırlara katlar ve öğrenciyi onları okumaya eğitir. Bkz. `docs/KNOWLEDGE.md`.
+*   **Bilgi Tabloları ve Damıtma:** Çekirdek akıl yürütür, tablo bilir. Her token, son birkaç tokenının hash'iyle adreslenen satırları okur; bir parçanın satırları o parça koşmadan bilindiği için önceki parça hesaplanırken RAM'den ya da diskten akar ve tablo VRAM'i aşabilir. `odyssnet.distill`, bir öğretmen LLM'i (ör. Qwen3.5-0.8B) bir kez koşturur ve öğrenciyi onun tahminlerinden eğitir; öğretmenin gizli durumlarını bu satırlara katlamak, okuduğunun belleğini tutar. Bkz. `docs/KNOWLEDGE.md`.
 *   **Tek Bellek Bütçesi:** Bir bilgi tablosu ve bir StateVault aynı çekirdekte birlikte çalışabilir. `plan_memory` boş VRAM, RAM ve diski tek bir bütçeden ikisine paylaştırır (durumları önden getirilemediği için önce kasaya), `rebalance` de eğitim ilerledikçe baytları bayt başına daha çok okunan tarafa kaydırır. Bütçeler bayt ya da cihazın bir payı olarak verilir (`vram='max'`, `vram='30%'`, `ram='50%'`, `disk='100G'`): kartın bir payı verildiğinde tablo ilk adımdan sonra çalışmanın neye ihtiyaç duyduğunu ölçer ve kalanı kendisi doldurur; dolan bir kasa da büyümek yerine diskteki en az işe yarayan durumlarının üzerine yazar. Varsayılan olarak ayar gerektirmez; her pay, taban ve tavan elle ayarlanabilir.
-*   **Öğretmenler Arası Geçen ve Okuduğunu Saklayan Bellek:** `StateTranslator.between`, bir öğretmenin tablosunu iki tablonun da doldurduğu satırlardan başka bir öğretmenin tabanına çevirir; böylece Qwen3.5-0.8B'den damıtılmış 18M'lik bir öğrenci, çevrilmiş bir Qwen3.5-2B tablosunu yeniden eğitilmeden okur (held-out KL 2.19; tablosuz 2.69, çevrilmeden 8.50). `vault.absorb` aynısını StateVault bellekleri için yapar. `Distiller.read`, ağırlıklar donukken bir metni çıkarım sırasında tabloya öğrenir: 4.096 held-out tokenın tek okuması NLL'lerini 4.28'den 3.47'ye indirir. `MemoryPack` bir tabloyu ve bir kasanın durumlarını hasher'ı, tabanı ve dosya başına bir sağlama toplamıyla başka bir makineye taşır ve oradaki belleğe katlar.
+*   **Öğretmenler Arası Geçen ve Okuduğunu Saklayan Bellek:** `StateTranslator.between`, bir öğretmenin tablosunu iki tablonun da doldurduğu satırlardan başka bir öğretmenin tabanına çevirir; böylece Qwen3.5-0.8B'den damıtılmış 18M'lik bir öğrenci, çevrilmiş bir Qwen3.5-2B tablosunu yeniden eğitilmeden okur (iki öğretmenin de okuduğu metinde KL 2.19; tablosuz 2.69, çevrilmeden 8.50). `vault.absorb` aynısını StateVault bellekleri için yapar. `read_tokens`, ağırlıklar donukken ve öğretmensiz, bir metni çıkarım sırasında çekirdeğin belleğine öğrenir: onu hiç okumamış bir tabloda 4.096 held-out tokenın tek okuması NLL'lerini 4.95'ten 3.08'e indirir, okunmayan metin 4.8'de kalır. `MemoryPack` bir tabloyu ve bir kasanın durumlarını hasher'ı, tabanı ve dosya başına bir sağlama toplamıyla başka bir makineye taşır ve oradaki belleğe katlar.
 *   **Hizalama (SFT, DPO, GRPO):** `odyssnet.align`, önceden eğitilmiş ya da damıtılmış bir çekirdeği talimat verisiyle, tercih çiftlerine veya bir ödüle göre ayarlar; damıtma öğretmeni hakem olarak kullanılabilir. Bilgi tabloları hizalama sırasında dondurulur, böylece davranış değişir, bilgiler değişmez.
 *   **Transplant ile Beceri Transferi:** Öğrenilmiş zamansal beceriler model boyutları arasında taşınabilir ve yeni görevlerde yeniden kullanılabilir.
 *   **Canlı Dinamikler:** **İrade** (Mandal), **Ritim** (Kronometre) ve **Rezonans** (Sinüs Dalgası) gösterir.
@@ -74,6 +74,7 @@ Bu testlerde Giriş Katmanı doğrudan Çıkış Katmanına (ve kendisine) bağl
 | **Beceri Transferi**| Baştan Eğitim Gerekir | **Toplama -> Çarpma Transplantı** | **1.7x Daha Düşük Son Kayıp** | `convergence_skill_transfer.py` |
 | **Kovan Zihni**| Paylaşmak İçin Baştan Eğitim Gerekir | **Havuzlanmış Plastik İz** (Kolektif Bellek) | **Hiçbir Bedenin Görmediği Bilgide 1.000** (şans 0.125) | `convergence_hive_mind.py` |
 | **Bilgi Aktarımı** | Bilgi Ağırlıklarda Yaşamalı | **Hasat Edilmiş Öğretmen Durumları** (bilgi tablosu) | **Hiç Eğitilmediği Bilgide %79.5** (şans %0.5) | `convergence_knowledge_transfer.py` |
+| **Okuyarak Hatırlama** | Bir Metni Öğrenmek İnce Ayar Gerektirir | **Çıkarımda Yazılan Bellek** (ağırlıklar donuk) | **Okunan Cümlede 0.59, Başka Sözcüklerle 0.17-0.33** (şans 0.10) | `convergence_reading_recall.py` |
 | **Hizalama** | Ayrı Ödül Modeli + PPO Gerekir | **Aynı Çekirdekte DPO / GRPO** | **Görülmemiş Promptlarda %93-94 Tercih Edilen Davranış** (temel %47) | `convergence_alignment.py` |
 | **Görüntü Difüzyonu** | UNet + VAE Gerekir | **573k-Param Gürültü Giderici** (yörünge belleği) | **15 dakikada ~%86 Sınıf Sadakati** | `experiment_diffusion.py` |
 
@@ -646,14 +647,35 @@ OdyssNet'in görme yeteneğini dört koşulda test ettik: tam ölçek, sürekli 
     | :--- | :--- | :--- | :--- |
     | öğretme (4M token) | süre, VRAM zirvesi | | 19.1 dk, 7.9 GB |
     | damıtma (2.000 adım) | KD kaybı | 9.77 | 2.63 (60. adımda 4.10) |
-    | damıtma | dışarıda tutulan KL / perplexity / top-1 uyum | | **1.85 / 52.9 / 0.49** |
     | SFT (1.000 adım) | dışarıda tutulan cevap NLL'i | 6.80 | 4.64 |
     | DPO (500 adım) | tercih doğruluğu | 0.50 | 0.55 |
     | GRPO (60 adım) | öğretmenin cevaplara verdiği log-olasılık | -14.4 | -8.0 |
 
-    Damıtma saniyede 12-15 bin tokenla ve 4.6 GB VRAM zirvesiyle koştu.
+    Damıtma saniyede 12-15 bin tokenla ve 4.6 GB VRAM zirvesiyle koştu. 2.000 adımdan sonra 262.144 tokenlık kuyrukta, öğrencinin okuduğu tabloya göre dışarıda tutulan KL / perplexity / top-1 uyum:
+
+    | tablo | KL / ppl / top-1 |
+    | :--- | :--- |
+    | kuyruk dahil bütün külliyattan hasat (yukarıdaki koşu) | 1.86 / 58.0 / 0.48 |
+    | yalnızca eğitim metninden hasat | 3.65 / 304.4 / 0.31 |
+    | **sıfırdan eğitilen satırlar** (`--mode teach`'in varsayılanı) | **2.62 / 112.2 / 0.42** |
+    | yok | 2.74 / 127.1 / 0.40 |
 *   **Script:** `examples/advanced/experiment_distill.py`
-*   **Çıkarım:** Zincirin tamamı (öğretme, damıtma, SFT, DPO, GRPO) bir tüketici kartında baştan sona çalışıyor ve 18M parametreli öğrenci, yalnızca 4M tokenla 0.8B'lik öğretmenin sonraki-token dağılımını dışarıda tutulan veride 1.85 KL'ye kadar takip ediyor; öğretmenin en olası tokenını yaklaşık yarı yarıya tutturuyor. Bu boyutta ürettiği metin akıcı ama anlamı zayıf. Bu koşuda tablo VRAM'den hiç çıkmadı, bu yüzden GPU'da satırların RAM'den ve diskten akması henüz ölçülmedi. GRPO'nun başlangıç modeline KL'si varsayılan `--beta` ile hızlı büyüyor; uzun koşularda artırın. Ayrıntılı anlatım [research/](research/README_TR.md) klasöründe.
+*   **Çıkarım:** Zincirin tamamı (öğretme, damıtma, SFT, DPO, GRPO) bir tüketici kartında baştan sona çalışıyor. Hasat edilmiş bir tablo, öğretmenin okuduğunun belleği: okuduğu kuyrukta öğrenci, öğretmenin en olası tokenını yaklaşık yarı yarıya tutturuyor. Yalnızca eğitim metninin hasadı ise öğrenciye, yeni metinde başka bağlamların yazdığı satırlara güvenmeyi öğretiyor ve tablosuzdan kötü; kimsenin okumadığı metinde en iyi tablo, sıfırdan eğitilen satırlar, yani küçük bir n-gram modeli. Bu boyutta öğrencinin ürettiği metin akıcı ama anlamı zayıf. GRPO'nun başlangıç modeline KL'si varsayılan `--beta` ile hızlı büyüyor; uzun koşularda artırın. Ayrıntılı anlatım [research/](research/README_TR.md) klasöründe.
+
+### R. Okuyarak Hatırlama (Çıkarım Sırasında Bir Metni Öğrenmek)
+*   **Hedef:** Ağırlıklar donukken, çıkarım sırasında okunan bir metin hakkındaki soruları cevaplamak.
+*   **Kurulum:** Her bölüm, doğum yeri ve işvereni olan 64 kişilik yeni bir dünya çizer; böylece hiçbir bilgi ağırlıklarda duramaz. Öğrenci her bilgi için bir biyografi cümlesini `read_tokens` ile okur: metnin adreslediği tablo satırları sonraki-token kaybıyla bir adım atar, kasa da her tokenden sonra çekirdeğin durumunu kaydeder. Sonra durum silinir ve her bilgi üç biçimde sorulur: okunan cümle, değerden önce kesilmiş; başka bir biyografi kalıbı; bir soru. Ağırlıklar okunandan cevap vermek için 600 dünya boyunca eğitilir; test dünyalarında hiç eğitilmediği 64 kişi vardır.
+*   **Sonuç (CPU, 128 nöron, 44.672 parametre, tohumlar 42 / 123, şans 0.10):**
+
+    | belleğe okunan | okunan cümle | başka bir kalıp | bir soru |
+    | :--- | :--- | :--- | :--- |
+    | hiçbir şey | 0.104 / 0.098 | 0.082 / 0.090 | 0.098 / 0.096 |
+    | **tablo** | **0.594 / 0.592** | **0.275 / 0.166** | **0.330 / 0.225** |
+    | kasa | 0.096 / 0.109 | 0.082 / 0.082 | 0.096 / 0.113 |
+    | tablo ve kasa | 0.674 / 0.650 | 0.307 / 0.188 | 0.340 / 0.223 |
+
+*   **Script:** `examples/advanced/convergence_reading_recall.py`
+*   **Çıkarım:** Bir metnin tabloya bıraktığına başka sözcüklerle de ulaşılabiliyor: bir soru biyografiyle tek bir satırı, kişinin adının adreslediği satırı paylaşıyor ve bilgiyi o satır taşıyor. Duruma göre bulunan kasa tek başına şansta kalıyor, çünkü bir sorunun durumları biyografininkilere benzemiyor. Bilgiler metnin yazdığı bellekte yaşıyor; ağırlıklar yalnızca onu okumayı öğrendi.
 
 ---
 

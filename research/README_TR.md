@@ -53,10 +53,12 @@ Uzun vadeli hipotez ana README'de: daha fazla adım düşünen bir model, kendis
 | GPU'da tabloların RAM ve diskten akması | ölçüldü: bit bit aynı, %1 yavaş, yarı VRAM; soğuk disk yalnızca CPU'da ölçüldü (4.8.0) |
 | Daha büyük çekirdekler, daha uzun derlemler, LLM ölçeğinde tablosuz karşılaştırma | sırada |
 | Bilgi tabloları ve StateVault için tek bellek planlayıcısı | 4.5.0 ile kuruldu, 4.5.1'de GPU'da ölçüldü: kasa 2.000 adımda bir şey katmadı |
-| Kendini yerleştiren bellek; öğretmenler arası tablolar; çıkarım sırasında okuma | 4.6.0'da tamam: bayraksız kart doluyor; çevrilmiş 2B tablosu tablo kazancının %60'ını veriyor; bir metnin tek okuması NLL'sini 0.8 düşürüyor |
+| Kendini yerleştiren bellek; öğretmenler arası tablolar; çıkarım sırasında okuma | 4.6.0'da tamam: bayraksız kart doluyor; çevrilmiş 2B tablosu, iki hasadın da okuduğu metinde tablo kazancının %60'ını veriyor; bir metnin tek okuması NLL'sini 0.8, onu okumamış bir tabloda 1.9 düşürüyor (4.10.0) |
 | Taşınabilir bellek paketleri (P2P'nin zemini, ağ yok) | 4.7.0'da tamam: 8.4M satırlık hasat 1.1 GB'lık bir pakete giriyor ve boş bir tabloya 0.9 sn'de katlanıyor |
 | Disk bütçesi ve RAM'den büyük bir tablo | 4.8.0'da tamam: soğuk diskten okunan 77.3 GiB'lık bir tablo CPU'da 8,192 aramayı 91 ms'de karşılıyor, önden getirme bunun %57'sini 20 ms'lik hesabın arkasına saklıyor |
 | Seyrek bir çekirdek | 4.9.0'da tamam: eşit sinaps bütçesinde, %6.25 yoğunlukta 4 kat nöron, nöron sıkıntısı çeken MNIST'te her tohumda 2.0 puan kazandırıyor |
+| Tablo ne biliyor | 4.10.0'da tamam: 19 Aralık kazancı, hasadın dışarıda tutulan metni okumasından geliyordu; okumadığı metinde eğitim metninin hasadı zarar veriyor (KL 2.74'e karşı 3.65), sıfırdan eğitilen satırlar yardım ediyor (2.62) |
+| Okuyarak hatırlama | 4.10.0'da tamam: ağırlıklar donukken çıkarımda okuyan küçük bir öğrenci, sentetik bir dünya hakkında okunan sözcüklerle 0.59, başkalarıyla 0.17-0.33 cevap veriyor (şans 0.10) |
 | P2P durum paylaşımı | daha sonra |
 
 Her satırın arkasındaki sayılar için [FINDINGS_TR.md](FINDINGS_TR.md) dosyasına bakın.
@@ -69,4 +71,4 @@ Bilgi tabloları ve StateVault aynı üç katmanı (VRAM, sabitlenmiş RAM, disk
 
 - **İki adresleme ayrı kalır.** Tablo satırı son birkaç tokenın hash'iyle bulunur, bu yüzden adımdan önce bilinir ve diskten önden getirilebilir; kasa durumu çekirdeğin o anki durumuna benzerlikle bulunur ve hiçbir token hash'inin bulamayacağı "buna benzer bir an"ı bulur. Biri ansiklopedi, öteki hafıza; ikisi de gerekli.
 - **Depolama ortak olur.** `plan_memory(..., vault_dim=...)` VRAM, sabitlenmiş RAM ve disk payını tek bir bütçeden ikisine dağıtır, `rebalance(table, vault)` de ikisinin tuttuğu baytları bayt başına okumaya göre yeniden böler; sıcak tablo satırları ile sıcak kasa durumları iki sabit bütçe yerine tek bir bütçe içinde yarışır.
-- **Ölçülür.** `experiment_distill.py` kolları tek bir öğretmen geçişi üzerinde koşturur: yalnızca tablo, `--table off`, `--rebalance-every` ile `--vault on` ve `--reserve-vram` / `--ram-fraction` ile RAM'e ve diske itilmiş bir tablo. GPU'da tablo dışarıda tutulan KL'yi 2.69'dan 1.85'e indiriyor, katmanlı tablo VRAM'deki tabloyla bit bit aynı eğitiliyor ve yanındaki kasa 2.000 adımda bir şey katmadı ([koşu](runs/2026-12-19-memory-arms_TR.md)).
+- **Ölçülür.** `experiment_distill.py` kolları tek bir öğretmen geçişi üzerinde koşturur: yalnızca tablo, `--table off`, `--rebalance-every` ile `--vault on` ve `--reserve-vram` / `--ram-fraction` ile RAM'e ve diske itilmiş bir tablo. GPU'da hasadı dışarıda tutulan metni okumuş bir tablo, o metnin KL'sini 2.69'dan 1.85'e indiriyor, katmanlı tablo VRAM'deki tabloyla bit bit aynı eğitiliyor ve yanındaki kasa 2.000 adımda bir şey katmadı ([koşu](runs/2026-12-19-memory-arms_TR.md)).

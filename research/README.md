@@ -53,10 +53,12 @@ The long-range hypothesis is in the main README: a model that thinks for more st
 | Tables streaming from RAM and disk on a GPU | measured: bit-identical, 1% slower, half the VRAM; cold disk measured on CPU only (4.8.0) |
 | Larger cores, longer corpora, a table-off comparison at LLM scale | next |
 | One memory planner for knowledge tables and StateVault | built in 4.5.0, measured on a GPU in 4.5.1: the vault added nothing in 2,000 steps |
-| Memory that places itself; tables across teachers; reading at inference time | done in 4.6.0: no flags fill the card; a translated 2B table gives 60% of the table's gain; one read of a text cuts its NLL by 0.8 |
+| Memory that places itself; tables across teachers; reading at inference time | done in 4.6.0: no flags fill the card; a translated 2B table gives 60% of the table's gain on text both harvests read; one read of a text cuts its NLL by 0.8, and by 1.9 on a table that had not read it (4.10.0) |
 | Portable memory packs (P2P groundwork, no networking) | done in 4.7.0: the 8.4M-row harvest packs to 1.1 GB and merges into an empty table in 0.9 s |
 | A disk budget, and a table larger than RAM | done in 4.8.0: a 77.3 GiB table read cold serves 8,192 lookups in 91 ms on CPU, and the prefetch hides 57% of it behind 20 ms of compute |
 | A sparse core | done in 4.9.0: at an equal synapse budget, 4 times the neurons at 6.25% density gain 2.0pp on neuron-limited MNIST at every seed |
+| What the table knows | done in 4.10.0: the Dec 19 gain was the harvest reading the held-out text; on text it has not read, a harvest of the training text hurts (KL 3.65 against 2.74) and rows trained from zero help (2.62) |
+| Reading recall | done in 4.10.0: reading at inference with the weights frozen, a small student answers about a synthetic world at 0.59 in the words read and 0.17-0.33 in others (chance 0.10) |
 | P2P state sharing | later |
 
 See [FINDINGS.md](FINDINGS.md) for the numbers behind each line.
@@ -69,4 +71,4 @@ Built in 4.5.0 and measured on a GPU in 4.5.1:
 
 - **Keep the two addressing schemes.** A table row is found by a hash of the last few tokens, so it is known before the step and can be prefetched from disk; a vault state is found by similarity to the core's current state, which finds "a moment like this one" that no token hash can. One is an encyclopedia, the other a memory, and both are needed.
 - **Share the storage.** `plan_memory(..., vault_dim=...)` hands out VRAM, pinned RAM and disk to both from one budget, and `rebalance(table, vault)` re-splits the bytes both hold by reads per byte, so hot table rows and hot vault states compete inside one budget instead of in two fixed ones.
-- **Measure it.** `experiment_distill.py` runs the arms on one teacher pass: table only, `--table off`, `--vault on` with `--rebalance-every`, and a table pushed into RAM and disk with `--reserve-vram` / `--ram-fraction`. On the GPU the table takes held-out KL from 2.69 to 1.85, a tiered table trains bit for bit like one in VRAM, and a vault beside it added nothing in 2,000 steps ([the run](runs/2026-12-19-memory-arms.md)).
+- **Measure it.** `experiment_distill.py` runs the arms on one teacher pass: table only, `--table off`, `--vault on` with `--rebalance-every`, and a table pushed into RAM and disk with `--reserve-vram` / `--ram-fraction`. On the GPU a table whose harvest had read the held-out text takes its KL from 2.69 to 1.85, a tiered table trains bit for bit like one in VRAM, and a vault beside it added nothing in 2,000 steps ([the run](runs/2026-12-19-memory-arms.md)).

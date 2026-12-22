@@ -90,6 +90,8 @@ Qwen/Qwen3.5-0.8B as teacher, an **18M-parameter** student, **4M tokens** of wik
 | DPO on ultrafeedback_binarized | preference accuracy 0.50 -> 0.55 |
 | GRPO, teacher as judge | teacher log-prob of answers -14.4 -> -8.0 |
 
+**Corrected on Dec 23** (finding 16): the harvest had read the held-out tail the KL is scored on. On text the table never read, the same student reaches 2.62 with rows trained from zero and 2.74 without a table.
+
 **What it shows:** the whole stateful-LLM pipeline runs end to end on an 8 GB consumer card, and a core 44 times smaller than its teacher follows the teacher's distribution closely from a small corpus. Its text is fluent but carries little meaning at this size.
 
 **What the samples show** ([runs/2026-12-19-samples.md](runs/2026-12-19-samples.md), fixed seeds, 13 prompts): distillation learns the corpus's register and SFT moves it to an assistant's, without facts; DPO's 500 steps barely change the text. GRPO with the teacher's log-probability as reward partly games the judge, with digit runs and repetitions the teacher finds predictable, so it needs a repetition penalty and a larger `--beta`. The student's vocabulary, built from English wikisent2, has no Turkish and not even `assistant`, the word the chat layout ends on.
@@ -110,15 +112,15 @@ Qwen/Qwen3.5-0.8B as teacher, an **18M-parameter** student, **4M tokens** of wik
 | table + vault, rebalance every 250 | 1.855 (1.844 on 4.5.0) | 53.3 | 0.486 | 11,893 | 3.07 GiB (4.24 on 4.5.0) |
 | table 25% VRAM, 26% RAM, 49% disk | 1.854 | 52.9 | 0.488 | 12,563 | **1.49 GiB** |
 
-**What it shows:** the table is most of the result (KL 2.69 without it, 1.85 with it). A table spread over VRAM, RAM and disk trains bit for bit like one in VRAM, at 1% lower throughput and half the peak VRAM; its disk file was served from the page cache, so a cold disk is not measured. A vault beside the table added nothing measurable in 2,000 steps and cost 6% of the throughput, and rebalance gave it about twelve times the bytes its 10,700 states use. The run found `resize` holding two copies of the table's L1, which put the vault arm's peak VRAM at 4.24 GiB; 4.5.1 fixes it.
+**What it shows:** on text its harvest had read, the table is most of the result (KL 2.69 without it, 1.85 with it; finding 16 separates the two). A table spread over VRAM, RAM and disk trains bit for bit like one in VRAM, at 1% lower throughput and half the peak VRAM; its disk file was served from the page cache, so a cold disk is not measured. A vault beside the table added nothing measurable in 2,000 steps and cost 6% of the throughput, and rebalance gave it about twelve times the bytes its 10,700 states use. The run found `resize` holding two copies of the table's L1, which put the vault arm's peak VRAM at 4.24 GiB; 4.5.1 fixes it.
 
 ## 13. Memory that places itself, tables across teachers, reading at inference time (4.6.0, Dec 22, 2026)
 
 Full account: [runs/2026-12-22-autopilot-translation-reading.md](runs/2026-12-22-autopilot-translation-reading.md). Same teacher pass and student as finding 11.
 
 - **Budgets as shares.** With no memory flags L1 follows the card and took all 8.4M rows after two steps; held to `--vram 30% --ram 0.52G` it took 49% of the rows, served 98.5% of lookups from VRAM and peaked at 2.27 GiB. Both train bit for bit like the table in VRAM (KL 1.8536), at 12,483 and 12,110 tokens/s against 12,678.
-- **Tables across teachers.** A Qwen3.5-2B harvest, translated by an affine map fitted on the rows both tables filled (held-out R² 0.75), is read by the 0.8B student with no retraining at KL 2.19 against 2.69 with no table and 1.85 with its own: 60% of the table's gain. Untranslated it gives 8.50.
-- **Reading at inference time.** One read of 4,096 held-out tokens, weights frozen, takes their NLL from 4.28 to 3.47 and three reads to 2.76, while unread held-out text goes from 4.25 to 4.21.
+- **Tables across teachers.** A Qwen3.5-2B harvest, translated by an affine map fitted on the rows both tables filled (held-out R² 0.75), is read by the 0.8B student with no retraining at KL 2.19 against 2.69 with no table and 1.85 with its own: 60% of the table's gain. Untranslated it gives 8.50. Both harvests had read the scored tail (finding 16), so this measures a memory carried across teachers.
+- **Reading at inference time.** One read of 4,096 held-out tokens, weights frozen, takes their NLL from 4.28 to 3.47 and three reads to 2.76, while unread held-out text goes from 4.25 to 4.21. The table had read that text already, when it was harvested; finding 16 measures reading on tables that had not.
 - A side-stream race in the prefetch pipeline aborted 3 of 4 test runs while another process loaded the card; fixed.
 
 ## 14. A disk budget, and a table larger than RAM (4.8.0, Dec 23, 2026)
@@ -136,12 +138,35 @@ Full account: [runs/2026-12-23-sparse-core.md](runs/2026-12-23-sparse-core.md). 
 - At an equal synapse budget a wider, sparser core wins where the task is short of neurons. On 14×14 MNIST with 20k images the ~42k synapses of 206 dense neurons reach 92.64%, spread over 412 neurons 94.24% and over 824 neurons 94.65%, better at all 4 seeds. On 28×28 with 3k images the same trade is neutral.
 - The step stays a dense matmul, so 4N neurons at 6.25% cost 16 times its FLOPs.
 
+## 16. What the table knows (4.10.0, Dec 23, 2026)
+
+Full account: [runs/2026-12-23-table-knowledge.md](runs/2026-12-23-table-knowledge.md). The Dec 19 teacher pass and student, one table per arm, scored on the whole held-out tail.
+
+- The harvest behind finding 11's KL of 1.86 had read the held-out tail. Without the tail's contribution it gives 3.65, worse than no table (2.74). A student trained where the teacher wrote every row it reads learns to trust rows, and 59% of the tail's contexts read rows that other contexts wrote: NLL 6.81 there, against 5.23 without a table.
+- On text it has not read, the table is a small n-gram model. Rows trained from zero give 2.62, the best arm; rows written at least 4 times give 2.65 and a harvest of other text 2.70.
+- On text it has read, the table is a memory: 1.86, with 73% of the NLL gain on contexts the training text never had.
+- Reading at inference time works on a table that never read the text: with rows trained from zero, one read of 4,096 held-out tokens takes their NLL from 4.95 to 3.08 and three reads to 2.01, while unread held-out text stays at 4.8. A table whose harvest had read the text learns it slower (finding 13: 4.28 to 3.47).
+- `--mode teach` keeps the evaluated tail out of the harvest and starts rows at zero; `--harvest true` keeps a memory of the corpus the teacher read.
+
+## 17. Reading recall (4.10.0, Dec 23, 2026)
+
+`read_tokens` reads a text into whatever memory wraps a core, with no teacher, and a strided vault reads and writes at every token. In [`convergence_reading_recall.py`](../examples/advanced/convergence_reading_recall.py), on the CPU, a 44,672-parameter student reads bios of 64 people its weights never met, with the weights frozen. Each fact is then asked three ways (chance 0.10, seeds 42 / 123):
+
+| memory read into | the sentence read | another template | a question |
+| :--- | ---: | ---: | ---: |
+| nothing | 0.104 / 0.098 | 0.082 / 0.090 | 0.098 / 0.096 |
+| table | 0.594 / 0.592 | 0.275 / 0.166 | 0.330 / 0.225 |
+| vault | 0.096 / 0.109 | 0.082 / 0.082 | 0.096 / 0.113 |
+| both | 0.674 / 0.650 | 0.307 / 0.188 | 0.340 / 0.223 |
+
+**What it shows:** a fact that a text left in the table can be reached in other words, through the row the person's name addresses; the weights only had to learn to read it. The vault, found by state, stays at chance on its own, since a question's states do not resemble the bio's.
+
 ## Open questions
 
-- The table lowers held-out KL from 2.69 to 1.85 on real text. Is that the teacher's knowledge or its n-gram statistics?
+- A harvest of the training text teaches the student to trust rows that new text finds written by other contexts. Does an out-of-fold harvest keep its memory without the harm, and from what corpus size does a harvest beat rows trained from zero on text it has not read?
 - On the CPU a table larger than RAM, read cold, costs 20 times the lookups of one in the page cache, and the prefetch hides more than half of it behind 20 ms of compute. What does it cost a GPU run, whose step is shorter, and do parallel disk reads cut it?
 - How do quality and speed scale with core size (10M to 1B), corpus size and thinking steps?
-- A bigger teacher's translated table is readable without retraining. Does it carry knowledge the student's own lacks, measured against something other than the student's teacher?
+- A bigger teacher's translated table is readable without retraining, on text both harvests read. Does it carry knowledge the student's own lacks, measured against something other than the student's teacher?
 - A wider, sparser core wins at an equal parameter budget where neurons are short. Does it hold on the record configurations, at scale, and with a mask that moves (pruning and regrowing) below 10% density?
-- Reading a text lowers its NLL. Does it let the student answer questions about it?
+- Reading lets a small student answer about a synthetic world in other words. Does it let a distilled student answer about real text?
 - A vault beside the table added nothing in 2,000 steps of distillation. Does it over longer runs, or on text whose earlier context recurs? And should its floor in the shared budget follow what it holds rather than a share of each tier?

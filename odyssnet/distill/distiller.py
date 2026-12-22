@@ -19,10 +19,11 @@ import time
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from ..state_memory.knowledge import knowledge_of
 from ..state_memory.planner import rebalance
+from ..state_memory.reading import read_tokens
+from ..state_memory.vault import stateful_of
 from ..training.trainer import OdyssNetTrainer
 from .cache import TeacherCache, VocabMap
 from .loss import SparseKDLoss, kd_metrics, pack_targets
@@ -122,7 +123,8 @@ class Distiller:
         # The table and the vault, found through any wrapping order.
         self.kw = knowledge_of(model)
         self.knowledge = self.kw is not None
-        self.vault = _vault_of(model)
+        holder = stateful_of(model)
+        self.vault = None if holder is None else holder.vault
         self.seq_len, self.batch_size = int(seq_len), int(batch_size)
         self.steps_per_chunk = self.seq_len * (int(think_gap) + 1)
         self.cold_start_every = int(cold_start_every)
@@ -315,56 +317,17 @@ class Distiller:
     def read(self, tokens, learn=True):
         """
         Read `tokens` (teacher ids) as one stream from a cold state and return
-        its next-token NLL, each chunk scored before anything learns from it.
-        With `learn`, the table rows the text addresses step on that NLL and
-        a wrapping vault commits what it sees; the weights never move, so
-        what is learned is kept by the memory alone.
+        its next-token NLL; see `odyssnet.state_memory.read_tokens`. With
+        `learn`, the memory keeps what it read and the weights never move.
         """
         tok = torch.as_tensor(tokens).long().view(1, -1)
-        if tok.shape[1] < 2:
-            raise ValueError("read needs at least two tokens")
-        learn = bool(learn) and self.knowledge and self.kw.table.trainable
-        dev = self.model.device
-        gap = self.steps_per_chunk // self.seq_len
-        c = self.kw.hasher.context if self.knowledge else 0
-        prefix = torch.full((1, c), -1, dtype=torch.long)
-        was = self.model.training
-        weights = [p for p in self.model.parameters() if p.requires_grad]
-        commit = self._commit(learn)
-        self.model.train(learn)
-        for p in weights:
-            p.requires_grad_(False)
-        tot, n = 0.0, 0
-        try:
-            self.model.reset_state(1)
-            for s in range(0, tok.shape[1] - 1, self.seq_len):
-                chunk = tok[:, s:s + self.seq_len + 1]
-                if self.knowledge:
-                    addr = self.kw.hasher(chunk[:, :-1], prefix=prefix)
-                    self.kw.queue(self.kw.table.prefetch(addr, count=learn))
-                    if c:
-                        prefix = torch.cat((prefix, chunk[:, :-1]), 1)[:, -c:]
-                x, nxt = self.vocab(chunk[:, :-1]), self.vocab(chunk[:, 1:]).to(dev)
-                with torch.set_grad_enabled(learn):
-                    logits, _ = self.model(x.to(dev), steps=x.shape[1] * gap)
-                    nll = F.cross_entropy(logits.flatten(0, 1).float(), nxt.flatten(),
-                                          reduction='sum')
-                if learn:
-                    (nll / nxt.numel()).backward()
-                    self.kw.knowledge_step()
-                    self.model.detach_state()
-                tot, n = tot + float(nll), n + nxt.numel()
-        finally:
-            for p in weights:
-                p.requires_grad_(True)
-            self.model.train(was)
-            self._commit(commit)
-        nll = tot / n
-        return {'nll': nll, 'ppl': math.exp(min(nll, 30.0)), 'tokens': n}
+        return read_tokens(self.model, self.vocab(tok), seq_len=self.seq_len,
+                           think_gap=self.steps_per_chunk // self.seq_len - 1,
+                           learn=learn, hash_tokens=tok)
 
     def _commit(self, on):
         """Set a wrapping vault's commits on or off; returns the old setting."""
-        holder = _vault_holder(self.model)
+        holder = stateful_of(self.model)
         if holder is None:
             return None
         was = holder.commit_on
@@ -445,20 +408,3 @@ class Distiller:
         self.streams.restore(state['streams'])
         self.step, self.tokens_seen = state['step'], state['tokens_seen']
         self.history = state.get('history', [])
-
-
-def _vault_holder(model):
-    """The wrapper in `model` that holds a `StateVault` as `.vault`, or `None`."""
-    for _ in range(8):
-        if model is None:
-            return None
-        mods = model.__dict__.get('_modules', {})
-        if mods.get('vault') is not None:
-            return model
-        model = mods.get('model')
-    return None
-
-
-def _vault_of(model):
-    holder = _vault_holder(model)
-    return None if holder is None else holder.vault

@@ -667,17 +667,30 @@ class StatefulOdyssWrapper(nn.Module):
         recall_on (bool): Read before each call.
         commit_on (bool): Write after each call.
         stride (int, optional): Split a call's steps into chunks of this many,
-            recalling before each, so a long call reads memory with the key
-            it has reached rather than the one it started from; `None` runs
-            the call whole.
+            each recalled with the state it starts from and committed with the
+            state it reaches, on one graph: memory is read and written at the
+            stride while the gradient spans the call. Token ids are cut with
+            their steps, so with `think_gap` extra steps per token a stride of
+            `think_gap + 1` is one token. `None` runs the call whole.
         commit_tag (int, optional): Domain label stamped on writes.
         commit_key (str): What a write is filed under. `'end'` (the default)
             files the call's end state under itself, so a recall returns
             states like the one it is asked from. `'start'` files it under
-            the state the call (or, with a stride, its last chunk) started
-            from, so a recall from a state seen before returns where the core
-            went next. A call that starts from the zero state writes nothing
-            in this mode: there is nothing to file it under.
+            the state the call (or, with a stride, the chunk) started from,
+            so a recall from a state seen before returns where the core went
+            next. `'next'` files it under the state the chunk before it
+            started from: a recall is made before a chunk reads its input, so
+            at a stride of one token this returns where the core was after
+            the token that followed, which a next-token prediction can use.
+            It treats consecutive calls as one stream until `reset_state`.
+            Nothing is filed under the zero state, so a cold start writes
+            nothing in either mode.
+
+    A knowledge wrapper goes inside, `StatefulOdyssWrapper(KnowledgeOdyssWrapper(
+    core, ...), vault)`, or — with a stride — outside, so the table still
+    gathers a whole call's rows at once and the vault cuts them with the
+    tokens: `KnowledgeOdyssWrapper(StatefulOdyssWrapper(core, vault, stride=1),
+    table, hasher)`.
     """
 
     #: Core attributes proxied so `OdyssNetTrainer` and `ChaosGrad.from_model`
@@ -693,9 +706,9 @@ class StatefulOdyssWrapper(nn.Module):
     def __init__(self, model, vault, recall_on=True, commit_on=True,
                  stride=None, commit_tag=None, commit_key='end'):
         super().__init__()
-        if commit_key not in ('end', 'start'):
+        if commit_key not in ('end', 'start', 'next'):
             raise ValueError(
-                f"commit_key must be 'end' or 'start', got {commit_key!r}")
+                f"commit_key must be 'end', 'start' or 'next', got {commit_key!r}")
         if vault.dim != model.num_neurons:
             raise ValueError(
                 f"vault holds {vault.dim}-wide states, core has "
@@ -709,6 +722,7 @@ class StatefulOdyssWrapper(nn.Module):
         self.stride = stride
         self.commit_tag = commit_tag
         self.commit_key = commit_key
+        self._before = None
 
     def __getattr__(self, name):
         # This overrides `nn.Module.__getattr__`, so parameters and submodules
@@ -727,36 +741,41 @@ class StatefulOdyssWrapper(nn.Module):
         return self.model.state
 
     def forward(self, x_input, steps=1, current_state=None, return_sequence=True,
-                tag=None):
+                tag=None, x_extra=None):
         tag = self.commit_tag if tag is None else tag
         batch = x_input.shape[0] if x_input is not None else 1
         if current_state is None and self.model.state.shape[0] != batch:
-            self.model.reset_state(batch)
+            self.reset_state(batch)
         state = self.model.state if current_state is None else current_state
 
         if self.stride is None or steps <= self.stride:
-            return self._run(x_input, steps, state, return_sequence, tag)
+            return self._run(x_input, steps, state, return_sequence, tag, x_extra)
 
-        # Strided: one recall per chunk, each with the state that chunk starts
-        # from.
+        # A sequence is cut where its chunk's steps fall: a token id takes
+        # `steps // tokens` steps, a row of a dense sequence one.
+        tokens = (x_input is not None and x_input.ndim == 2
+                  and not x_input.is_floating_point())
+        per = steps // x_input.shape[1] if tokens else 1
+        if tokens and (per * x_input.shape[1] != steps or self.stride % per):
+            raise ValueError(f"a stride of {self.stride} steps cuts {steps} steps "
+                             f"of {x_input.shape[1]} tokens between tokens")
         outputs = []
         h_t = state
         for start in range(0, steps, self.stride):
             take = min(self.stride, steps - start)
+            cut = slice(start // per, (start + take) // per)
             chunk_in = x_input
-            if x_input is not None and x_input.ndim == 3:
-                chunk_in = x_input[:, start:start + take]
+            if tokens or (x_input is not None and x_input.ndim == 3):
+                chunk_in = x_input[:, cut]
             out, h_t = self._run(chunk_in, take, h_t, return_sequence, tag,
-                                 commit=self.commit_on and
-                                 (start + take >= steps))
+                                 None if x_extra is None else x_extra[:, cut])
             if return_sequence:
                 outputs.append(out)
         if not return_sequence:
             return out, h_t
         return torch.cat(outputs, dim=1), h_t
 
-    def _run(self, x_input, steps, state, return_sequence, tag, commit=None):
-        commit = self.commit_on if commit is None else commit
+    def _run(self, x_input, steps, state, return_sequence, tag, x_extra=None):
         # Taken before the bridge touches it: the key a transition is filed
         # under has to be the one a later recall from this point will use.
         start = state
@@ -777,22 +796,37 @@ class StatefulOdyssWrapper(nn.Module):
         elif recalled is not None:
             state = self.vault.bridge.inject(state, recalled, scores)
 
+        # Only a core takes `x_extra`; a knowledge wrapper inside makes its own.
+        extra = {} if x_extra is None else {'x_extra': x_extra}
         try:
             outputs, h_t = self.model(x_input, steps=steps, current_state=state,
-                                      return_sequence=return_sequence)
+                                      return_sequence=return_sequence, **extra)
         finally:
             # A raised exception must not leave a recall attached to the cache,
             # where the next call would silently attend it.
             if seeded:
                 self.model.attn.seed_segment(None)
 
-        if commit:
-            self.vault.commit(h_t, tag=tag, key_states=(
-                start if self.commit_key == 'start' else None))
+        if self.commit_key == 'end':
+            key = None
+        elif self.commit_key == 'start':
+            key = start
+        else:
+            # The zero key files nothing: a row with no chunk before this one,
+            # the first after a reset or one that starts cold, writes nothing.
+            before, self._before = self._before, start.detach()
+            if before is None or before.shape != start.shape:
+                key = torch.zeros_like(start)
+            else:
+                key = before.masked_fill(
+                    start.detach().abs().amax(1, keepdim=True) == 0, 0.0)
+        if self.commit_on:
+            self.vault.commit(h_t, tag=tag, key_states=key)
         return outputs, h_t
 
     def reset_state(self, batch_size=1):
         self.model.reset_state(batch_size)
+        self._before = None
 
     def detach_state(self):
         self.model.detach_state()
@@ -800,3 +834,15 @@ class StatefulOdyssWrapper(nn.Module):
     @property
     def device(self):
         return self.model.device
+
+
+def stateful_of(model):
+    """
+    The `StatefulOdyssWrapper` in `model`, found through any wrapper that
+    holds its inner model as `.model`, or `None`.
+    """
+    for _ in range(8):
+        if model is None or isinstance(model, StatefulOdyssWrapper):
+            return model
+        model = model.__dict__.get('_modules', {}).get('model')
+    return None

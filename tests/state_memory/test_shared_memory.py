@@ -1,8 +1,8 @@
 """
 One memory budget for a knowledge table and a StateVault: the plan that
 splits it, resizing either side without losing what it holds, the rebalance
-that moves bytes to whoever reads more per byte, and the two wrappers
-stacked on one core.
+that moves bytes to whoever reads more per byte, the two wrappers
+stacked on one core, and a text read into both at inference time.
 """
 
 import numpy as np
@@ -15,7 +15,8 @@ from odyssnet.distill import Distiller, FunctionTeacher, run_teacher
 from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper,
                                    KnowledgeTable, StatefulOdyssWrapper,
                                    StateVault, TieredStateStore, TierBudget,
-                                   knowledge_of, plan_memory, rebalance)
+                                   knowledge_of, plan_memory, read_tokens,
+                                   rebalance, stateful_of)
 
 HW = {'vram': 1 << 30, 'ram': 4 << 30, 'disk': 100 << 30}
 V = 30
@@ -254,3 +255,90 @@ def test_distiller_runs_table_and_vault_and_rebalances(tmp_path):
     assert vault.store.distinct == stored            # evaluation does not commit
     assert after['kl'] < before['kl']
     assert stored > 0 and model.commit_on
+
+
+# -- a vault at token granularity ---------------------------------------------- #
+
+def vault():
+    return StateVault(24, top_k=4, write_threshold=0.0, merge_threshold=0.0,
+                      io_workers=0, budget=TierBudget(dim=24, l1_slots=256, l2_slots=16))
+
+
+def test_a_strided_call_reads_each_token_and_its_rows_once():
+    x = torch.randint(0, V, (2, 5))
+    t = KnowledgeTable(512, 8)
+    h = ContextHasher(512)
+    t.write(torch.arange(512), torch.randn(512, 8))
+
+    def run(model, steps=10):
+        model.reset_state(2)
+        with torch.no_grad():
+            return model(x, steps=steps)[0]
+
+    def strided():
+        return StatefulOdyssWrapper(core(), vault(), stride=2, recall_on=False,
+                                    commit_on=False)
+
+    assert torch.allclose(run(strided()), run(core()), atol=1e-6)
+    read = run(KnowledgeOdyssWrapper(core(), t, h))
+    assert torch.allclose(run(KnowledgeOdyssWrapper(strided(), t, h)), read, atol=1e-6)
+    assert not torch.allclose(read, run(core()))
+    with pytest.raises(ValueError):
+        run(strided(), steps=15)                # three steps a token, two a stride
+
+
+def test_a_strided_call_commits_every_chunk_under_where_it_started():
+    model = StatefulOdyssWrapper(core(), vault(), stride=2, recall_on=False,
+                                 commit_key='start')
+    x = torch.randint(0, V, (2, 3))
+    h0 = torch.randn(2, 24)
+    model(x, steps=6, current_state=h0)
+    assert model.vault.store.distinct == 6      # three tokens, two rows
+    with torch.no_grad():
+        _, h1 = core()(x[:, :1], steps=2, current_state=h0)
+    recalled, _ = model.vault.recall(h0)
+    assert torch.allclose(recalled[:, 0], h1, atol=1e-5)
+
+
+def test_next_files_where_the_core_was_a_token_past_the_one_it_reads():
+    model = StatefulOdyssWrapper(core(), vault(), stride=2, recall_on=False,
+                                 commit_key='next')
+    x = torch.randint(0, V, (2, 3))
+    h0 = torch.randn(2, 24)
+    model(x, steps=6, current_state=h0)
+    assert model.vault.store.distinct == 4      # no chunk before the first
+    with torch.no_grad():
+        _, h2 = core()(x[:, :2], steps=4, current_state=h0)
+    recalled, _ = model.vault.recall(h0)
+    assert torch.allclose(recalled[:, 0], h2, atol=1e-5)
+    model.reset_state(2)
+    model(x[:, :1], steps=2, current_state=h0)
+    assert model.vault.store.distinct == 4
+
+
+# -- reading at inference time ------------------------------------------------- #
+
+def test_reading_keeps_a_text_in_the_table_and_the_vault_alone():
+    t = KnowledgeTable(512, 8, lr=0.3)
+    model = KnowledgeOdyssWrapper(StatefulOdyssWrapper(core(), vault(), stride=1), t,
+                                  ContextHasher(512))
+    holder = stateful_of(model)
+    assert holder is model.model and stateful_of(core()) is None
+    text = torch.randint(0, V, (2, 12))
+    weights = {k: v.clone() for k, v in model.state_dict().items()}
+    cold = read_tokens(model, text, seq_len=5, learn=False)
+    assert holder.vault.store.distinct == 0 and t.counts.sum() == 0
+    assert cold['tokens'] == 22
+    read_tokens(model, text, seq_len=5)
+    assert holder.vault.store.distinct > 0 and holder.commit_on and model.training
+    assert t.read(torch.unique(model.hasher(text))).abs().sum() > 0
+    assert read_tokens(model, text, seq_len=5, learn=False)['nll'] < cold['nll']
+    assert all(torch.equal(v, model.state_dict()[k]) for k, v in weights.items())
+    assert all(p.requires_grad for p in model.parameters())
+
+    alone = StatefulOdyssWrapper(core(), vault(), commit_on=False)
+    read_tokens(alone, text)
+    assert alone.vault.store.distinct == 0      # a vault told not to commit does not
+    alone.commit_on = True
+    read_tokens(alone, text, seq_len=4)
+    assert alone.vault.store.distinct > 0

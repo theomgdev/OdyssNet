@@ -90,6 +90,8 @@ Tipli sorulara tek geçişte cevap veren bir karar katmanı eğitim bağlamları
 | ultrafeedback_binarized ile DPO | tercih doğruluğu 0.50 -> 0.55 |
 | hakemi öğretmen olan GRPO | öğretmenin cevaplara verdiği log-olasılık -14.4 -> -8.0 |
 
+**23 Aralık'ta düzeltildi** (bulgu 16): hasat, KL'nin puanlandığı dışarıda tutulan kuyruğu okumuştu. Tablonun hiç okumadığı metinde aynı öğrenci, sıfırdan eğitilen satırlarla 2.62'ye, tablosuz 2.74'e ulaşıyor.
+
 **Gösterdiği:** durumlu LLM hattının tamamı 8 GB'lık bir tüketici kartında baştan sona çalışıyor ve öğretmeninden 44 kat küçük bir çekirdek, küçük bir derlemden öğretmenin dağılımını yakından takip ediyor. Bu boyutta ürettiği metin akıcı ama anlamı zayıf.
 
 **Örneklerin gösterdiği** ([runs/2026-12-19-samples_TR.md](runs/2026-12-19-samples_TR.md), sabit tohumlar, 13 prompt): damıtma derlemin üslubunu öğreniyor, SFT onu olgular olmadan bir asistanın üslubuna taşıyor; DPO'nun 500 adımı metni pek değiştirmiyor. Ödülü öğretmenin log-olasılığı olan GRPO, öğretmenin tahmin edilebilir bulduğu rakam dizileri ve tekrarlarla hakemi kısmen kandırıyor; bu yüzden bir tekrar cezasına ve daha büyük bir `--beta`'ya ihtiyaç duyuyor. İngilizce wikisent2'den kurulan öğrenci sözlüğünde Türkçe yok, sohbet düzeninin bittiği `assistant` kelimesi bile yok.
@@ -110,15 +112,15 @@ Tipli sorulara tek geçişte cevap veren bir karar katmanı eğitim bağlamları
 | tablo + kasa, her 250 adımda yeniden dengeleme | 1.855 (4.5.0'da 1.844) | 53.3 | 0.486 | 11.893 | 3.07 GiB (4.5.0'da 4.24) |
 | tablonun %25'i VRAM, %26'sı RAM, %49'u disk | 1.854 | 52.9 | 0.488 | 12.563 | **1.49 GiB** |
 
-**Gösterdiği:** sonucun çoğu tablodan geliyor (tablosuz KL 2.69, tabloyla 1.85). VRAM, RAM ve diske yayılmış bir tablo, VRAM'deki tabloyla bit bit aynı eğitiliyor; hız %1 düşük, zirve VRAM yarı yarıya. Disk dosyası sayfa önbelleğinden okundu, yani soğuk disk ölçülmedi. Tablonun yanındaki kasa 2.000 adımda ölçülebilir bir şey katmadı ve hızın %6'sına mal oldu; yeniden dengeleme ona 10.700 durumunun kullandığının yaklaşık on iki katı bayt verdi. Koşu, `resize`'ın tablonun L1'inden iki kopya tuttuğunu buldu; bu, kasa kolunun zirve VRAM'ini 4.24 GiB'a çıkardı. 4.5.1 bunu düzeltiyor.
+**Gösterdiği:** hasadının okuduğu metinde sonucun çoğu tablodan geliyor (tablosuz KL 2.69, tabloyla 1.85; bulgu 16 ikisini ayırıyor). VRAM, RAM ve diske yayılmış bir tablo, VRAM'deki tabloyla bit bit aynı eğitiliyor; hız %1 düşük, zirve VRAM yarı yarıya. Disk dosyası sayfa önbelleğinden okundu, yani soğuk disk ölçülmedi. Tablonun yanındaki kasa 2.000 adımda ölçülebilir bir şey katmadı ve hızın %6'sına mal oldu; yeniden dengeleme ona 10.700 durumunun kullandığının yaklaşık on iki katı bayt verdi. Koşu, `resize`'ın tablonun L1'inden iki kopya tuttuğunu buldu; bu, kasa kolunun zirve VRAM'ini 4.24 GiB'a çıkardı. 4.5.1 bunu düzeltiyor.
 
 ## 13. Kendini yerleştiren bellek, öğretmenler arası tablolar, çıkarım sırasında okuma (4.6.0, 22 Aralık 2026)
 
 Ayrıntılı anlatım: [runs/2026-12-22-autopilot-translation-reading_TR.md](runs/2026-12-22-autopilot-translation-reading_TR.md). Bulgu 11 ile aynı öğretmen geçişi ve öğrenci.
 
 - **Pay olarak bütçeler.** Hiç bellek bayrağı olmadan L1 kartı izledi ve iki adımdan sonra 8,4M satırın tamamını aldı; `--vram 30% --ram 0.52G` ile tutulduğunda satırların %49'unu aldı, aramaların %98,5'ini VRAM'den karşıladı ve 2.27 GiB'da tepe yaptı. İkisi de VRAM'deki tabloyla bit bit aynı eğitiyor (KL 1.8536); 12.678'e karşı 12.483 ve 12.110 token/s.
-- **Öğretmenler arası tablolar.** İki tablonun da doldurduğu satırlar üzerinde uydurulan afin bir dönüşümle (held-out R² 0.75) çevrilen bir Qwen3.5-2B hasadını, 0.8B öğrenci yeniden eğitilmeden KL 2.19 ile okuyor; tablosuz 2.69, kendi tablosuyla 1.85: tablo kazancının %60'ı. Çevrilmeden 8.50.
-- **Çıkarım sırasında okuma.** Ağırlıklar donukken 4.096 held-out tokenın tek okuması NLL'lerini 4.28'den 3.47'ye, üç okuma 2.76'ya indiriyor; okunmayan held-out metin 4.25'ten 4.21'e gidiyor.
+- **Öğretmenler arası tablolar.** İki tablonun da doldurduğu satırlar üzerinde uydurulan afin bir dönüşümle (held-out R² 0.75) çevrilen bir Qwen3.5-2B hasadını, 0.8B öğrenci yeniden eğitilmeden KL 2.19 ile okuyor; tablosuz 2.69, kendi tablosuyla 1.85: tablo kazancının %60'ı. Çevrilmeden 8.50. İki hasat da puanlanan kuyruğu okumuştu (bulgu 16), yani bu, öğretmenler arasında taşınan bir belleği ölçüyor.
+- **Çıkarım sırasında okuma.** Ağırlıklar donukken 4.096 held-out tokenın tek okuması NLL'lerini 4.28'den 3.47'ye, üç okuma 2.76'ya indiriyor; okunmayan held-out metin 4.25'ten 4.21'e gidiyor. Tablo bu metni, hasat edilirken zaten okumuştu; bulgu 16, okumayı okumamış tablolarda ölçüyor.
 - Önceden getirme hattındaki bir yan stream yarışı, başka bir süreç kartı yüklerken 4 test koşusunun 3'ünü durdurdu; düzeltildi.
 
 ## 14. Bir disk bütçesi ve RAM'den büyük bir tablo (4.8.0, 23 Aralık 2026)
@@ -136,12 +138,35 @@ Ayrıntılı anlatım: [runs/2026-12-23-sparse-core_TR.md](runs/2026-12-23-spars
 - Eşit sinaps bütçesinde, görevin nöron sıkıntısı çektiği yerde daha geniş ve seyrek bir çekirdek kazanıyor. 20 bin görüntülük 14×14 MNIST'te 206 yoğun nöronun ~42 bin sinapsı %92.64'e ulaşıyor; 412 nörona yayılınca %94.24'e, 824 nörona yayılınca %94.65'e, 4 tohumun hepsinde daha iyi. 3 bin görüntülük 28×28'de aynı takas nötr.
 - Adım yoğun bir matris çarpımı olarak kalıyor, bu yüzden %6.25'te 4N nöron FLOP'larının 16 katına mal oluyor.
 
+## 16. Tablo ne biliyor (4.10.0, 23 Aralık 2026)
+
+Ayrıntılı anlatım: [runs/2026-12-23-table-knowledge_TR.md](runs/2026-12-23-table-knowledge_TR.md). 19 Aralık öğretmen geçişi ve öğrencisi, her kol için bir tablo; dışarıda tutulan kuyruğun tamamı üzerinde ölçülüyor.
+
+- Bulgu 11'deki 1.86 KL'nin arkasındaki hasat, dışarıda tutulan kuyruğu okumuştu. Kuyruğun katkısı olmadan 3.65 veriyor; bu tablosuzdan (2.74) kötü. Okuduğu her satırı öğretmenin tam o yerde yazdığı bir metinde eğitilen öğrenci satırlara güvenmeyi öğreniyor; kuyruğun bağlamlarının %59'u ise başka bağlamların yazdığı satırları okuyor: orada NLL 6.81, tablosuz 5.23.
+- Okumadığı metinde tablo küçük bir n-gram modeli. Sıfırdan eğitilen satırlar 2.62 ile en iyi kol; en az 4 kez yazılmış satırlar 2.65, başka metnin hasadı 2.70 veriyor.
+- Okuduğu metinde tablo bir bellek: 1.86; NLL kazancının %73'ü eğitim metninin hiç görmediği bağlamlarda.
+- Çıkarım sırasında okuma, metni hiç okumamış bir tabloda da çalışıyor: sıfırdan eğitilen satırlarla 4.096 held-out tokenın tek okuması NLL'lerini 4.95'ten 3.08'e, üç okuma 2.01'e indiriyor; okunmayan held-out metin 4.8'de kalıyor. Hasadı metni okumuş bir tablo onu daha yavaş öğreniyor (bulgu 13: 4.28'den 3.47'ye).
+- `--mode teach` değerlendirilen kuyruğu hasadın dışında tutuyor ve satırları sıfırdan başlatıyor; `--harvest true` öğretmenin okuduğu külliyatın belleğini tutuyor.
+
+## 17. Okuyarak hatırlama (4.10.0, 23 Aralık 2026)
+
+`read_tokens` bir metni, bir çekirdeği saran belleğe öğretmensiz okuyor; adımlı bir kasa da her tokende okuyup yazıyor. CPU'da [`convergence_reading_recall.py`](../examples/advanced/convergence_reading_recall.py) içinde 44.672 parametreli bir öğrenci, ağırlıkları donukken, ağırlıklarının hiç tanımadığı 64 kişinin biyografilerini okuyor. Sonra her bilgi üç biçimde soruluyor (şans 0.10, tohumlar 42 / 123):
+
+| belleğe okunan | okunan cümle | başka bir kalıp | bir soru |
+| :--- | ---: | ---: | ---: |
+| hiçbir şey | 0.104 / 0.098 | 0.082 / 0.090 | 0.098 / 0.096 |
+| tablo | 0.594 / 0.592 | 0.275 / 0.166 | 0.330 / 0.225 |
+| kasa | 0.096 / 0.109 | 0.082 / 0.082 | 0.096 / 0.113 |
+| ikisi | 0.674 / 0.650 | 0.307 / 0.188 | 0.340 / 0.223 |
+
+**Gösterdiği:** bir metnin tabloya bıraktığı bilgiye başka sözcüklerle de ulaşılabiliyor; bunu kişinin adının adreslediği satır sağlıyor ve ağırlıkların yalnızca onu okumayı öğrenmesi gerekti. Duruma göre bulunan kasa tek başına şansta kalıyor, çünkü bir sorunun durumları biyografininkilere benzemiyor.
+
 ## Açık sorular
 
-- Tablo gerçek metinde dışarıda tutulan KL'yi 2.69'dan 1.85'e indiriyor. Bu öğretmenin bilgisi mi, yoksa n-gram istatistikleri mi?
+- Eğitim metninin hasadı öğrenciye satırlara güvenmeyi öğretiyor; oysa yeni metinde o satırları başka bağlamlar yazmış. Kat dışı (out-of-fold) bir hasat belleğini zararsız korur mu, okumadığı metinde bir hasat hangi külliyat boyutundan itibaren sıfırdan eğitilen satırları geçer?
 - CPU'da soğuk diskten okunan, RAM'den büyük bir tablo aramalarda sayfa önbelleğindekinin 20 katına mal oluyor, önden getirme de bunun yarısından fazlasını 20 ms'lik hesabın arkasına saklıyor. Adımı daha kısa olan bir GPU koşusuna maliyeti ne, paralel disk okumaları bunu düşürür mü?
 - Kalite ve hız çekirdek boyutuyla (10M ile 1B arası), derlem boyutuyla ve düşünme adımlarıyla nasıl ölçekleniyor?
-- Büyük bir öğretmenin çevrilmiş tablosu yeniden eğitmeden okunabiliyor. Öğrencinin kendi tablosunda olmayan bilgi taşıyor mu, öğrencinin öğretmeni dışında bir ölçüte karşı?
+- Büyük bir öğretmenin çevrilmiş tablosu, iki hasadın da okuduğu metinde, yeniden eğitmeden okunabiliyor. Öğrencinin kendi tablosunda olmayan bilgi taşıyor mu, öğrencinin öğretmeni dışında bir ölçüte karşı?
 - Eşit parametre bütçesinde, nöron sıkıntısı olan yerde daha geniş ve seyrek bir çekirdek kazanıyor. Bu rekor yapılandırmalarında, ölçekte ve %10'un altında hareketli bir maskeyle (budayıp yeniden büyüterek) geçerli mi?
-- Bir metni okumak NLL'sini düşürüyor. Öğrencinin onun hakkındaki sorulara cevap vermesini sağlıyor mu?
+- Okumak, küçük bir öğrencinin sentetik bir dünya hakkında başka sözcüklerle cevap vermesini sağlıyor. Damıtılmış bir öğrencinin gerçek metin hakkında cevap vermesini sağlıyor mu?
 - Tablonun yanındaki kasa 2.000 adımlık damıtmada bir şey katmadı. Daha uzun koşularda ya da önceki bağlamın tekrar ettiği metinde katıyor mu? Ortak bütçedeki tabanı her katmanın bir payı yerine tuttuğu şeye göre mi belirlenmeli?
