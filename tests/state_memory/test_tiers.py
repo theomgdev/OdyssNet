@@ -14,7 +14,7 @@ import torch
 from odyssnet.state_memory import (FloatCodec, Int8AffineCodec,
                                    ShardedStateStore, StateShard, TierBudget,
                                    TieredStateStore, build_codec, codec_from_id)
-from odyssnet.state_memory.shard import MAGIC, META_DTYPE
+from odyssnet.state_memory.shard import HEADER_BYTES, MAGIC, META_BYTES, META_DTYPE
 
 DIM, KEY = 32, 8
 
@@ -453,4 +453,82 @@ class TestTieredStateStore:
         store = TieredStateStore(DIM, KEY, root=None)
         with pytest.raises(ValueError, match='store dim'):
             store.insert(torch.zeros(2, DIM + 1), torch.zeros(2, KEY))
+        store.close()
+
+
+def shard_file(capacity):
+    return HEADER_BYTES + capacity * (KEY * 4 + DIM * 4 + META_BYTES)
+
+
+def capped(tmp_path, shards, capacity, l1=4, l2=4):
+    return TieredStateStore(DIM, KEY, root=str(tmp_path), shard_capacity=capacity,
+                            budget=TierBudget(dim=DIM, key_dim=KEY, l1_slots=l1, l2_slots=l2,
+                                              l3_bytes=shards * shard_file(capacity)))
+
+
+class TestCappedDiskTier:
+    def test_the_disk_tier_stays_inside_its_bytes(self, tmp_path):
+        store = capped(tmp_path, shards=2, capacity=8)
+        store.insert(*make_rows(100))
+        assert store.footprint()['l3_bytes'] <= 2 * shard_file(8)
+        assert store.resident['l3'] == 16
+        assert store.distinct == 4 + 4 + 16
+        assert store.stats['dropped'] == 100 - store.distinct
+        store.close()
+
+    def test_a_full_disk_tier_drops_its_least_useful_records(self, tmp_path):
+        store = capped(tmp_path, shards=2, capacity=8)
+        store.insert(*make_rows(24))
+        _, locations = store.l3.keys_matrix()
+        for _ in range(5):
+            store.l3.touch(locations[:4], store.tick())
+        before = store.l3.meta_matrix()['uid'].tolist()
+        hot = before[:4]
+        values = store.l3.read(locations[:4])
+        store.insert(*make_rows(12, seed=1))
+        after = set(store.l3.meta_matrix()['uid'].tolist())
+        assert set(hot) <= after and after.isdisjoint(before[4:])
+        # Overwrites around them left the hot records as they were.
+        assert torch.equal(store.l3.read(locations[:4]), values)
+        store.close()
+
+    def test_a_reopened_store_still_overwrites(self, tmp_path):
+        store = capped(tmp_path, shards=1, capacity=8)
+        store.insert(*make_rows(16))
+        store.flush()
+        store.close()
+        store = capped(tmp_path, shards=1, capacity=8)
+        # The first four spill to disk, over records from the last session.
+        uids = store.insert(*make_rows(12, seed=2))
+        assert set(uids[:4].tolist()) <= set(store.l3.meta_matrix()['uid'].tolist())
+        store.close()
+
+    def test_a_record_overwritten_after_its_read_is_not_admitted(self, tmp_path):
+        store = capped(tmp_path, shards=1, capacity=4)
+        store.insert(*make_rows(12))
+        _, locations = store.l3.keys_matrix()
+        handle = store.promote(locations[:1])
+        values = handle.wait()
+        other, other_key = make_rows(1, seed=9)
+        store.l3.replace(locations[:1], other, other_key, meta_for(1, store.l3))
+        store.admit(values, handle.keys, locations[:1], meta=handle.meta)
+        # Admitted, it would claim a home that holds another state now.
+        assert not store.resident_homes().size
+        assert int(handle.meta['uid'][0]) not in store.l1.uid[store.l1.live()].tolist()
+        store.close()
+
+    def test_a_record_being_admitted_is_not_dropped_to_make_room(self, tmp_path):
+        # Admitting it displaces a row down to disk, and the only record there
+        # to overwrite is the one coming up.
+        store = capped(tmp_path, shards=1, capacity=1, l1=1, l2=1)
+        states, keys = make_rows(3)
+        store.insert(states, keys)
+        location = np.zeros((1, 2), dtype=np.int64)
+        handle = store.promote(location)
+        uid = int(handle.meta['uid'][0])
+        store.admit(handle.wait(), handle.keys, location, meta=handle.meta)
+        assert int(store.l3.meta_at(location)['uid'][0]) == uid
+        assert torch.equal(store.l3.read(location), states[:1])
+        assert store.l1.uid[store.l1.live()].tolist() == [uid]
+        assert store.stats['dropped'] == 1
         store.close()

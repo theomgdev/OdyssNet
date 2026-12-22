@@ -571,7 +571,9 @@ zero-initialized gate instead. Both leave `W` bit-identical at construction, so
 
 A commit is not an append: novelty below `write_threshold` merges into the
 resonant entry by EMA rather than storing a near-duplicate, which is what keeps
-L3 bounded. `compact()` prunes what nothing ever recalled. `vault.absorb(other)`
+L3 small. `TierBudget(l3_bytes=...)` caps it in bytes: once its shard files are
+full, a spill overwrites the least useful records no warm tier holds
+(`stats()['dropped']` counts them). `compact()` prunes what nothing ever recalled. `vault.absorb(other)`
 commits every state another vault holds through that same gate, so two runs'
 memories become one; with `translator=` the other vault may belong to another
 core.
@@ -621,7 +623,7 @@ student to match the teacher and read the table.
 from odyssnet.state_memory import ContextHasher, KnowledgeOdyssWrapper, KnowledgeTable, plan_memory
 from odyssnet.distill import HFTeacher, run_teacher, VocabMap, Distiller
 
-plan = plan_memory(rows=1 << 26, dim=64, device='cuda', root='know/')   # vram='max', ram='50%'
+plan = plan_memory(rows=1 << 26, dim=64, device='cuda', root='know/')   # vram='max', ram='50%', disk='max'
 table = KnowledgeTable(1 << 26, 64, root='know/', device='cuda', **plan.table_kwargs())
 hasher = ContextHasher(table.rows, orders=(2, 3), heads=2)
 
@@ -638,7 +640,7 @@ d.train(seconds=2 * 3600, eval_every=1000, checkpoint='run/')
 | `ContextHasher` | `(B, T)` tokens -> `(B, T, M)` addresses; chunked calls with a prefix match one whole call |
 | `KnowledgeTable` | rows over L1 VRAM / L2 pinned RAM / L3 memmap; `prefetch`, `assemble`, row-wise Adagrad `step`, `accumulate`, `place`, `save`/`open`, `export` (fp16, frozen), `merge` (count-weighted; `translator=` across teachers) |
 | `KnowledgeOdyssWrapper` | core + table + reader; `train_batch` steps the rows a batch read (custom loops call `knowledge_step(grad_scale)`), `queue()` for a prefetched batch |
-| `plan_memory` | splits a table, and with `vault_dim` a StateVault beside it, across this machine's free VRAM, RAM and disk from one budget; `vram=`/`ram=` take bytes (`'2G'`) or a share (`'max'`, `'30%'`), and a share of the card makes L1 follow the device (`KnowledgeTable.after_step`); `plan.table_kwargs()`, `plan.vault_budget()` |
+| `plan_memory` | splits a table, and with `vault_dim` a StateVault beside it, across this machine's free VRAM, RAM and disk from one budget; `vram=`/`ram=`/`disk=` take bytes (`'2G'`) or a share (`'max'`, `'30%'`), a share of the card makes L1 follow the device (`KnowledgeTable.after_step`), and `disk=` counts the table's files whole and gives the vault's shards the rest; `plan.table_kwargs()`, `plan.vault_budget()` |
 | `rebalance(table, vault)` | re-splits the L1 and L2 bytes both hold by reads per byte (lookup counts against recall hits); `vault_floor`, `vault_weight`, `apply=False` for a dry run |
 | `knowledge_of(model)` | the `KnowledgeOdyssWrapper` inside any wrapper, e.g. `StatefulOdyssWrapper(KnowledgeOdyssWrapper(core, ...), vault)` |
 | `StateTranslator` | affine map between two spaces: `between(src_table, dst_table)` fits on the rows both filled and scores a held-out tenth (`.score`); `fit(src, dst)` for any paired states; feeds `table.merge` and `vault.absorb` |
@@ -666,7 +668,9 @@ pipeline's exactness guarantee, the full GPU run and what is not yet measured.
 each in its own `--out` with its own copy of the table (`--table-from`), and
 `--vram` / `--ram` budget the table's tiers for a run (`--vram max`, the
 default, lets L1 fill the card once a step has been measured; `--vram 30%`
-holds the process to 30% of it; bytes such as `2G` fix L1).
+holds the process to 30% of it; bytes such as `2G` fix L1), and `--disk`
+budgets the table's files and the vault's shards (`--disk 100G`; the default,
+`max`, is nine tenths of the free disk).
 
 ---
 

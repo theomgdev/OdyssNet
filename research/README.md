@@ -50,11 +50,12 @@ The long-range hypothesis is in the main README: a model that thinks for more st
 | Knowledge tables and distillation | done; 79.5% recall of facts the student never saw (CPU probe) |
 | Alignment (SFT, DPO, GRPO) | done; preferences reach unseen prompts (CPU probe) |
 | First real LLM run | done on Dec 19, 2026: Qwen3.5-0.8B into an 18M-parameter core on 8 GB |
-| Tables streaming from RAM and disk on a GPU | measured: bit-identical, 1% slower, half the VRAM; cold disk not measured |
+| Tables streaming from RAM and disk on a GPU | measured: bit-identical, 1% slower, half the VRAM; cold disk measured on CPU only (4.8.0) |
 | Larger cores, longer corpora, a table-off comparison at LLM scale | next |
 | One memory planner for knowledge tables and StateVault | built in 4.5.0, measured on a GPU in 4.5.1: the vault added nothing in 2,000 steps |
 | Memory that places itself; tables across teachers; reading at inference time | done in 4.6.0: no flags fill the card; a translated 2B table gives 60% of the table's gain; one read of a text cuts its NLL by 0.8 |
 | Portable memory packs (P2P groundwork, no networking) | done in 4.7.0: the 8.4M-row harvest packs to 1.1 GB and merges into an empty table in 0.9 s |
+| A disk budget, and a table larger than RAM | done in 4.8.0: a 77.3 GiB table read cold serves 8,192 lookups in 91 ms on CPU, and the prefetch hides 57% of it behind 20 ms of compute |
 | P2P state sharing | later |
 
 See [FINDINGS.md](FINDINGS.md) for the numbers behind each line.

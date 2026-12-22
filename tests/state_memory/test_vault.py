@@ -15,6 +15,7 @@ from odyssnet.state_memory import (AttentionSegmentBridge, ExactCosineIndex,
                                    GatedResidualBridge, StatefulOdyssWrapper,
                                    StateRouter, StateVault, TierBudget,
                                    build_bridge)
+from odyssnet.state_memory.shard import HEADER_BYTES, META_BYTES
 
 DIM = 32
 
@@ -455,6 +456,25 @@ class TestStateVault:
         assert vault.store.l3.count == before - dropped
         vault.close()
 
+    def test_compaction_moves_resident_rows_with_their_records(self, tmp_path):
+        vault = StateVault(dim=DIM, root=str(tmp_path), top_k=1, shard_capacity=8,
+                           write_threshold=0.0, merge_threshold=0.0,
+                           budget=TierBudget(dim=DIM, l1_slots=4, l2_slots=4))
+        x = states(40, seed=5)
+        vault.commit(x)
+        vault.recall(x[30:31])
+        assert vault.compact(min_hits=1, keep_recent=0) > 0
+        store, stride, homed = vault.store, vault.store.l3.shard_capacity, 0
+        for slab in (store.l1, store.l2):
+            live = np.flatnonzero(slab.home[:slab.high, 0] >= 0)
+            home = slab.home[live]
+            assert (home[:, 0] * stride + home[:, 1] < store.l3.count).all()
+            assert np.array_equal(store.l3.meta_at(home)['uid'].astype(np.int64),
+                                  slab.uid[torch.from_numpy(live)].cpu().numpy())
+            homed += live.size
+        assert homed
+        vault.close()
+
     def test_keep_recent_spares_the_newest(self, tmp_path):
         vault = StateVault(dim=DIM, root=str(tmp_path),
                            budget=TierBudget(dim=DIM, l1_slots=4, l2_slots=4))
@@ -462,6 +482,29 @@ class TestStateVault:
         vault.flush()
         vault.compact(min_hits=1, keep_recent=5)
         assert vault.store.l3.count >= 5
+        vault.close()
+
+    def test_a_capped_disk_tier_keeps_what_is_recalled(self, tmp_path):
+        shard = HEADER_BYTES + 8 * (8 * 4 + DIM * 4 + META_BYTES)
+        # Every commit is a new entry, so a hot state is never merged away.
+        vault = StateVault(dim=DIM, root=str(tmp_path), top_k=1, shard_capacity=8,
+                           write_threshold=0.0, merge_threshold=0.0,
+                           budget=TierBudget(dim=DIM, l1_slots=4, l2_slots=4,
+                                             l3_bytes=2 * shard))
+        hot = states(2, seed=3)
+        vault.commit(hot)
+        for seed in range(20):
+            vault.commit(states(4, seed=100 + seed))
+            vault.recall(hot)
+        assert vault.store.footprint()['l3_bytes'] <= 2 * shard
+        assert vault.store.stats['dropped'] > 0
+        recalled, _ = vault.recall(hot)
+        assert torch.allclose(recalled[:, 0], hot, atol=1e-5)
+        # Followed in place, the cold index is what a rebuild from disk gives.
+        backend = vault.index.backend
+        kept = backend.keys.clone(), backend.payload.clone()
+        vault.index.refresh(force=True)
+        assert torch.equal(kept[0], backend.keys) and torch.equal(kept[1], backend.payload)
         vault.close()
 
     def test_stats_carry_tiers_and_telemetry(self, tmp_path):

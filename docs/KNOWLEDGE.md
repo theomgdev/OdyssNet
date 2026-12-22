@@ -33,7 +33,7 @@ from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper,
                                    KnowledgeTable, plan_memory)
 
 plan = plan_memory(rows=1 << 26, dim=64, device='cuda', root='know/',
-                   vram='max', ram='50%')     # the defaults
+                   vram='max', ram='50%', disk='max')   # the defaults
 print(plan)                                    # what goes to VRAM, RAM, disk
 table = KnowledgeTable(1 << 26, 64, root='know/', device='cuda',
                        **plan.table_kwargs())
@@ -53,7 +53,7 @@ generation address the rows a whole sequence would.
 |---|---|---|
 | L1 | the most counted rows | VRAM, read in place |
 | L2 | the next most counted | pinned RAM, copied on the side stream |
-| L3 | every row, the master copy | `rows.bin` memmap (sparse until written) |
+| L3 | every row, the master copy | `rows.bin` memmap, sparse where the filesystem allows (NTFS allocates it whole) |
 
 Placement is by count (`place(counts)`), each row lives in one tier, and a
 trained row is written back to its tier asynchronously. Token contexts follow a
@@ -76,6 +76,15 @@ keeps a tenth back, since pinned pages cannot be swapped. L2 is pinned at
 exactly its size, outside torch's caching allocator, which would round it up
 to a power of two.
 
+`disk=` budgets what the table's files and a vault's shards may hold: bytes
+(`'100G'`) or a share (`'max'`, the default, keeps a tenth back) of the disk
+free under `root` plus what the table's files already hold there. The table's
+file is the master copy of every row, so it is counted whole, `rows x
+(row_bytes + 4)` with `counts.bin`, and a table that does not fit is noted with
+the rows that would. The plan does not shrink `rows`: it is the hasher's address
+space, fixed once the table is written, and it should follow the corpus's
+distinct contexts rather than the disk.
+
 Moving the tiers between steps is safe and costs what changed: a placement
 bumps `table.gen`, a batch prefetched against an older placement is gathered
 again when it is resolved, and only rows trained or written since they were
@@ -85,7 +94,9 @@ placed are written back to L3.
 
 A table and a vault can sit on one core at once, and then they share one
 budget. `plan_memory(..., vault_dim=core.num_neurons, vault_states=N)` splits
-VRAM and RAM between them: the vault gets room for its expected states first,
+VRAM and RAM between them, and the disk: the table's files first, the vault's
+shards the rest (`plan.vault_budget().l3_bytes`). The vault gets room for its
+expected states first,
 up to `vault_share` (25%) of each tier while the table still wants room, since
 a vault state is found by similarity to the core's state and cannot be
 prefetched, while a table row is known before the step and hides its lower
@@ -207,9 +218,22 @@ teacher read.
 Chance is 0.5%. The harvested arm recalls facts it never trained on because
 they are in the rows and the core learned to read rows.
 
-Table throughput (`examples/advanced/benchmark_knowledge.py`, CPU, 4M x 64
-rows on disk, 8,192 addresses per step, Zipf s=1): 2% of rows in L1 serve 55%
-of lookups; lookup and step take 11.6 ms per step on the host.
+Table throughput (`examples/advanced/benchmark_knowledge.py`, CPU, 4 threads,
+64-wide rows, 8,192 addresses per step, Zipf s=1 over the same address stream,
+83,886 rows in L1 and 838,860 in L2, every row written first; `--cold` reopens
+the table with its files out of the page cache; the passes run left to right, so
+the later ones find a warmer cache):
+
+| table | hits L1 / L2 / L3 | lookup + step | + 20 ms compute, serial | + 20 ms compute, prefetch |
+|---|---|---|---|---|
+| 4M rows, 1.0 GiB, page cache | 55 / 16 / 29% | 4.44 ms, 1.85M lookups/s | 25.08 ms | 22.97 ms (42% hidden) |
+| 300M rows, 77.3 GiB, cold, 63 GB RAM | 55 / 10 / 35% | 91.21 ms, 0.09M lookups/s | 88.19 ms | 49.24 ms (57% hidden) |
+
+Read from the disk, a table larger than RAM costs about 20 times the lookup time
+of one in the page cache, and the prefetch hides more than half of it behind 20
+ms of compute. The L2 share differs because placement from 1M sampled lookups
+fills most of L2 by row id, and in the 300M table those rows are never
+addressed.
 
 First LLM run (`examples/advanced/experiment_distill.py`, RTX 3060 Ti 8 GB,
 teacher Qwen/Qwen3.5-0.8B, 4M wikisent2 tokens, 18M-parameter student, 8M-row

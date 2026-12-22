@@ -221,7 +221,7 @@ class StateVault(nn.Module):
         if locations.shape[0] == 0:
             return None
         got = self._drop_resident(scores, index_rows, locations, filled,
-                                  self._resident_homes())
+                                  self.store.resident_homes())
         if got is None:
             return None
         scores, index_rows, locations, filled = got
@@ -264,7 +264,7 @@ class StateVault(nn.Module):
         values, unique, handle = found
         # Rows that became resident since the issue (this thread recalled or
         # committed them) are skipped, or they would take a second L1 slot.
-        resident = self._resident_homes()
+        resident = self.store.resident_homes()
         stride = self.store.l3.shard_capacity
         keep = ~np.isin(unique[:, 0] * stride + unique[:, 1], resident)
         if not keep.any():
@@ -299,24 +299,6 @@ class StateVault(nn.Module):
         filled = filled.copy()
         filled[live[~wanted]] = False
         return scores, index_rows, locations[wanted], filled
-
-    def _resident_homes(self):
-        """
-        Flattened `(shard, slot)` of every record a warm tier already holds.
-
-        `shard * capacity + slot` is injective because a slot index is always
-        below the shard capacity, so one integer identifies a record.
-        """
-        stride = self.store.l3.shard_capacity
-        parts = []
-        for slab in (self.store.l1, self.store.l2):
-            if slab.fill == 0:
-                continue
-            home = slab.home[:slab.high]
-            live = home[home[:, 0] >= 0]
-            if live.size:
-                parts.append(live[:, 0] * stride + live[:, 1])
-        return np.concatenate(parts) if parts else np.zeros(0, dtype=np.int64)
 
     def _shape_cold(self, values, scores, filled, rows, k):
         """Scatter a flat block of promoted rows back into `(B, k, N)`."""
@@ -362,7 +344,7 @@ class StateVault(nn.Module):
             if locations.shape[0] == 0:
                 return None
             got = self._drop_resident(scores, index_rows, locations, filled,
-                                      self._resident_homes())
+                                      self.store.resident_homes())
             if got is None:
                 return None
             unique = np.unique(got[2], axis=0)
@@ -640,7 +622,7 @@ class StateVault(nn.Module):
         keep = meta['hits'] >= int(min_hits)
         if keep_recent:
             keep[-int(keep_recent):] = True
-        dropped = self.store.l3.compact(keep)
+        dropped = self.store.compact(keep)
         if dropped:
             self.index.mark_dirty()
             self.index.refresh(force=True)

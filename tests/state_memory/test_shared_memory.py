@@ -69,6 +69,36 @@ def test_a_vault_takes_only_the_states_it_expects():
     assert 'vault' in str(p) and 'table' in str(p)
 
 
+@pytest.mark.parametrize('disk,budget', [('1G', 1 << 30), ('50%', 50 << 30),
+                                         ('max', 90 << 30)])
+def test_the_vault_disk_tier_gets_what_the_table_file_leaves(disk, budget, tmp_path):
+    p = plan_memory(1 << 20, 64, root=str(tmp_path), hardware=HW, vault_dim=256, disk=disk)
+    table = (1 << 20) * (65 * 4 + 4)
+    assert (p.disk_bytes, p.table_disk_bytes) == (budget, table)
+    assert p.vault_budget().l3_bytes == budget - table
+    assert not p.notes
+
+
+def test_a_table_larger_than_its_disk_budget_says_how_many_rows_fit(tmp_path):
+    p = plan_memory(1 << 20, 64, root=str(tmp_path), hardware=HW, disk='100M')
+    assert p.rows == 1 << 20
+    assert any(f"{(100 << 20) // 264:,} rows fit" in n for n in p.notes)
+
+
+def test_a_table_already_on_disk_is_not_counted_against_the_free_space(tmp_path):
+    rows = 4096
+    for name, size in (('rows.bin', rows * 65 * 4), ('counts.bin', rows * 4)):
+        with open(tmp_path / name, 'wb') as f:
+            f.truncate(size)
+    p = plan_memory(rows, 64, root=str(tmp_path), hardware={**HW, 'disk': rows * 264})
+    assert not p.notes
+
+
+def test_a_table_without_a_root_takes_no_disk():
+    p = plan_memory(1 << 20, 64, hardware=HW, vault_dim=256, disk='1G')
+    assert p.table_disk_bytes == 0 and p.vault_budget().l3_bytes == 1 << 30
+
+
 # -- resizing ------------------------------------------------------------------ #
 
 def test_store_shrinks_l1_into_l2_and_keeps_the_useful_rows():

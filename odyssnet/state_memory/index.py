@@ -224,6 +224,21 @@ class ExactCosineIndex:
             self._tags[at:at + rows] = 0
         self._count = at + rows
 
+    def replace(self, rows, keys, payload, tags=None):
+        """
+        Give `rows` the keys and tags of the records that replaced theirs in
+        place. Returns False, changing nothing, if a row is not at `payload`.
+        """
+        at = torch.as_tensor(np.asarray(rows, dtype=np.int64), device=self.device)
+        where = torch.as_tensor(np.asarray(payload, dtype=np.int64).reshape(-1, 2),
+                                device=self.device)
+        if not torch.equal(self._payload[at], where):
+            return False
+        self._keys[at] = keys.detach().to(self.device, torch.float32)
+        self._tags[at] = (0 if tags is None else
+                          torch.as_tensor(np.asarray(tags, dtype=np.int64), device=self.device))
+        return True
+
     def search(self, queries, k, tag=None):
         return self.search_from(queries, k, 0, tag=tag)
 
@@ -308,8 +323,9 @@ class StateIndex:
                 f"{store.key_dim}")
         self.backend = backend or ExactCosineIndex(store.key_dim, index_device)
         self._dirty = True
-        # Bumped by every rebuild: rows below a remembered count still address
-        # the same keys only while the generation holds.
+        # Bumped by every rebuild and every record replaced in place: rows
+        # below a remembered count still address the same keys only while the
+        # generation holds.
         self._generation = 0
         self._memo = None
         # Grown incrementally as rows spill, so a commit never makes the next
@@ -321,7 +337,21 @@ class StateIndex:
             if self._dirty:
                 # Nothing to add onto yet; the next refresh reads the store.
                 return
-            self.backend.add(keys, locations, tags)
+            locations = np.asarray(locations, dtype=np.int64).reshape(-1, 2)
+            # Every shard but the last is full, so a record's row in key
+            # order is `shard * capacity + slot`: rows below the count were
+            # overwritten in place, the rest appended.
+            rows = locations[:, 0] * self.store.l3.shard_capacity + locations[:, 1]
+            old = rows < len(self.backend)
+            if not old.any():
+                self.backend.add(keys, locations, tags)
+                return
+            replace = getattr(self.backend, 'replace', None)
+            if replace is None or not old.all() or not replace(rows, keys, locations, tags):
+                self._dirty = True
+                return
+            # A remembered ranking may hold a row whose key just changed.
+            self._generation += 1
 
     def key_of(self, states):
         return self.router(states)
@@ -394,8 +424,8 @@ class StateIndex:
         next call recalls with `model.state`, a detached view of the same
         storage. `remember=states` keeps this result; `reuse=states` takes it
         when `states` is that storage at the same version, under the same tag
-        and generation, and searches only the rows appended since — the index
-        is append-only between rebuilds, so the merge is exact.
+        and generation, and searches only the rows appended since — within a
+        generation the index is append-only, so the merge is exact.
         """
         with self._lock:
             self.refresh()

@@ -121,10 +121,17 @@ Ayrıntılı anlatım: [runs/2026-12-22-autopilot-translation-reading_TR.md](run
 - **Çıkarım sırasında okuma.** Ağırlıklar donukken 4.096 held-out tokenın tek okuması NLL'lerini 4.28'den 3.47'ye, üç okuma 2.76'ya indiriyor; okunmayan held-out metin 4.25'ten 4.21'e gidiyor.
 - Önceden getirme hattındaki bir yan stream yarışı, başka bir süreç kartı yüklerken 4 test koşusunun 3'ünü durdurdu; düzeltildi.
 
+## 14. Bir disk bütçesi ve RAM'den büyük bir tablo (4.8.0, 23 Aralık 2026)
+
+`examples/advanced/benchmark_knowledge.py`, CPU'da 4 iş parçacığıyla, adım başına Zipf dağılımlı 8,192 adres; zamanlamadan önce her satır yazılıyor.
+
+- 63 GB'lık bir makinede 300M satırlık, 77.3 GiB'lık bir tablo, dosyaları sayfa önbelleğinin dışındayken bir adımın aramalarını 91.2 ms'de karşılıyor; sayfa önbelleğindeki 1 GiB'lık bir tablo için bu 4.44 ms. 20 ms'lik hesabın arkasında önden getirme bunun %57'sini saklıyor: adım başına 49.2 ms, karşısında 22.97 ms.
+- `plan_memory(disk=)` diski VRAM ve RAM gibi bir bütçe yapıyor, `TierBudget(l3_bytes=)` de bir kasanın disk katmanını en az işe yarayan kayıtlarının üzerine yazarak sınırlıyor.
+
 ## Açık sorular
 
 - Tablo gerçek metinde dışarıda tutulan KL'yi 2.69'dan 1.85'e indiriyor. Bu öğretmenin bilgisi mi, yoksa n-gram istatistikleri mi?
-- Soğuk diskten akan ya da RAM'den büyük bir tablo hızını koruyor mu? RAM'den ve sayfa önbelleğindeki bir dosyadan akmak GPU'da %1'e mal oluyor.
+- CPU'da soğuk diskten okunan, RAM'den büyük bir tablo aramalarda sayfa önbelleğindekinin 20 katına mal oluyor, önden getirme de bunun yarısından fazlasını 20 ms'lik hesabın arkasına saklıyor. Adımı daha kısa olan bir GPU koşusuna maliyeti ne, paralel disk okumaları bunu düşürür mü?
 - Kalite ve hız çekirdek boyutuyla (10M ile 1B arası), derlem boyutuyla ve düşünme adımlarıyla nasıl ölçekleniyor?
 - Büyük bir öğretmenin çevrilmiş tablosu yeniden eğitmeden okunabiliyor. Öğrencinin kendi tablosunda olmayan bilgi taşıyor mu, öğrencinin öğretmeni dışında bir ölçüte karşı?
 - Bir metni okumak NLL'sini düşürüyor. Öğrencinin onun hakkındaki sorulara cevap vermesini sağlıyor mu?

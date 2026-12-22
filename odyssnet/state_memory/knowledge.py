@@ -105,8 +105,8 @@ class KnowledgeTable:
             self._maps = ()
         else:
             os.makedirs(root, exist_ok=True)
-            # A fresh file is sparse: an untouched row costs no disk until it is
-            # written, so a table can be declared far larger than it is filled.
+            # Where the filesystem makes a fresh file sparse, an untouched row
+            # costs no disk until it is written; NTFS allocates the file whole.
             vals = np.memmap(os.path.join(root, 'rows.bin'), dtype=_NP[dtype],
                              mode=_mode, shape=(self.rows, self.width))
             cnts = np.memmap(os.path.join(root, 'counts.bin'), dtype=np.float32,

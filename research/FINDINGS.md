@@ -121,10 +121,17 @@ Full account: [runs/2026-12-22-autopilot-translation-reading.md](runs/2026-12-22
 - **Reading at inference time.** One read of 4,096 held-out tokens, weights frozen, takes their NLL from 4.28 to 3.47 and three reads to 2.76, while unread held-out text goes from 4.25 to 4.21.
 - A side-stream race in the prefetch pipeline aborted 3 of 4 test runs while another process loaded the card; fixed.
 
+## 14. A disk budget, and a table larger than RAM (4.8.0, Dec 23, 2026)
+
+`examples/advanced/benchmark_knowledge.py` on the CPU, 4 threads, 8,192 Zipf-distributed addresses a step, every row written before timing.
+
+- A 300M-row, 77.3 GiB table on a 63 GB machine, its files out of the page cache, serves a step's lookups in 91.2 ms, against 4.44 ms for a 1 GiB table in the page cache. Behind 20 ms of compute the prefetch hides 57% of it: 49.2 ms a step, against 22.97 ms.
+- `plan_memory(disk=)` makes the disk a budget like VRAM and RAM, and `TierBudget(l3_bytes=)` caps a vault's disk tier by overwriting its least useful records.
+
 ## Open questions
 
 - The table lowers held-out KL from 2.69 to 1.85 on real text. Is that the teacher's knowledge or its n-gram statistics?
-- Does a table streamed from a cold disk, or one larger than RAM, keep its throughput? Streaming from RAM and a page-cached file costs 1% on a GPU.
+- On the CPU a table larger than RAM, read cold, costs 20 times the lookups of one in the page cache, and the prefetch hides more than half of it behind 20 ms of compute. What does it cost a GPU run, whose step is shorter, and do parallel disk reads cut it?
 - How do quality and speed scale with core size (10M to 1B), corpus size and thinking steps?
 - A bigger teacher's translated table is readable without retraining. Does it carry knowledge the student's own lacks, measured against something other than the student's teacher?
 - Reading a text lowers its NLL. Does it let the student answer questions about it?

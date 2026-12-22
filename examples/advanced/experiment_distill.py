@@ -110,6 +110,7 @@ def memory_plan(cfg, root, device, vault=False, vault_states=None):
     """One budget for the table and, with `vault`, the StateVault beside it."""
     return plan_memory(parse_bytes(cfg['rows']), cfg['dim'], device, root,
                        vram=cfg.get('vram') or 'max', ram=cfg.get('ram') or '50%',
+                       disk=cfg.get('disk') or 'max',
                        vault_dim=cfg['neurons'] if vault else None,
                        vault_states=vault_states)
 
@@ -158,7 +159,7 @@ def open_run(run, device, table_mode='r', weights=None, args=None):
         cfg = json.load(f)
     if args is not None:
         # Memory placement is this machine's, not the run's: an arm may move it.
-        cfg['vram'], cfg['ram'] = getattr(args, 'vram', None), getattr(args, 'ram', None)
+        cfg.update({k: getattr(args, k, None) for k in ('vram', 'ram', 'disk')})
     use_table = bool(cfg['dim']) and getattr(args, 'table', 'on') != 'off'
     use_vault = getattr(args, 'vault', 'off') == 'on'
     out = out_dir(args) if args is not None else run
@@ -573,6 +574,9 @@ def parse_args():
     g.add_argument('--ram', default=None,
                    help="pinned RAM for L2: a share of available RAM ('max', '50%%') "
                         "or bytes; default 50%%")
+    g.add_argument('--disk', default=None,
+                   help="the table's files and the vault's shards: a share of free disk "
+                        "('max', '50%%') or bytes ('100G'); default max")
     g = p.add_argument_group('memory arms (train, eval, gen, align)')
     g.add_argument('--table', choices=('on', 'off'), default='on',
                    help='read the knowledge table (off: the same student without it)')

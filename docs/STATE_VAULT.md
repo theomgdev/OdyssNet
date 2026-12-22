@@ -83,9 +83,10 @@ one already stored has nothing to add, and merging it anyway blurs the stored
 value and marks the slot dirty, buying a disk write-back for no information.
 
 So a core that revisits a familiar region sharpens one entry instead of
-accumulating near-duplicates, and L3 stays bounded without a cap that throws
-away the newest thing it learned. Compaction prunes by utility and rewrites
-shards without their tombstones.
+accumulating near-duplicates, and L3 grows only with what is new;
+`TierBudget(l3_bytes=...)` caps it outright. Compaction prunes by utility,
+rewrites shards without their tombstones, and moves the rows a warm tier holds
+with their records.
 
 **What a write is filed under.** By default a state is its own key, so a recall
 returns states like the one it is asked from — where the core has been, not
@@ -139,6 +140,20 @@ tmp-then-`os.replace`, the same idiom `save_checkpoint` already uses. Payloads g
 through a swappable codec: fp32/fp16/bf16 passthrough, or per-state affine int8
 at a quarter the bytes.
 
+`TierBudget(l3_bytes=...)` caps L3 by the size of its shard files, whole files
+only, since a shard is created at its full capacity. Until they are full a
+spill appends; then it overwrites the least useful records no warm tier holds,
+by the same `(hits+1)/(age+1)` the slabs evict by, and if every record left is
+held it drops its own least useful rows instead. Both count in
+`stats['dropped']`. Overwriting in place keeps the cap a cap, where a compaction
+writes its new generation beside the old one. One ranking of L3's metadata
+serves an eighth of the cap, skipping any candidate touched, replaced or taken
+up by a warm tier since; a promotion whose record was overwritten after it was
+read is not admitted; and the cold index follows a replacement in place. The
+store's clock continues from the newest access on disk, so ages survive a
+restart, and a store reopened under a smaller cap keeps what it holds and stops
+growing. `plan_memory(disk=...)` gives a vault the disk the table's files leave.
+
 ### `.ostate` shard layout
 
     header   128 B    magic 'ODYSSTAT', version, dim, capacity, count,
@@ -179,9 +194,10 @@ one matmul and one `topk`.
 and its next call recalls with `model.state`, which is `h_t.detach()`: the same
 storage, so the same key. Commit searches at the recall width and remembers the
 result; the recall takes it when its state is that storage at the same version,
-tag and index generation, and scores only the rows spilled since. The index is
-append-only between rebuilds, so the merge is exact, and any in-place change to
-the state or rebuild of the index drops the memo.
+tag and index generation, and scores only the rows spilled since. Within a
+generation the index is append-only, so the merge is exact; a rebuild, or a
+record replaced in place under a disk cap, starts a new generation, and that or
+any in-place change to the state drops the memo.
 
 Three properties of the search are load-bearing. **Spills are incremental**: a
 row reaching L3 is appended to the index through amortized capacity doubling,
