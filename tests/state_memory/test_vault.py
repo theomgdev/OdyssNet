@@ -456,6 +456,25 @@ class TestStateVault:
         assert vault.store.l3.count == before - dropped
         vault.close()
 
+    def test_compaction_moves_resident_rows_with_their_records(self, tmp_path):
+        vault = StateVault(dim=DIM, root=str(tmp_path), top_k=1, shard_capacity=8,
+                           write_threshold=0.0, merge_threshold=0.0,
+                           budget=TierBudget(dim=DIM, l1_slots=4, l2_slots=4))
+        x = states(40, seed=5)
+        vault.commit(x)
+        vault.recall(x[30:31])
+        assert vault.compact(min_hits=1, keep_recent=0) > 0
+        store, stride, homed = vault.store, vault.store.l3.shard_capacity, 0
+        for slab in (store.l1, store.l2):
+            live = np.flatnonzero(slab.home[:slab.high, 0] >= 0)
+            home = slab.home[live]
+            assert (home[:, 0] * stride + home[:, 1] < store.l3.count).all()
+            assert np.array_equal(store.l3.meta_at(home)['uid'].astype(np.int64),
+                                  slab.uid[torch.from_numpy(live)].cpu().numpy())
+            homed += live.size
+        assert homed
+        vault.close()
+
     def test_keep_recent_spares_the_newest(self, tmp_path):
         vault = StateVault(dim=DIM, root=str(tmp_path),
                            budget=TierBudget(dim=DIM, l1_slots=4, l2_slots=4))

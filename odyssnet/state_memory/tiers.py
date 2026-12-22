@@ -971,6 +971,28 @@ class TieredStateStore:
         self.l1.write(target, values, keys, uid, clock, hits=hits, tag=tag,
                       home=locations)
 
+    def compact(self, keep):
+        """
+        Rewrite L3 keeping the records `keep` marks, and point the rows a warm
+        tier holds at where their records moved. A row whose record was pruned
+        becomes fresh again, so it spills instead of writing back to a home
+        that now holds another state.
+        """
+        with self._lock:
+            dropped = self.l3.compact(keep)
+            if dropped:
+                stride = self.l3.shard_capacity
+                moved = np.full(len(keep), -1, dtype=np.int64)
+                moved[keep] = np.arange(int(np.count_nonzero(keep)))
+                for slab in (self.l1, self.l2):
+                    home = slab.home[:slab.high]
+                    live = np.flatnonzero(home[:, 0] >= 0)
+                    flat = moved[home[live, 0] * stride + home[live, 1]]
+                    home[live] = np.where((flat >= 0)[:, None],
+                                          np.stack((flat // stride, flat % stride), 1), -1)
+                self._victims = None
+            return dropped
+
     def flush(self):
         """Push every resident row down to disk, so a restart finds them."""
         # Under the store lock: an I/O worker reads and touches L3 while a

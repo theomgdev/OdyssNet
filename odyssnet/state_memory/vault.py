@@ -622,7 +622,7 @@ class StateVault(nn.Module):
         keep = meta['hits'] >= int(min_hits)
         if keep_recent:
             keep[-int(keep_recent):] = True
-        dropped = self.store.l3.compact(keep)
+        dropped = self.store.compact(keep)
         if dropped:
             self.index.mark_dirty()
             self.index.refresh(force=True)
