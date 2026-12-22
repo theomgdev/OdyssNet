@@ -249,7 +249,9 @@ def plan_memory(rows=0, dim=0, device='cpu', root=None, trainable=True,
                  'l1_bytes': int(v1), 'l2_bytes': int(v2)}
 
     l1 = min(max(0, l1_all - v1), total)
-    l2 = min(max(0, l2_all - v2), total - l1)
+    # A following L1 starts empty, so L2 is sized as if it held the hottest rows;
+    # the table drops what L1 takes from it once L1 grows.
+    l2 = min(max(0, l2_all - v2), total - (0 if follow else l1))
     l3 = total - l1 - l2
     if l3 > 0 and root is None:
         notes.append("table exceeds L1+L2; without a root the rest stays in RAM")

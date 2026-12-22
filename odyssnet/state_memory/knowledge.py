@@ -133,6 +133,7 @@ class KnowledgeTable:
             if share_of(l2_bytes) is not None else parse_bytes(l2_bytes)
         self.l1_rows = min(self.rows, l1 // self.row_bytes)
         self.l2_rows = min(self.rows - self.l1_rows, l2 // self.row_bytes)
+        self._l2_budget = l2   # what L2 gets back when a following L1 shrinks
         self._l1_ids = torch.zeros(0, dtype=torch.long)
         self._l2_ids = torch.zeros(0, dtype=torch.long)
         self._l1 = torch.zeros(0, self.width, dtype=dtype, device=self.device)
@@ -156,7 +157,8 @@ class KnowledgeTable:
         they are resolved.
         """
         l1 = self.l1_rows * self.row_bytes if l1_bytes is None else int(l1_bytes)
-        l2 = self.l2_rows * self.row_bytes if l2_bytes is None else int(l2_bytes)
+        l2 = self._l2_budget if l2_bytes is None else int(l2_bytes)
+        self._l2_budget = l2
         self.l1_rows = min(self.rows, max(0, l1) // self.row_bytes)
         self.l2_rows = min(self.rows - self.l1_rows, max(0, l2) // self.row_bytes)
         self.place()
@@ -241,7 +243,7 @@ class KnowledgeTable:
         want = min(whole, max(0, room - self._need - max(256 << 20, total // 25)))
         if want < held or want - held > max(64 << 20, held // 20) or \
                 held < want == whole:
-            self.resize(l1_bytes=want, l2_bytes=self.l2_rows * self.row_bytes)
+            self.resize(l1_bytes=want)
 
     def write(self, ids, values):
         """
@@ -561,7 +563,7 @@ class KnowledgeTable:
         return {'l1_rows': self.l1_rows, 'l2_rows': self.l2_rows,
                 'l3_rows': self.rows - self.l1_rows - self.l2_rows,
                 'hit_l1': l1 / n, 'hit_l2': l2 / n, 'hit_l3': l3 / n,
-                'row_bytes': self.row_bytes}
+                'row_bytes': self.row_bytes, 'placements': self.gen}
 
     def close(self):
         if self._io is not None:

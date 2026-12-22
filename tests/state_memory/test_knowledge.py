@@ -168,6 +168,17 @@ def test_plan_fills_vram_then_ram_then_disk():
     assert 'L3 disk' in str(p)
 
 
+def test_a_plan_that_follows_the_device_hands_the_share_to_the_table():
+    hw = {'vram': 8 << 30, 'ram': 4 << 30, 'disk': 1 << 40}
+    p = plan_memory(1 << 23, 63, device='cuda', root='x', hardware=hw, vram='30%', ram='1G')
+    kw = p.table_kwargs()
+    # L1 starts empty, so L2 is the whole RAM budget rather than what an
+    # estimate of L1 would leave of the table.
+    assert kw == {'l1_bytes': '30%', 'l2_bytes': 1 << 30}
+    fixed = plan_memory(1 << 23, 63, device='cuda', root='x', hardware=hw, vram='1G')
+    assert fixed.table_kwargs()['l1_bytes'] == 1 << 30
+
+
 # -- the core's knowledge channel --------------------------------------------- #
 
 def test_empty_table_changes_nothing():
