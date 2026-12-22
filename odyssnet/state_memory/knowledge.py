@@ -321,6 +321,8 @@ class KnowledgeTable:
             return staged
         want = batch.uniq[batch.stage_pos]
         for _, ids, rows in pending:
+            if not len(ids):
+                continue        # a step served from L1 alone wrote nothing back
             pos = torch.searchsorted(ids, want).clamp_(max=len(ids) - 1)
             hit = (ids[pos] == want).unsqueeze(1)
             staged = torch.where(hit, rows[pos], staged)

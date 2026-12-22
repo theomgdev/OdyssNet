@@ -99,6 +99,17 @@ def test_pipelined_steps_match_a_serial_table(tmp_path, io_workers, on_disk):
     assert torch.allclose(a.read(torch.arange(1000)), b.read(torch.arange(1000)))
 
 
+def test_a_step_served_from_l1_alone_leaves_the_next_batch_intact():
+    t = table()
+    t.place(torch.arange(1000, 0, -1).float())        # rows 0..99 in L1
+    hot = t.resolve(t.prefetch(torch.randint(0, 100, (2, 4, 2))))
+    addr = torch.randint(500, 1000, (2, 4, 2))
+    nxt = t.prefetch(addr)
+    t.step(hot, t.assemble(hot), torch.ones(len(hot.uniq), DIM))
+    nxt = t.resolve(nxt)
+    assert torch.equal(t.values(nxt, t.assemble(nxt)), t.lookup(addr))
+
+
 def test_accumulate_is_a_count_weighted_mean(tmp_path):
     t = table(tmp_path)
     t.accumulate(torch.tensor([3, 3, 5]), torch.tensor([[1.0] * DIM, [3.0] * DIM, [4.0] * DIM]))
