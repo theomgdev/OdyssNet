@@ -13,6 +13,7 @@ hold across intervening work; `handle.wait()` is where the overlap is spent.
 """
 
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -21,6 +22,30 @@ import torch
 from .shard import ShardedStateStore
 
 _EMPTY_LOC = np.zeros((0, 2), dtype=np.int64)
+
+
+def pinned(shape, dtype=torch.float32, zero=False):
+    """
+    Page-locked host memory of exactly the bytes asked for.
+
+    `torch.empty(pin_memory=True)` goes through a caching allocator that rounds
+    a block up to the next power of two and keeps a freed block for reuse, so a
+    10 GiB tier pins 16 and a resize pins the old size and the new one. A tier
+    lives for the whole run, so it registers a plain allocation instead, which
+    pins what it holds and is unpinned before it is freed.
+    """
+    nbytes = int(np.prod(shape)) * torch.empty(0, dtype=dtype).element_size()
+    if not nbytes:
+        return torch.empty(shape, dtype=dtype)
+    base = (np.zeros if zero else np.empty)(nbytes, dtype=np.uint8)
+    rt = torch.cuda.cudart()
+    err = rt.cudaHostRegister(base.ctypes.data, nbytes, 0)
+    if err != rt.cudaError.success:
+        raise MemoryError(f"could not pin {nbytes:,} bytes of host memory: {err}")
+    # The array frees its buffer after its weak references are cleared, so the
+    # pages are unregistered before they are returned.
+    weakref.finalize(base, rt.cudaHostUnregister, base.ctypes.data)
+    return torch.from_numpy(base).view(dtype).view(*shape)
 
 
 class TierBudget:
@@ -101,9 +126,12 @@ class _Slab:
     def __init__(self, slots, dim, key_dim, device, dtype, pin=False):
         self.slots, self.dim, self.key_dim = slots, dim, key_dim
         self.device, self.dtype = device, dtype
-        opts = dict(device=device, dtype=dtype)
-        self.values = torch.zeros(slots, dim, pin_memory=pin, **opts)
-        self.keys = torch.zeros(slots, key_dim, pin_memory=pin, **opts)
+        if pin:
+            self.values = pinned((slots, dim), dtype, zero=True)
+            self.keys = pinned((slots, key_dim), dtype, zero=True)
+        else:
+            self.values = torch.zeros(slots, dim, device=device, dtype=dtype)
+            self.keys = torch.zeros(slots, key_dim, device=device, dtype=dtype)
         self.uid = torch.zeros(slots, dtype=torch.int64, device=device)
         self.hits = torch.zeros(slots, dtype=torch.int32, device=device)
         self.seen = torch.zeros(slots, dtype=torch.int32, device=device)
@@ -277,8 +305,12 @@ class TransferHandle:
              self.keys, self.meta) = self._future.result()
             self._future = None
         if self.event is not None:
-            torch.cuda.current_stream().wait_event(self.event)
+            here = torch.cuda.current_stream()
+            here.wait_event(self.event)
             self.event = None
+            # Allocated on the side stream: without this, freeing it lets the
+            # next transfer overwrite it while this stream still reads it.
+            self.tensor.record_stream(here)
         return self.tensor
 
     @property
@@ -361,8 +393,8 @@ class TieredStateStore:
         # the arena directly returns pageable memory, which makes
         # `copy_(non_blocking=True)` synchronous without saying so.
         rows = int(staging_rows) if staging_rows else min(self.l2.slots, 65536)
-        self._staging = torch.zeros(max(1, rows), self.dim,
-                                    dtype=torch.float32, pin_memory=pin)
+        self._staging = (pinned((max(1, rows), self.dim), zero=True) if pin else
+                         torch.zeros(max(1, rows), self.dim))
         self._staging_event = None
         # The foreground L2 read has its own pinned pair, so a recall never
         # waits on, or overwrites, a promotion's buffer in flight.
@@ -771,8 +803,14 @@ class TieredStateStore:
                 values[start:start + run], locations[start:start + run],
                 async_)
             parts.append(out)
+        if event is not None:
+            # The join runs here, so it waits for the last upload itself.
+            here = torch.cuda.current_stream()
+            here.wait_event(event)
+            for p in parts:
+                p.record_stream(here)
         # Ordered as `locations` is, so the caller sees one block.
-        return torch.cat(parts, dim=0), event, None, keys, meta
+        return torch.cat(parts, dim=0), None, None, keys, meta
 
     def admit(self, values, keys, locations, meta=None):
         """

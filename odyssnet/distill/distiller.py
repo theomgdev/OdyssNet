@@ -19,6 +19,7 @@ import time
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from ..state_memory.knowledge import knowledge_of
 from ..state_memory.planner import rebalance
@@ -198,34 +199,12 @@ class Distiller:
     def rebalance(self, **kw):
         """
         Re-split the table's and the vault's bytes by what training has read
-        (`odyssnet.state_memory.rebalance`). Batches the loader prefetched
-        point into the old placement, so they are gathered again.
+        (`odyssnet.state_memory.rebalance`). Batches the loader prefetched are
+        gathered again by the table when they are used.
         """
         if not (self.knowledge and self.vault is not None):
             return None
-        pending = []
-        if self._thread is not None:
-            self._stop.set()
-            self._thread.join()
-            self._thread = None
-            while True:
-                try:
-                    pending.append(self._queue.get_nowait())
-                except queue.Empty:
-                    break
-        self.kw.table.drain()
-        split = rebalance(self.kw.table, self.vault, **kw)
-        for b in pending:
-            if not isinstance(b, BaseException):
-                b['knowledge'] = self.kw.table.prefetch(b['addr'], count=False)
-        if self._prefetch:
-            self._stop.clear()
-            self._queue = queue.Queue(maxsize=max(self._prefetch, len(pending)))
-            for b in pending:
-                self._queue.put(b)
-            self._thread = threading.Thread(target=self._loader, daemon=True)
-            self._thread.start()
-        return split
+        return rebalance(self.kw.table, self.vault, **kw)
 
     # -- training ----------------------------------------------------------- #
 
@@ -332,6 +311,56 @@ class Distiller:
         nll = tot['nll'] / n
         return {'kl': tot['kl'] / n, 'nll': nll, 'ppl': math.exp(min(nll, 30.0)),
                 'agree': tot['agree'] / n, 'tokens': tot['n']}
+
+    def read(self, tokens, learn=True):
+        """
+        Read `tokens` (teacher ids) as one stream from a cold state and return
+        its next-token NLL, each chunk scored before anything learns from it.
+        With `learn`, the table rows the text addresses step on that NLL and
+        a wrapping vault commits what it sees; the weights never move, so
+        what is learned is kept by the memory alone.
+        """
+        tok = torch.as_tensor(tokens).long().view(1, -1)
+        if tok.shape[1] < 2:
+            raise ValueError("read needs at least two tokens")
+        learn = bool(learn) and self.knowledge and self.kw.table.trainable
+        dev = self.model.device
+        gap = self.steps_per_chunk // self.seq_len
+        c = self.kw.hasher.context if self.knowledge else 0
+        prefix = torch.full((1, c), -1, dtype=torch.long)
+        was = self.model.training
+        weights = [p for p in self.model.parameters() if p.requires_grad]
+        commit = self._commit(learn)
+        self.model.train(learn)
+        for p in weights:
+            p.requires_grad_(False)
+        tot, n = 0.0, 0
+        try:
+            self.model.reset_state(1)
+            for s in range(0, tok.shape[1] - 1, self.seq_len):
+                chunk = tok[:, s:s + self.seq_len + 1]
+                if self.knowledge:
+                    addr = self.kw.hasher(chunk[:, :-1], prefix=prefix)
+                    self.kw.queue(self.kw.table.prefetch(addr, count=learn))
+                    if c:
+                        prefix = torch.cat((prefix, chunk[:, :-1]), 1)[:, -c:]
+                x, nxt = self.vocab(chunk[:, :-1]), self.vocab(chunk[:, 1:]).to(dev)
+                with torch.set_grad_enabled(learn):
+                    logits, _ = self.model(x.to(dev), steps=x.shape[1] * gap)
+                    nll = F.cross_entropy(logits.flatten(0, 1).float(), nxt.flatten(),
+                                          reduction='sum')
+                if learn:
+                    (nll / nxt.numel()).backward()
+                    self.kw.knowledge_step()
+                    self.model.detach_state()
+                tot, n = tot + float(nll), n + nxt.numel()
+        finally:
+            for p in weights:
+                p.requires_grad_(True)
+            self.model.train(was)
+            self._commit(commit)
+        nll = tot / n
+        return {'nll': nll, 'ppl': math.exp(min(nll, 30.0)), 'tokens': n}
 
     def _commit(self, on):
         """Set a wrapping vault's commits on or off; returns the old setting."""

@@ -33,7 +33,8 @@ import torch
 import torch.nn as nn
 
 from .context import ContextHasher
-from .tiers import TransferHandle
+from .planner import budget_bytes, parse_bytes, probe_hardware, share_of
+from .tiers import TransferHandle, pinned
 
 _NP = {torch.float32: np.float32, torch.float16: np.float16,
        torch.bfloat16: np.uint16}
@@ -51,7 +52,7 @@ class KnowledgeBatch:
 
     __slots__ = ('shape', 'uniq', 'inverse', 'hot_pos', 'hot_slot', 'stage_pos',
                  'stage_in_l2', 'stage_l2', 'stage_l3', 'handle', 'counts',
-                 'after')
+                 'after', 'gen', 'addresses')
 
     def __init__(self, **kw):
         for k, v in kw.items():
@@ -67,8 +68,13 @@ class KnowledgeTable:
         dim (int): Width of a row.
         root (str, optional): Directory for the disk tier. `None` keeps L3 in
             host RAM, which is the same code path with a smaller ceiling.
-        l1_bytes (int): Device budget. Rows that fit are the hottest ones.
-        l2_bytes (int): Pinned host budget, for the next hottest.
+        l1_bytes: Device budget, for the hottest rows. Bytes (`2 << 30` or
+            `'2G'`), or a share of the card (`'max'`, `'80%'`) that this
+            process may fill: L1 then starts empty and, once a step has shown
+            what the run itself needs, grows into what is left
+            (`after_step`), and shrinks if the card fills up.
+        l2_bytes: Pinned host budget, for the next hottest. Bytes, or a share
+            of the RAM available now (`'max'` keeps a tenth back for the OS).
         dtype: Storage element type. A trainable table stores float32, since
             row-wise Adagrad's accumulator and small updates need it; a frozen
             one can be float16 or bfloat16 for twice the rows per byte.
@@ -118,12 +124,25 @@ class KnowledgeTable:
         self._recent = []
         self._order = threading.Lock()
         self.lookups = torch.zeros(3, dtype=torch.long)
-        self.l1_rows = min(self.rows, int(l1_bytes) // self.row_bytes)
-        self.l2_rows = min(self.rows - self.l1_rows, int(l2_bytes) // self.row_bytes)
+        # An L1 given as a share of the card follows the device: it starts
+        # empty and `after_step` sizes it once a step has been measured.
+        self._share = share_of(l1_bytes) if self._cuda else None
+        self._need = self._peak = self._steps = 0
+        l1 = 0 if share_of(l1_bytes) is not None else parse_bytes(l1_bytes)
+        l2 = budget_bytes(l2_bytes, probe_hardware('cpu')['ram'], headroom=0.1) \
+            if share_of(l2_bytes) is not None else parse_bytes(l2_bytes)
+        self.l1_rows = min(self.rows, l1 // self.row_bytes)
+        self.l2_rows = min(self.rows - self.l1_rows, l2 // self.row_bytes)
+        self._l2_budget = l2   # what L2 gets back when a following L1 shrinks
         self._l1_ids = torch.zeros(0, dtype=torch.long)
         self._l2_ids = torch.zeros(0, dtype=torch.long)
         self._l1 = torch.zeros(0, self.width, dtype=dtype, device=self.device)
         self._l2 = torch.zeros(0, self.width, dtype=dtype)
+        self._l1_dirty = torch.zeros(0, dtype=torch.bool, device=self.device)
+        self._l2_dirty = torch.zeros(0, dtype=torch.bool)
+        # Bumped by every placement: a batch gathered against an older one
+        # is gathered again when it is resolved.
+        self.gen = 0
         self.place()
 
     # -- placement ---------------------------------------------------------- #
@@ -134,10 +153,12 @@ class KnowledgeTable:
 
         Rows leaving a tier are written back first, so nothing trained is
         lost; a shared memory plan uses this to hand bytes between the table
-        and a vault.
+        and a vault. Batches prefetched before it are gathered again when
+        they are resolved.
         """
         l1 = self.l1_rows * self.row_bytes if l1_bytes is None else int(l1_bytes)
-        l2 = self.l2_rows * self.row_bytes if l2_bytes is None else int(l2_bytes)
+        l2 = self._l2_budget if l2_bytes is None else int(l2_bytes)
+        self._l2_budget = l2
         self.l1_rows = min(self.rows, max(0, l1) // self.row_bytes)
         self.l2_rows = min(self.rows - self.l1_rows, max(0, l2) // self.row_bytes)
         self.place()
@@ -154,6 +175,12 @@ class KnowledgeTable:
         `counts` defaults to the table's own, which harvesting and every lookup
         accumulate. Ties, including an all-zero start, go to the lowest row ids.
         """
+        # Under the lock no prefetch is queued while the tiers move, also from
+        # a loader thread.
+        with self._order:
+            self._place(counts)
+
+    def _place(self, counts):
         self.drain()
         self._write_resident()
         counts = self.counts if counts is None else torch.as_tensor(counts).float()
@@ -169,13 +196,54 @@ class KnowledgeTable:
         # allocated, and rows move in chunks: a resize then needs one L1 of
         # VRAM and one chunk of host staging, not two copies of each tier.
         self._l1 = self._l2 = None
+        if self._cuda:
+            # Return the old L1 to the device, or the cache holds it beside the new one.
+            torch.cuda.empty_cache()
         self._l1 = torch.empty(len(self._l1_ids), self.width, dtype=self.dtype,
                                device=self.device)
-        self._l2 = _empty_host((len(self._l2_ids), self.width), self.dtype, self._cuda)
+        shape = (len(self._l2_ids), self.width)
+        self._l2 = pinned(shape, self.dtype) if self._cuda else torch.empty(shape, dtype=self.dtype)
         for ids, tier in ((self._l1_ids, self._l1), (self._l2_ids, self._l2)):
             for s in range(0, len(ids), _CHUNK):
                 tier[s:s + _CHUNK].copy_(self._l3.index_select(0, ids[s:s + _CHUNK]))
+        self._l1_dirty = torch.zeros(len(self._l1_ids), dtype=torch.bool, device=self.device)
+        self._l2_dirty = torch.zeros(len(self._l2_ids), dtype=torch.bool)
         self._recent.clear()
+        self.gen += 1
+
+    def after_step(self):
+        """
+        Fit an L1 given as a share of the card to what the device has left.
+
+        `KnowledgeOdyssWrapper` calls this after each table step and before
+        each call without gradients, where no gathered batch is waiting on
+        the placement. It measures on the first two calls and every hundredth
+        after: what the run needs is the most it has reserved beyond L1, and
+        L1 takes the share of the card that leaves free, less a margin for
+        the steps not seen yet. It moves only when that differs from L1 by
+        more than a twentieth, when the whole table now fits, or when the card
+        no longer holds it.
+        """
+        if self._share is None:
+            return
+        self._steps += 1
+        if self._steps > 2 and self._steps % 100:
+            return
+        held = self.l1_rows * self.row_bytes
+        peak = torch.cuda.max_memory_reserved(self.device)
+        if peak > self._peak:
+            # The peak rose while L1 held `held`, so the rest is the run's.
+            self._need = max(self._need, peak - held)
+            self._peak = peak
+        free, total = torch.cuda.mem_get_info(self.device)
+        room = free + torch.cuda.memory_reserved(self.device)
+        if self._share < 1:
+            room = min(room, int(total * self._share))
+        whole = self.rows * self.row_bytes
+        want = min(whole, max(0, room - self._need - max(256 << 20, total // 25)))
+        if want < held or want - held > max(64 << 20, held // 20) or \
+                held < want == whole:
+            self.resize(l1_bytes=want)
 
     def write(self, ids, values):
         """
@@ -186,8 +254,9 @@ class KnowledgeTable:
         ids = torch.as_tensor(ids, dtype=torch.long).cpu()
         values = values.detach().to('cpu', self.dtype)
         self._recent.clear()
-        for tier_ids, store in ((self._l1_ids, self._l1), (self._l2_ids, self._l2),
-                                (None, self._l3)):
+        for tier_ids, store, dirty in ((self._l1_ids, self._l1, self._l1_dirty),
+                                       (self._l2_ids, self._l2, self._l2_dirty),
+                                       (None, self._l3, None)):
             if tier_ids is None:
                 keep = torch.ones(len(ids), dtype=torch.bool)
                 pos = ids
@@ -196,6 +265,8 @@ class KnowledgeTable:
                 pos = pos[keep]
             if keep.any():
                 store[pos.to(store.device), :self.dim] = values[keep].to(store.device)
+                if dirty is not None:
+                    dirty[pos.to(dirty.device)] = True
             ids, values = ids[~keep], values[~keep]
             if not len(ids):
                 break
@@ -225,9 +296,16 @@ class KnowledgeTable:
         return self.values(batch, self.assemble(batch))[:, 0]
 
     def _write_resident(self):
-        for ids, tier in ((self._l1_ids, self._l1), (self._l2_ids, self._l2)):
+        """Write the resident rows that changed since they were placed to L3."""
+        for ids, tier, dirty in ((self._l1_ids, self._l1, self._l1_dirty),
+                                 (self._l2_ids, self._l2, self._l2_dirty)):
+            # By slices of the tier, so the device holds no gathered copy of it;
+            # only the rows that changed reach the memory map.
             for s in range(0, len(ids), _CHUNK):
-                self._l3.index_copy_(0, ids[s:s + _CHUNK], tier[s:s + _CHUNK].cpu())
+                m = dirty[s:s + _CHUNK].cpu()
+                if m.any():
+                    self._l3.index_copy_(0, ids[s:s + _CHUNK][m], tier[s:s + _CHUNK].cpu()[m])
+            dirty.zero_()
 
     # -- lookup ------------------------------------------------------------- #
 
@@ -250,7 +328,11 @@ class KnowledgeTable:
         return self.values(batch, self.assemble(batch))
 
     def resolve(self, batch):
-        return batch.result() if isinstance(batch, _Pending) else batch
+        batch = batch.result() if isinstance(batch, _Pending) else batch
+        if batch.gen != self.gen:
+            # Gathered against a placement that has since moved; counted once.
+            batch = self.resolve(self.prefetch(batch.addresses, count=False))
+        return batch
 
     def _prepare(self, addresses, after, count=True):
         uniq, inverse, occur = torch.unique(addresses.reshape(-1),
@@ -290,7 +372,7 @@ class KnowledgeTable:
         return KnowledgeBatch(shape=tuple(addresses.shape), handle=handle,
                               stage_in_l2=m2, stage_l2=stage_l2,
                               stage_l3=stage_l3, counts=occur, after=after,
-                              **dev)
+                              gen=self.gen, addresses=addresses, **dev)
 
     @staticmethod
     def _member(ids, query):
@@ -303,6 +385,11 @@ class KnowledgeTable:
     def assemble(self, batch):
         """Rows `(U, width)` for a batch's unique addresses, on the device."""
         staged = self._patch(batch, batch.handle.wait())
+        if self._cuda:
+            here = torch.cuda.current_stream()
+            for t in (batch.uniq, batch.inverse, batch.hot_pos, batch.hot_slot,
+                      batch.stage_pos):
+                t.record_stream(here)
         rows = torch.empty(len(batch.uniq), self.width, dtype=self.dtype,
                            device=self.device)
         rows[batch.hot_pos] = self._l1[batch.hot_slot]
@@ -320,6 +407,8 @@ class KnowledgeTable:
             return staged
         want = batch.uniq[batch.stage_pos]
         for _, ids, rows in pending:
+            if not len(ids):
+                continue        # a step served from L1 alone wrote nothing back
             pos = torch.searchsorted(ids, want).clamp_(max=len(ids) - 1)
             hit = (ids[pos] == want).unsqueeze(1)
             staged = torch.where(hit, rows[pos], staged)
@@ -340,6 +429,9 @@ class KnowledgeTable:
         """
         if not self.trainable:
             raise RuntimeError("this table is frozen")
+        if batch.gen != self.gen:
+            raise RuntimeError("the table was re-placed between this batch's "
+                               "forward and its step")
         # Re-read before updating: with gradient accumulation an earlier call's
         # step may have changed rows this call gathered.
         rows = rows.clone()
@@ -354,6 +446,7 @@ class KnowledgeTable:
 
         if len(batch.hot_slot):
             self._l1.index_copy_(0, batch.hot_slot, new[batch.hot_pos])
+            self._l1_dirty[batch.hot_slot] = True
         out = new[batch.stage_pos]
         if self._cuda and len(batch.stage_pos):
             host = _empty_host(out.shape, self.dtype, True)
@@ -379,6 +472,7 @@ class KnowledgeTable:
             event.synchronize()
         if len(l2_slots):
             self._l2.index_copy_(0, l2_slots, host[in_l2])
+            self._l2_dirty[l2_slots] = True
         if len(l3_rows):
             self._l3.index_copy_(0, l3_rows, host[~in_l2])
 
@@ -443,15 +537,22 @@ class KnowledgeTable:
         out.save(getattr(self, 'manifest', {}).get('extra'))
         return out
 
-    def merge(self, other, chunk=1 << 16):
+    def merge(self, other, chunk=1 << 16, translator=None):
         """
         Fold `other` into this table, row by row, weighted by each side's
         counts: two tables harvested or trained on different text become one
-        that knows both. Both must share rows, width and — for the result to
-        mean anything — hasher and projection.
+        that knows both. Both must share rows and — for the result to mean
+        anything — hasher and projection.
+
+        A table harvested from another teacher has another projection;
+        `translator` (`StateTranslator.between(other, self)`) carries its
+        rows into this one's first. Merged into an empty table, that is a
+        translated copy. Rows `other` never filled stay out either way.
         """
-        if (other.rows, other.dim) != (self.rows, self.dim):
-            raise ValueError("tables differ in rows or dim")
+        if other.rows != self.rows:
+            raise ValueError("tables differ in rows")
+        if translator is None and other.dim != self.dim:
+            raise ValueError("tables differ in dim; give a translator")
         self.flush()
         other.flush()
         # L3 now holds every row; drop the resident copies so `place` below
@@ -461,7 +562,9 @@ class KnowledgeTable:
             ca = self.counts[s:s + chunk].unsqueeze(1)
             cb = other.counts[s:s + chunk].unsqueeze(1)
             va = self._l3[s:s + chunk, :self.dim].float()
-            vb = other._l3[s:s + chunk, :self.dim].float()
+            vb = other._l3[s:s + chunk, :other.dim].float()
+            if translator is not None:
+                vb = torch.where(cb > 0, translator(vb), torch.zeros(()))
             tot = ca + cb
             merged = torch.where(tot > 0, (ca * va + cb * vb) / tot.clamp_min(1e-12), va)
             self._l3[s:s + chunk, :self.dim] = merged.to(self.dtype)
@@ -474,7 +577,7 @@ class KnowledgeTable:
         return {'l1_rows': self.l1_rows, 'l2_rows': self.l2_rows,
                 'l3_rows': self.rows - self.l1_rows - self.l2_rows,
                 'hit_l1': l1 / n, 'hit_l2': l2 / n, 'hit_l3': l3 / n,
-                'row_bytes': self.row_bytes}
+                'row_bytes': self.row_bytes, 'placements': self.gen}
 
     def close(self):
         if self._io is not None:
@@ -590,6 +693,11 @@ class KnowledgeOdyssWrapper(nn.Module):
 
     def forward(self, x_input, steps=1, current_state=None, return_sequence=True,
                 knowledge=None):
+        learn = self.training and self.table.trainable and torch.is_grad_enabled()
+        if not learn and not self._pending:
+            # Nothing gathered waits on the placement, so an L1 that follows
+            # the device may move here; inference never reaches a table step.
+            self.table.after_step()
         if knowledge is None:
             knowledge, self._queued = self._queued, None
         if knowledge is None:
@@ -597,7 +705,7 @@ class KnowledgeOdyssWrapper(nn.Module):
         batch = self.table.resolve(knowledge)
         rows = self.table.assemble(batch)
         vals = rows[:, :self.table.dim].float()
-        if self.training and self.table.trainable and torch.is_grad_enabled():
+        if learn:
             vals.requires_grad_(True)
             self._pending.append((batch, rows, vals))
         extra = self.reader(vals[batch.inverse])
@@ -628,6 +736,7 @@ class KnowledgeOdyssWrapper(nn.Module):
             if vals.grad is not None:
                 self.table.step(batch, rows, vals.grad, grad_scale)
         self._pending.clear()
+        self.table.after_step()
 
     def reset_state(self, batch_size=1):
         self.model.reset_state(batch_size)

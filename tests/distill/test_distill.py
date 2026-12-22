@@ -187,3 +187,34 @@ def test_evaluate_without_held_out_chunks_raises(tmp_path):
     d = Distiller(student, cache, seq_len=16, batch_size=4, eval_tokens=10, log=None)
     with pytest.raises(ValueError):
         d.evaluate()
+
+
+def test_read_learns_a_text_into_the_table_alone(tmp_path):
+    """A student that reads harvested rows meets a text whose rows are empty:
+    one read with no teacher puts back most of what the harvest gave."""
+    toks, teacher, _ = world(8000)
+    t = KnowledgeTable(1 << 12, 8, lr=0.3)
+    h = ContextHasher(t.rows, orders=(2,), heads=1)
+    cache, _ = run_teacher(teacher, toks, str(tmp_path / 'c'), k=4, window=200,
+                           table=t, hasher=h, log_every=0)
+    set_seed(0)
+    student = KnowledgeOdyssWrapper(
+        OdyssNet(24, input_ids=list(range(6)), output_ids=list(range(6, 12)), vocab_size=V),
+        t, h)
+    d = Distiller(student, cache, seq_len=16, batch_size=4, lr=3e-3, eval_tokens=800,
+                  log=None)
+    d.train(steps=60, log_every=0)
+    text = toks[-400:]
+    harvested = d.read(text, learn=False)['nll']
+    rows = torch.unique(h(text.view(1, -1)))
+    t.write(rows, torch.zeros(len(rows), t.dim))
+    weights = {k: v.clone() for k, v in student.state_dict().items()}
+    seen = t.counts.clone()
+    empty = d.read(text, learn=False)
+    assert torch.equal(t.counts, seen) and empty['tokens'] == 399
+    assert d.read(text, learn=False)['nll'] == pytest.approx(empty['nll'])
+    d.read(text)
+    learned = d.read(text, learn=False)['nll']
+    assert empty['nll'] > harvested + 1.0 and learned < harvested + 0.2
+    assert all(torch.equal(v, student.state_dict()[k]) for k, v in weights.items())
+    assert all(p.requires_grad for p in student.parameters()) and student.training

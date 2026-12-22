@@ -33,7 +33,7 @@ from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper,
                                    KnowledgeTable, plan_memory)
 
 plan = plan_memory(rows=1 << 26, dim=64, device='cuda', root='know/',
-                   reserve_vram=6 << 30)
+                   vram='max', ram='50%')     # the defaults
 print(plan)                                    # what goes to VRAM, RAM, disk
 table = KnowledgeTable(1 << 26, 64, root='know/', device='cuda',
                        **plan.table_kwargs())
@@ -59,9 +59,27 @@ Placement is by count (`place(counts)`), each row lives in one tier, and a
 trained row is written back to its tier asynchronously. Token contexts follow a
 power law, so a few percent of rows in L1 serve most lookups.
 `plan_memory()` reads free VRAM, available RAM and free disk
-(`probe_hardware`) and splits the table: L1 gets what is left of 90% of free
-VRAM after `reserve_vram` (measure a training step with `measure_peak_vram`),
-L2 half the available RAM, L3 the rest.
+(`probe_hardware`) and splits the table into L1, L2 and L3.
+
+Budgets are given as bytes (`2 << 30`, `'2G'`) or as a share of the device
+(`'max'`, `'30%'`). A share of the card for L1 (`vram=`, or `l1_bytes=` on
+the table) is the most of the card the process may fill, and L1 follows it:
+the table starts with L1 empty, and `after_step` — called by the wrapper after
+each table step and before each call without gradients, where no gathered
+batch depends on the placement — measures the most the run has reserved
+beyond L1 and grows L1 into what is left, less a margin (4% of the card, at
+least 256 MiB). It measures on the first two calls and every hundredth after,
+and shrinks L1 when the card fills up. Nothing has to be reserved by hand, and
+the same script fills an 8 GB card and an 80 GB one. A share of RAM for L2
+(`ram=`) is taken from the RAM available when the table is built; `'max'`
+keeps a tenth back, since pinned pages cannot be swapped. L2 is pinned at
+exactly its size, outside torch's caching allocator, which would round it up
+to a power of two.
+
+Moving the tiers between steps is safe and costs what changed: a placement
+bumps `table.gen`, a batch prefetched against an older placement is gathered
+again when it is resolved, and only rows trained or written since they were
+placed are written back to L3.
 
 ### One budget with a StateVault
 
@@ -75,7 +93,7 @@ tiers behind the prefetch. Without `vault_states` the vault gets the store's
 own defaults (64 MiB, 512 MiB) within its share.
 
 ```python
-plan = plan_memory(1 << 26, 64, 'cuda', 'know/', reserve_vram=6 << 30,
+plan = plan_memory(1 << 26, 64, 'cuda', 'know/',
                    vault_dim=core.num_neurons, vault_states=200_000)
 table = KnowledgeTable(1 << 26, 64, root='know/', device='cuda', **plan.table_kwargs())
 vault = StateVault(core.num_neurons, root='vault/', budget=plan.vault_budget(),
@@ -132,7 +150,7 @@ TeacherCache ──► Distiller ──► student core + reader + table rows
 checkpoints whose text decoder `AutoModelForCausalLM` does not map
 (Qwen3.5). `FunctionTeacher` wraps any callable, which is how the tests and the
 knowledge probe use oracles. The end-to-end script is
-`examples/advanced/experiment_distill.py` (`--mode plan|teach|train|eval|gen`,
+`examples/advanced/experiment_distill.py` (`--mode plan|teach|train|eval|gen|read`,
 `--mode sft|dpo|grpo` to align the student afterwards, and `--mode smoke` for
 the whole loop on CPU).
 
@@ -145,6 +163,18 @@ the whole loop on CPU).
 - `table.merge(other)` folds another table with the same hasher in, row by row,
   weighted by each row's count. Two runs over different corpora, or a harvest
   and a trained table, combine into one.
+- A table harvested from another teacher lives in another basis.
+  `StateTranslator.between(src, dst)` fits an affine map on the rows both
+  tables filled — one hasher gives them the same addresses, so the pairs come
+  free — scores it on a held-out tenth (`.score`: R², cosine), and
+  `dst.merge(src, translator=tr)` folds the translated rows in. `fit(src, dst)`
+  takes any paired states, `save`/`load` keep the map.
+- `distiller.read(tokens)` learns a text into the table at inference time:
+  next-token NLL on the text, row-wise Adagrad on the rows it addresses, the
+  weights frozen, and a wrapping vault committing what it sees. It returns the
+  text's NLL with each chunk scored before it is learned from; `learn=False`
+  only scores. `experiment_distill.py --mode read --text notes.txt` reads a
+  file into a run's table and saves it.
 
 ## Measured
 
@@ -189,19 +219,57 @@ teacher whose template tokens never occur in the distillation corpus maps them
 to the student's UNK, so on a wiki corpus it trains like the plain `role:
 text` format (NLL 4.64 against 4.66).
 
-The same distillation with the memory arms (`--table`, `--vault`,
-`--reserve-vram` / `--ram-fraction`), each from the same harvested table:
+The same distillation with the memory arms (`--table`, `--vault`, `--vram` /
+`--ram`), each from the same harvested table:
 
 | arm | held-out KL / ppl / top-1 | tokens/s | peak VRAM |
 |---|---|---|---|
 | table in L1 | 1.854 / 52.9 / 0.488 | 12,678 | 3.00 GiB |
 | no table | 2.687 / 111.6 / 0.412 | 16,147 | 0.96 GiB |
 | table + vault, rebalance every 250 steps | 1.855 / 53.3 / 0.486 | 11,893 | 3.07 GiB |
-| table 25% L1, 26% L2, 49% L3 | 1.854 / 52.9 / 0.488 | 12,563 | 1.49 GiB |
+| table 25% L1, 26% L2, 49% L3, placed by hand | 1.854 / 52.9 / 0.488 | 12,563 | 1.49 GiB |
+| table, no memory flags (L1 follows the card) | 1.854 / 52.9 / 0.488 | 12,483 | 3.01 GiB |
+| table, `--vram 30% --ram 0.52G` (49% L1, 26% L2) | 1.854 / 52.9 / 0.488 | 12,110 | 2.27 GiB |
 
-The tiered table trains bit-identically to the table in L1; 84% of lookups hit
-L1 and 0.001% reach L3. The L3 file was served from the OS page cache on a
+Every tiered table trains bit-identically to the table in L1. Placed by hand,
+84% of lookups hit L1 and 0.001% reach L3. With no flags the table moved
+itself into VRAM after the first step; held to 30% of the card (2.4 GiB) it
+took 49% of the rows into L1, served 98.5% of lookups from there, and stayed
+at 2.27 GiB. Those two ran with 3 GB of the card held by other applications. The L3 file was served from the OS page cache on a
 machine with 40 GB of free RAM, so a cold disk is not measured.
+
+A table from a bigger teacher, read by the same student with no retraining:
+Qwen3.5-2B harvested over the same 4M tokens on the run's hasher, translated
+into the student's table by `StateTranslator.between` (R² 0.75, cosine 0.87 on
+held-out rows), and evaluated on the run's held-out KL to the 0.8B teacher.
+
+| table the student reads | held-out KL / NLL / top-1 |
+|---|---|
+| its own, trained | 1.854 / 3.968 / 0.488 |
+| the 0.8B harvest, untrained | 1.870 / 3.993 / 0.477 |
+| none | 2.687 / — / 0.412 |
+| the 2B harvest, untranslated | 8.504 / 10.346 / 0.031 |
+| the 2B harvest, translated | 2.189 / 4.215 / 0.423 |
+| its own merged with the translated 2B | 1.886 / 3.966 / 0.478 |
+
+Translated, the bigger teacher's rows recover 60% of what the student's own
+table gives over no table; untranslated they are worse than nothing.
+
+Reading at inference time (`distiller.read`, the same student and table): a
+4,096-token stretch of held-out text, read with no teacher and the weights
+frozen, against another held-out stretch it never read.
+
+| reads of text A | NLL on A | NLL on B (unread) |
+|---|---|---|
+| 0 | 4.282 | 4.252 |
+| 1 | 3.473 | 4.206 |
+| 2 | 3.053 | 4.203 |
+| 3 | 2.755 | 4.207 |
+
+The first read also scores 4.217 on A as it goes, below the 4.282 of a cold
+read, since later chunks find rows earlier chunks wrote. The whole probe, ten
+passes over 4,096 tokens plus copying and opening the 2 GB table, took 46 s
+at a 3.1 GB VRAM peak.
 
 ## Not claimed
 
@@ -212,5 +280,12 @@ machine with 40 GB of free RAM, so a cold disk is not measured.
 - A vault beside the table did not change held-out KL on a 2,000-step run
   (two runs: 1.844 and 1.855 against 1.854). Longer runs and tasks that recall
   earlier context are not measured.
+- The translated 2B table is scored against the 0.8B teacher the student was
+  distilled from, which favours the 0.8B rows. Whether the 2B rows carry
+  knowledge the 0.8B ones lack is not separated: merged with the student's own
+  table, NLL on the corpus moves from 3.968 to 3.966.
+- Reading lowers NLL on the text read; that is memory of the text. Whether
+  it answers questions about what was read, phrased differently, is not
+  measured.
 - Hash collisions share a row; more rows or more heads dilute them, and no
   collision handling beyond that exists.

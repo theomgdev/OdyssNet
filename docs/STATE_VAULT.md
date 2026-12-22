@@ -225,6 +225,17 @@ its next state. On the 4-core CPU this was measured on, even that loses (0.87x,
 the core for the same cores; the overlap it exists for needs a separate copy
 engine, and the GPU figure has to be re-measured with this code.
 
+## Moving memory between vaults
+
+`vault.states()` yields every distinct state once, as host `(values, tags)`
+chunks; a resident copy wins over its older disk record. `vault.absorb(other)`
+commits all of them through the ordinary novelty gate, so states both vaults
+hold merge rather than duplicate, and returns `(written, merged)`. Across
+cores, `absorb(other, translator=tr)` maps each state first, with a
+`StateTranslator` fitted on the two cores' states for the same inputs. States
+are re-filed under their own keys with no hits: a key is a projection of the
+state, and the other vault's projection means nothing here.
+
 ## What this is and is not
 
 Built and measured: real three-tier storage, real `mmap` persistence across

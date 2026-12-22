@@ -112,10 +112,20 @@ Tipli sorulara tek geçişte cevap veren bir karar katmanı eğitim bağlamları
 
 **Gösterdiği:** sonucun çoğu tablodan geliyor (tablosuz KL 2.69, tabloyla 1.85). VRAM, RAM ve diske yayılmış bir tablo, VRAM'deki tabloyla bit bit aynı eğitiliyor; hız %1 düşük, zirve VRAM yarı yarıya. Disk dosyası sayfa önbelleğinden okundu, yani soğuk disk ölçülmedi. Tablonun yanındaki kasa 2.000 adımda ölçülebilir bir şey katmadı ve hızın %6'sına mal oldu; yeniden dengeleme ona 10.700 durumunun kullandığının yaklaşık on iki katı bayt verdi. Koşu, `resize`'ın tablonun L1'inden iki kopya tuttuğunu buldu; bu, kasa kolunun zirve VRAM'ini 4.24 GiB'a çıkardı. 4.5.1 bunu düzeltiyor.
 
+## 13. Kendini yerleştiren bellek, öğretmenler arası tablolar, çıkarım sırasında okuma (4.6.0, 22 Aralık 2026)
+
+Ayrıntılı anlatım: [runs/2026-12-22-autopilot-translation-reading_TR.md](runs/2026-12-22-autopilot-translation-reading_TR.md). Bulgu 11 ile aynı öğretmen geçişi ve öğrenci.
+
+- **Pay olarak bütçeler.** Hiç bellek bayrağı olmadan L1 kartı izledi ve iki adımdan sonra 8,4M satırın tamamını aldı; `--vram 30% --ram 0.52G` ile tutulduğunda satırların %49'unu aldı, aramaların %98,5'ini VRAM'den karşıladı ve 2.27 GiB'da tepe yaptı. İkisi de VRAM'deki tabloyla bit bit aynı eğitiyor (KL 1.8536); 12.678'e karşı 12.483 ve 12.110 token/s.
+- **Öğretmenler arası tablolar.** İki tablonun da doldurduğu satırlar üzerinde uydurulan afin bir dönüşümle (held-out R² 0.75) çevrilen bir Qwen3.5-2B hasadını, 0.8B öğrenci yeniden eğitilmeden KL 2.19 ile okuyor; tablosuz 2.69, kendi tablosuyla 1.85: tablo kazancının %60'ı. Çevrilmeden 8.50.
+- **Çıkarım sırasında okuma.** Ağırlıklar donukken 4.096 held-out tokenın tek okuması NLL'lerini 4.28'den 3.47'ye, üç okuma 2.76'ya indiriyor; okunmayan held-out metin 4.25'ten 4.21'e gidiyor.
+- Önceden getirme hattındaki bir yan stream yarışı, başka bir süreç kartı yüklerken 4 test koşusunun 3'ünü durdurdu; düzeltildi.
+
 ## Açık sorular
 
 - Tablo gerçek metinde dışarıda tutulan KL'yi 2.69'dan 1.85'e indiriyor. Bu öğretmenin bilgisi mi, yoksa n-gram istatistikleri mi?
 - Soğuk diskten akan ya da RAM'den büyük bir tablo hızını koruyor mu? RAM'den ve sayfa önbelleğindeki bir dosyadan akmak GPU'da %1'e mal oluyor.
 - Kalite ve hız çekirdek boyutuyla (10M ile 1B arası), derlem boyutuyla ve düşünme adımlarıyla nasıl ölçekleniyor?
-- Farklı derlemlerden ya da öğrencilerden gelen tabloları birleştirmek, çekirdeği yeniden eğitmeden bilgi ekliyor mu?
+- Büyük bir öğretmenin çevrilmiş tablosu yeniden eğitmeden okunabiliyor. Öğrencinin kendi tablosunda olmayan bilgi taşıyor mu, öğrencinin öğretmeni dışında bir ölçüte karşı?
+- Bir metni okumak NLL'sini düşürüyor. Öğrencinin onun hakkındaki sorulara cevap vermesini sağlıyor mu?
 - Tablonun yanındaki kasa 2.000 adımlık damıtmada bir şey katmadı. Daha uzun koşularda ya da önceki bağlamın tekrar ettiği metinde katıyor mu? Ortak bütçedeki tabanı her katmanın bir payı yerine tuttuğu şeye göre mi belirlenmeli?

@@ -51,6 +51,7 @@ The long-range hypothesis is in the main README: a model that thinks for more st
 | Tables streaming from RAM and disk on a GPU | measured: bit-identical, 1% slower, half the VRAM; cold disk not measured |
 | Larger cores, longer corpora, a table-off comparison at LLM scale | next |
 | One memory planner for knowledge tables and StateVault | built in 4.5.0, measured on a GPU in 4.5.1: the vault added nothing in 2,000 steps |
+| Memory that places itself; tables across teachers; reading at inference time | done in 4.6.0: no flags fill the card; a translated 2B table gives 60% of the table's gain; one read of a text cuts its NLL by 0.8 |
 | P2P state sharing | later |
 
 See [FINDINGS.md](FINDINGS.md) for the numbers behind each line.

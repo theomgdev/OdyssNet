@@ -16,6 +16,9 @@ knowledge table spread over VRAM, RAM and disk.
     python experiment_distill.py --mode eval --run runs/qwen
     python experiment_distill.py --mode gen  --run runs/qwen --prompt "Once upon a time"
 
+    # learn a document into the table at inference time; the weights stay put
+    python experiment_distill.py --mode read --run runs/qwen --text notes.txt
+
     # 5. align it (optional): instructions, preference pairs, the teacher as judge
     python experiment_distill.py --mode sft  --run runs/qwen \\
         --sft-data HuggingFaceH4/ultrachat_200k --split train_sft --steps 3000
@@ -49,7 +52,7 @@ from odyssnet.distill import (Distiller, FunctionTeacher, HFTeacher, TeacherCach
                               VocabMap, run_teacher)
 from odyssnet.state_memory import (ContextHasher, KnowledgeOdyssWrapper,
                                    KnowledgeTable, StatefulOdyssWrapper, StateVault,
-                                   plan_memory)
+                                   parse_bytes, plan_memory)
 
 DEFAULTS = dict(
     # student core
@@ -60,13 +63,6 @@ DEFAULTS = dict(
     k=32, student_vocab=16384, seq_len=64, batch=32, temperature=1.0,
     hard_weight=0.1, cold_start_every=32, eval_tokens=1 << 18,
 )
-
-
-def size(text):
-    """'64M' -> 67108864."""
-    text = str(text).strip().upper()
-    mult = {'K': 1 << 10, 'M': 1 << 20, 'G': 1 << 30}.get(text[-1:], 1)
-    return int(float(text.rstrip('KMG')) * mult)
 
 
 # -- corpus ---------------------------------------------------------------------- #
@@ -112,9 +108,8 @@ def tokenize(tokenizer, args, limit):
 
 def memory_plan(cfg, root, device, vault=False, vault_states=None):
     """One budget for the table and, with `vault`, the StateVault beside it."""
-    return plan_memory(size(cfg['rows']), cfg['dim'], device, root,
-                       reserve_vram=cfg.get('reserve_vram', 0),
-                       ram_fraction=cfg.get('ram_fraction') or 0.5,
+    return plan_memory(parse_bytes(cfg['rows']), cfg['dim'], device, root,
+                       vram=cfg.get('vram') or 'max', ram=cfg.get('ram') or '50%',
                        vault_dim=cfg['neurons'] if vault else None,
                        vault_states=vault_states)
 
@@ -125,13 +120,13 @@ def table_for(cfg, run, device, mode='w', plan=None, root=None):
     print(plan)
     if mode == 'r':
         return KnowledgeTable.open(root, device=device, **plan.table_kwargs())
-    return KnowledgeTable(size(cfg['rows']), cfg['dim'], root=root, lr=cfg['table_lr'],
+    return KnowledgeTable(parse_bytes(cfg['rows']), cfg['dim'], root=root, lr=cfg['table_lr'],
                           device=device, **plan.table_kwargs())
 
 
 def hasher_for(cfg):
     orders = tuple(int(o) for o in str(cfg['orders']).split(','))
-    return ContextHasher(size(cfg['rows']), orders=orders, heads=cfg['heads'], seed=0)
+    return ContextHasher(parse_bytes(cfg['rows']), orders=orders, heads=cfg['heads'], seed=0)
 
 
 def student_for(cfg, vocab_size, device):
@@ -163,9 +158,7 @@ def open_run(run, device, table_mode='r', weights=None, args=None):
         cfg = json.load(f)
     if args is not None:
         # Memory placement is this machine's, not the run's: an arm may move it.
-        if getattr(args, 'reserve_vram', None):
-            cfg['reserve_vram'] = size(args.reserve_vram)
-        cfg['ram_fraction'] = getattr(args, 'ram_fraction', None)
+        cfg['vram'], cfg['ram'] = getattr(args, 'vram', None), getattr(args, 'ram', None)
     use_table = bool(cfg['dim']) and getattr(args, 'table', 'on') != 'off'
     use_vault = getattr(args, 'vault', 'off') == 'on'
     out = out_dir(args) if args is not None else run
@@ -209,8 +202,6 @@ def open_run(run, device, table_mode='r', weights=None, args=None):
 
 def mode_plan(args):
     cfg = {**DEFAULTS, **{k: v for k, v in vars(args).items() if v is not None}}
-    cfg['reserve_vram'] = size(args.reserve_vram or 0)
-    cfg['ram_fraction'] = args.ram_fraction
     print(memory_plan(cfg, args.run or '.', args.device, vault=args.vault == 'on',
                       vault_states=args.vault_states))
 
@@ -219,7 +210,6 @@ def mode_teach(args, teacher=None, tokens=None, tokenizer_name=None):
     cfg = {**DEFAULTS, **{k: v for k, v in vars(args).items()
                           if v is not None and k in DEFAULTS}}
     cfg['teacher'] = tokenizer_name or args.teacher
-    cfg['reserve_vram'] = size(args.reserve_vram or 0)
     os.makedirs(args.run, exist_ok=True)
     if teacher is None:
         import transformers
@@ -228,7 +218,7 @@ def mode_teach(args, teacher=None, tokens=None, tokenizer_name=None):
         if os.path.exists(tokens_path):
             tokens = np.load(tokens_path)
         else:
-            tokens = tokenize(tok, args, size(args.tokens))
+            tokens = tokenize(tok, args, parse_bytes(args.tokens))
             np.save(tokens_path, tokens)
         print(f"corpus: {len(tokens):,} teacher tokens")
         teacher = HFTeacher(args.teacher, device=args.device,
@@ -281,6 +271,24 @@ def mode_gen(args, decode=None, encode=None):
     ids = d.generate(encode(args.prompt), length=args.length,
                      temperature=args.sample_temperature)
     print(args.prompt + decode(ids))
+
+
+def mode_read(args, tokens=None):
+    """Learn a text into the table with the weights frozen; its NLL before and after."""
+    cfg, d = open_run(args.run, args.device, weights=args.weights, args=args)
+    if not d.knowledge:
+        sys.exit("reading learns into the table; this run has none")
+    if tokens is None:
+        import transformers
+        tok = transformers.AutoTokenizer.from_pretrained(cfg['teacher'])
+        tokens = tokenize(tok, args, parse_bytes(args.tokens))
+    before = d.read(tokens, learn=False)
+    for _ in range(args.passes):
+        d.read(tokens)
+    after = d.read(tokens, learn=False)
+    d.kw.table.save()
+    print(f"read {before['tokens']:,} tokens  nll {before['nll']:.4f} -> {after['nll']:.4f}")
+    return before, after
 
 
 # -- alignment ------------------------------------------------------------------- #
@@ -504,6 +512,8 @@ def mode_smoke(args):
         mode_train(smoke)
         mode_gen(smoke, encode=lambda s: tokens[:6].tolist(),
                  decode=lambda ids: ' ' + ' '.join(map(str, ids)))
+        before, after = mode_read(smoke, tokens=tokens[-600:])
+        assert after['nll'] < before['nll'], (before, after)
         # The memory arms on the same teacher pass: no table, and table + vault
         # sharing one budget, each in its own directory.
         for name, arm in (('no_table', {'table': 'off'}),
@@ -538,8 +548,8 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--mode', default='smoke',
-                   choices=['plan', 'teach', 'train', 'eval', 'gen', 'sft', 'dpo', 'grpo',
-                            'smoke'])
+                   choices=['plan', 'teach', 'train', 'eval', 'gen', 'read', 'sft', 'dpo',
+                            'grpo', 'smoke'])
     p.add_argument('--run', default=None, help='run directory')
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     g = p.add_argument_group('teacher pass')
@@ -557,9 +567,12 @@ def parse_args():
         kind = type(val) if not isinstance(val, bool) else (lambda s: s.lower() in ('1', 'true', 'yes'))
         g.add_argument('--' + key.replace('_', '-'), type=kind, default=None,
                        help=f'default {val}')
-    g.add_argument('--reserve-vram', default=None, help='bytes kept free of L1, e.g. 6G')
-    g.add_argument('--ram-fraction', type=float, default=None,
-                   help='share of available RAM pinned for L2 (default 0.5)')
+    g.add_argument('--vram', default=None,
+                   help="table L1: a share of the card it fills once a step is measured "
+                        "('max', '60%%'), or bytes ('2G'); default max")
+    g.add_argument('--ram', default=None,
+                   help="pinned RAM for L2: a share of available RAM ('max', '50%%') "
+                        "or bytes; default 50%%")
     g = p.add_argument_group('memory arms (train, eval, gen, align)')
     g.add_argument('--table', choices=('on', 'off'), default='on',
                    help='read the knowledge table (off: the same student without it)')
@@ -606,6 +619,7 @@ def parse_args():
     g.add_argument('--prompt', default='Once upon a time')
     g.add_argument('--length', type=int, default=80)
     g.add_argument('--sample-temperature', type=float, default=0.8)
+    g.add_argument('--passes', type=int, default=1, help='times read goes over --text')
     args = p.parse_args()
     if args.mode not in ('plan', 'smoke') and not args.run:
         p.error('--run is required')
@@ -627,7 +641,7 @@ def main():
     set_seed(42)
     args = parse_args()
     {'plan': mode_plan, 'teach': mode_teach, 'train': mode_train, 'eval': mode_eval,
-     'gen': mode_gen, 'sft': mode_sft, 'dpo': mode_dpo, 'grpo': mode_grpo,
+     'gen': mode_gen, 'read': mode_read, 'sft': mode_sft, 'dpo': mode_dpo, 'grpo': mode_grpo,
      'smoke': mode_smoke}[args.mode](args)
 
 
