@@ -18,6 +18,7 @@ This folder is the research record of OdyssNet: what the project is trying to bu
 | [runs/2026-12-23-steps-per-token.md](runs/2026-12-23-steps-per-token.md) | `think_gap` at equal tokens |
 | [runs/2026-12-23-state-gate.md](runs/2026-12-23-state-gate.md) | a table read gated by the core's state |
 | [runs/2026-12-23-generation-prefetch.md](runs/2026-12-23-generation-prefetch.md) | guessing the next token's table rows during generation |
+| [runs/2026-12-23-core-table-budget.md](runs/2026-12-23-core-table-budget.md) | memory in the core or in the table, at 4M tokens |
 
 ## Vision
 
@@ -56,7 +57,7 @@ The long-range hypothesis is in the main README: a model that thinks for more st
 | Alignment (SFT, DPO, GRPO) | done; preferences reach unseen prompts (CPU probe) |
 | First real LLM run | done on Dec 19, 2026: Qwen3.5-0.8B into an 18M-parameter core on 8 GB |
 | Tables streaming from RAM and disk on a GPU | measured: bit-identical, 1% slower, half the VRAM; cold disk measured on CPU only (4.8.0) |
-| Larger cores, longer corpora, a table-off comparison at LLM scale | next |
+| Larger cores, longer corpora, a table-off comparison at LLM scale | measured at 4M tokens: the best core has 1,024 neurons and every table helps, 8M rows trained from zero most (KL 2.62 against 2.74); a longer corpus is next |
 | One memory planner for knowledge tables and StateVault | built in 4.5.0, measured on a GPU in 4.5.1: the vault added nothing in 2,000 steps |
 | Memory that places itself; tables across teachers; reading at inference time | done in 4.6.0: no flags fill the card; a translated 2B table gives 60% of the table's gain on text both harvests read; one read of a text cuts its NLL by 0.8, and by 1.9 on a table that had not read it (4.10.0) |
 | Portable memory packs (P2P groundwork, no networking) | done in 4.7.0: the 8.4M-row harvest packs to 1.1 GB and merges into an empty table in 0.9 s |

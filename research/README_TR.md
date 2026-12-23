@@ -18,6 +18,7 @@ Bu klasör OdyssNet'in araştırma kaydıdır: projenin neyi neden kurmaya çal�
 | [runs/2026-12-23-steps-per-token_TR.md](runs/2026-12-23-steps-per-token_TR.md) | eşit tokenda `think_gap` |
 | [runs/2026-12-23-state-gate_TR.md](runs/2026-12-23-state-gate_TR.md) | çekirdeğin durumuna bağlı bir tablo okuması |
 | [runs/2026-12-23-generation-prefetch_TR.md](runs/2026-12-23-generation-prefetch_TR.md) | üretim sırasında sonraki tokenın tablo satırlarını tahmin etmek |
+| [runs/2026-12-23-core-table-budget_TR.md](runs/2026-12-23-core-table-budget_TR.md) | 4M tokenda bellek çekirdekte mi, tabloda mı |
 
 ## Vizyon
 
@@ -56,7 +57,7 @@ Uzun vadeli hipotez ana README'de: daha fazla adım düşünen bir model, kendis
 | Hizalama (SFT, DPO, GRPO) | tamam; tercihler görülmemiş promptlara ulaşıyor (CPU deneyi) |
 | İlk gerçek LLM koşusu | 19 Aralık 2026'da yapıldı: Qwen3.5-0.8B, 8 GB'ta 18M parametreli bir çekirdeğe |
 | GPU'da tabloların RAM ve diskten akması | ölçüldü: bit bit aynı, %1 yavaş, yarı VRAM; soğuk disk yalnızca CPU'da ölçüldü (4.8.0) |
-| Daha büyük çekirdekler, daha uzun derlemler, LLM ölçeğinde tablosuz karşılaştırma | sırada |
+| Daha büyük çekirdekler, daha uzun derlemler, LLM ölçeğinde tablosuz karşılaştırma | 4M tokenda ölçüldü: en iyi çekirdek 1.024 nöronlu ve her tablo yardım ediyor, en çok sıfırdan eğitilen 8M satır (KL 2.74'e karşı 2.62); sırada daha uzun bir derlem var |
 | Bilgi tabloları ve StateVault için tek bellek planlayıcısı | 4.5.0 ile kuruldu, 4.5.1'de GPU'da ölçüldü: kasa 2.000 adımda bir şey katmadı |
 | Kendini yerleştiren bellek; öğretmenler arası tablolar; çıkarım sırasında okuma | 4.6.0'da tamam: bayraksız kart doluyor; çevrilmiş 2B tablosu, iki hasadın da okuduğu metinde tablo kazancının %60'ını veriyor; bir metnin tek okuması NLL'sini 0.8, onu okumamış bir tabloda 1.9 düşürüyor (4.10.0) |
 | Taşınabilir bellek paketleri (P2P'nin zemini, ağ yok) | 4.7.0'da tamam: 8.4M satırlık hasat 1.1 GB'lık bir pakete giriyor ve boş bir tabloya 0.9 sn'de katlanıyor |
