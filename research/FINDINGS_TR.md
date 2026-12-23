@@ -207,11 +207,19 @@ Tam anlatım: [runs/2026-12-23-residual-translator_TR.md](runs/2026-12-23-residu
 - Dönüşüm çoğunlukla afin: 65K'dan 1M çifte dışarıda tutulan R² 0.78, ağla 0.85-0.86. Öğrenci çevrilmiş tabloyu 2.15 yerine KL 2.06'da okuyor; 0.8B hasadının tablosuza göre verdiğinin %79'u, %69'a karşı. `between` ağı yalnız ayrılmış onda birde afin dönüşümü geçtiğinde tutuyor.
 - Başka bir tabanda bırakılmış hasat boş bir tablodan kötü (6.93'e karşı KL 8.14).
 
+## 24. Beş kat metin (23 Aralık 2026)
+
+Tam anlatım: [runs/2026-12-23-scale-20m_TR.md](runs/2026-12-23-scale-20m_TR.md). Qwen3.5-0.8B'den wikisent2'nin rastgele bir örneğinin 20M tokenı, 19 Aralık öğrenci biçimi, her kolda tek değişken, derlenmiş 10.000 adım (yaklaşık bir geçiş).
+
+- Sıfırdan eğitilen satırlar hâlâ en çok karşılık veriyor: tablosuz 1.247'ye karşı dışarıda tutulan KL 1.078; fark 2.500 adımdaki 0.157'den 10.000'de 0.169'a korundu (bayt başına 0.06 bit).
+- 2.048 nöronluk çekirdek 1.024'lüğe yaklaşıyor ve geçmedi (1.247'ye karşı 1.266; 2.500 adımda 0.134 gerideydi).
+- Eğitim metninin hasadı hâlâ zarar veriyor: 4M tokendaki 0.91'e karşı 0.13; token başına üç ek adım hâlâ 0.31 kaybediyor.
+
 ## Açık sorular
 
 - Eğitim metninin hasadı öğrenciye satırlara güvenmeyi öğretiyor; oysa yeni metinde o satırları başka bağlamlar yazmış. Kat dışı (out-of-fold) bir hasat belleğini zararsız korur mu, okumadığı metinde bir hasat hangi külliyat boyutundan itibaren sıfırdan eğitilen satırları geçer?
 - CPU'da soğuk diskten okunan, RAM'den büyük bir tablo aramalarda sayfa önbelleğindekinin 20 katına mal oluyor, önden getirme de bunun yarısından fazlasını 20 ms'lik hesabın arkasına saklıyor. Adımı daha kısa olan bir GPU koşusuna maliyeti ne, paralel disk okumaları bunu düşürür mü?
-- Kalite ve hız derlem boyutuyla nasıl ölçekleniyor? 4M tokenda en iyi çekirdek 1.024 nöronlu, satırlar 8M'de hâlâ karşılığını veriyor ve token başına bir fazladan adım, hiç adımı da üç adımı da geçiyor. Daha uzun bir derlem bunları kaydırır mı, derin açılımları eğitilebilir kılan ne?
+- Kalite ve hız derlem boyutuyla nasıl ölçekleniyor? 20M tokenda 1.024 nöronluk çekirdek 2.048'liğin hâlâ daralan bir farkla önünde, en çok sıfırdan eğitilen satırlar karşılık veriyor ve token başına üç ek adım hâlâ kaybediyor. Büyük çekirdek nerede geçiyor, derin açılımları eğitilebilir kılan ne?
 - 2.5 kat büyük bir öğretmen metni 0.08 bit/bayt daha iyi okuyor ve 4M tokenda 18M'lik bir öğrenciye fazladan bir şey öğretmiyor; çevrilmiş tablosu da derlem NLL'sini kıpırdatmadı. Öğrenci büyüyünce ya da daha çok okuyunca karşılığını verir mi?
 - Eşit parametre bütçesinde, nöron sıkıntısı olan yerde daha geniş ve seyrek bir çekirdek kazanıyor. Bu rekor yapılandırmalarında, ölçekte ve %10'un altında hareketli bir maskeyle (budayıp yeniden büyüterek) geçerli mi?
 - Okumak, küçük bir öğrencinin sentetik bir dünya hakkında başka sözcüklerle cevap vermesini sağlıyor. Damıtılmış bir öğrencinin gerçek metin hakkında cevap vermesini sağlıyor mu?
