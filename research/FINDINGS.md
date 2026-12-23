@@ -200,6 +200,13 @@ Full account: [runs/2026-12-23-bigger-teacher.md](runs/2026-12-23-bigger-teacher
 - The 2B reads the text at 0.85 bits per byte, the 0.8B at 0.93. Their students read it at 1.845 and 1.849 without a table, and 1.812 and 1.806 with 8M rows trained from zero: at 4M tokens the larger teacher teaches an 18M-parameter student nothing more.
 - 0.60 of the best student's 5.32 nats are tokens its 16,384-id vocabulary drops.
 
+## 23. A residual net on the translator (4.13.0, Dec 23, 2026)
+
+Full account: [runs/2026-12-23-residual-translator.md](runs/2026-12-23-residual-translator.md). The Dec 22 2B harvest carried into the 0.8B harvest's basis by `between`, with a net of 1,024 GELU units fitted on top of the affine map to what it leaves over, read by the Dec 19 student on the whole tail.
+
+- The map is mostly affine: held-out R² 0.78, and 0.85-0.86 with the net, from 65K to 1M pairs. The student reads the translated table at KL 2.06 instead of 2.15, 79% of what the 0.8B harvest gives over no table against 69%. `between` keeps the net only when it beats the affine map on the held-out tenth.
+- A harvest left in another basis is worse than an empty table (KL 8.14 against 6.93).
+
 ## Open questions
 
 - A harvest of the training text teaches the student to trust rows that new text finds written by other contexts. Does an out-of-fold harvest keep its memory without the harm, and from what corpus size does a harvest beat rows trained from zero on text it has not read?

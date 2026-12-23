@@ -1,6 +1,7 @@
 """
-StateTranslator: an affine map fitted on paired states, and knowledge tables
-from two teachers made to agree through the rows both have filled.
+StateTranslator: an affine map fitted on paired states, a residual net for
+what it leaves over, and knowledge tables from two teachers made to agree
+through the rows both have filled.
 """
 
 import pytest
@@ -20,8 +21,15 @@ def teachers(seed=0, noise=0.05):
     return a, b + noise * torch.randn(ROWS, 24, generator=g)
 
 
-def filled(values, ids):
-    t = KnowledgeTable(ROWS, values.shape[1])
+def bent(n, seed=0):
+    """One latent seen through a linear view and a saturating one."""
+    g = torch.Generator().manual_seed(seed)
+    z = torch.randn(n, 6, generator=g)
+    return z @ torch.randn(6, 6, generator=g), torch.tanh(1.5 * z) @ torch.randn(6, 4, generator=g)
+
+
+def filled(values, ids, rows=ROWS):
+    t = KnowledgeTable(rows, values.shape[1])
     t.accumulate(ids, values[ids])
     return t
 
@@ -31,6 +39,23 @@ def test_fit_recovers_an_affine_map():
     tr = StateTranslator.fit(b[:3000], a[:3000], ridge=1e-9)
     s = tr.evaluate(b[3000:], a[3000:])
     assert s['r2'] > 0.9999 and s['cosine'] > 0.9999
+
+
+def test_refined_carries_what_the_affine_map_cannot():
+    src, dst = bent(4000)
+    flat = StateTranslator.fit(src[:3000], dst[:3000])
+    deep = flat.refined(src[:3000], dst[:3000], hidden=64, steps=500)
+    r2 = [t.evaluate(src[3000:], dst[3000:])['r2'] for t in (flat, deep)]
+    assert r2[1] > r2[0] + 0.02
+
+
+def test_between_keeps_a_net_that_carries_unseen_rows_better():
+    src, dst = bent(6000)
+    tr = StateTranslator.between(filled(src, torch.arange(6000), rows=6000),
+                                 filled(dst, torch.arange(5000), rows=6000), hidden=64, steps=800)
+    flat = StateTranslator.fit(src[:5000], dst[:5000])
+    unseen = [t.evaluate(src[5000:], dst[5000:])['r2'] for t in (flat, tr)]
+    assert unseen[1] > unseen[0] + 0.02
 
 
 def test_tables_from_two_teachers_agree_after_translation(tmp_path):
@@ -61,11 +86,12 @@ def test_between_refuses_tables_with_too_few_shared_rows():
 
 
 def test_save_load_roundtrip(tmp_path):
-    a, b = teachers()
-    tr = StateTranslator.fit(b, a)
-    tr.save(tmp_path / 'tr.npz')
-    back = StateTranslator.load(tmp_path / 'tr.npz')
-    assert torch.allclose(back(b[:5]), tr(b[:5]))
+    src, dst = bent(1000)
+    flat = StateTranslator.fit(src, dst)
+    for tr in (flat, flat.refined(src, dst, hidden=32, steps=200)):
+        tr.save(tmp_path / 'tr.npz')
+        back = StateTranslator.load(tmp_path / 'tr.npz')
+        assert torch.allclose(back(src[:5]), tr(src[:5]))
 
 
 def vault(dim, root=None, l1=8, l2=8):

@@ -190,9 +190,11 @@ compiling, so it pays on runs longer than about ten minutes.
 - A table harvested from another teacher lives in another basis.
   `StateTranslator.between(src, dst)` fits an affine map on the rows both
   tables filled — one hasher gives them the same addresses, so the pairs come
-  free — scores it on a held-out tenth (`.score`: R², cosine), and
-  `dst.merge(src, translator=tr)` folds the translated rows in. `fit(src, dst)`
-  takes any paired states, `save`/`load` keep the map.
+  free — and a residual net on top of it (1,024 GELU units, 3,000 steps, on
+  `dst`'s device), scores both on a held-out tenth and keeps the net only if it
+  scores better (`.score`: R², cosine); `dst.merge(src, translator=tr)` folds
+  the translated rows in. `fit(src, dst)` takes any paired states and
+  `.refined(src, dst)` adds the net; `save`/`load` keep either.
 - `MemoryPack.write(root, table, hasher, basis=..., vault=..., provenance=...)`
   packs what a run knows into one directory: the table as `export` writes it,
   the vault's states, the hasher's config, the basis the rows live in, any
@@ -298,21 +300,21 @@ machine with 40 GB of free RAM, so a cold disk is not measured.
 
 A table from a bigger teacher, read by the same student with no retraining:
 Qwen3.5-2B harvested over the same 4M tokens on the run's hasher, translated
-into the student's table by `StateTranslator.between` (R² 0.75, cosine 0.87 on
-held-out rows), and evaluated on the run's held-out KL to the 0.8B teacher.
-Both harvests had read that tail.
+into the 0.8B harvest's basis by `StateTranslator.between` (R² 0.86, cosine
+0.93 on held-out rows, with the residual net), and scored on the whole
+262,144-token tail, which both harvests had read
+(`research/runs/2026-12-23-residual-translator.md`).
 
-| table the student reads | held-out KL / NLL / top-1 |
+| table the student reads | held-out KL / NLL over the teacher's vocabulary / bits per byte / top-1 |
 |---|---|
-| its own, trained | 1.854 / 3.968 / 0.488 |
-| the 0.8B harvest, untrained | 1.870 / 3.993 / 0.477 |
-| none | 2.687 / — / 0.412 |
-| the 2B harvest, untranslated | 8.504 / 10.346 / 0.031 |
-| the 2B harvest, translated | 2.189 / 4.215 / 0.423 |
-| its own merged with the translated 2B | 1.886 / 3.966 / 0.478 |
+| its own, trained | 1.863 / 4.665 / 1.583 / 0.478 |
+| the 0.8B harvest, untrained | 1.878 / 4.684 / 1.589 / 0.467 |
+| the 2B harvest, translated | 2.061 / 4.787 / 1.624 / 0.439 |
+| the 2B harvest, untranslated | 8.142 / 10.660 / 3.617 / 0.033 |
+| none (a student trained without one) | 2.743 / 5.449 / 1.849 / 0.397 |
 
-Translated, the bigger teacher's memory of the scored text recovers 60% of
-what the student's own gives over no table; untranslated it is worse than
+Translated, the bigger teacher's memory of the scored text recovers 79% of
+what the 0.8B harvest gives over no table; untranslated it is worse than
 nothing.
 
 What the table knows: the same student trained from other tables, scored on

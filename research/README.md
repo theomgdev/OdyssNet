@@ -20,6 +20,7 @@ This folder is the research record of OdyssNet: what the project is trying to bu
 | [runs/2026-12-23-generation-prefetch.md](runs/2026-12-23-generation-prefetch.md) | guessing the next token's table rows during generation |
 | [runs/2026-12-23-core-table-budget.md](runs/2026-12-23-core-table-budget.md) | memory in the core or in the table, at 4M tokens |
 | [runs/2026-12-23-bigger-teacher.md](runs/2026-12-23-bigger-teacher.md) | a teacher 2.5 times larger, in bits per byte |
+| [runs/2026-12-23-residual-translator.md](runs/2026-12-23-residual-translator.md) | a residual net on the translator between two teachers' tables |
 
 ## Vision
 
@@ -60,7 +61,7 @@ The long-range hypothesis is in the main README: a model that thinks for more st
 | Tables streaming from RAM and disk on a GPU | measured: bit-identical, 1% slower, half the VRAM; cold disk measured on CPU only (4.8.0) |
 | Larger cores, longer corpora, a table-off comparison at LLM scale | measured at 4M tokens: the best core has 1,024 neurons and every table helps, 8M rows trained from zero most (KL 2.62 against 2.74); a longer corpus is next |
 | One memory planner for knowledge tables and StateVault | built in 4.5.0, measured on a GPU in 4.5.1: the vault added nothing in 2,000 steps |
-| Memory that places itself; tables across teachers; reading at inference time | done in 4.6.0: no flags fill the card; a translated 2B table gives 60% of the table's gain on text both harvests read; one read of a text cuts its NLL by 0.8, and by 1.9 on a table that had not read it (4.10.0) |
+| Memory that places itself; tables across teachers; reading at inference time | done in 4.6.0: no flags fill the card; a translated 2B table gives 79% of the harvest's gain on text both harvests read, with the residual net of 4.13.0 (69% affine); one read of a text cuts its NLL by 0.8, and by 1.9 on a table that had not read it (4.10.0) |
 | Portable memory packs (P2P groundwork, no networking) | done in 4.7.0: the 8.4M-row harvest packs to 1.1 GB and merges into an empty table in 0.9 s |
 | A disk budget, and a table larger than RAM | done in 4.8.0: a 77.3 GiB table read cold serves 8,192 lookups in 91 ms on CPU, and the prefetch hides 57% of it behind 20 ms of compute |
 | A sparse core | done in 4.9.0: at an equal synapse budget, 4 times the neurons at 6.25% density gain 2.0pp on neuron-limited MNIST at every seed |
