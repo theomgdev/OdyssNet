@@ -4,6 +4,16 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.13.0] — 2026-12-23
+
+A translator that is not only affine (`research/runs/2026-12-23-residual-translator.md`).
+
+### Added
+- `StateTranslator.refined(src, dst, weight=None, hidden=1024, steps=3000)` adds a residual net to an affine map: one GELU layer on the standardized input, its output layer starting at zero, fitted by Adam to what the map leaves over. `save`/`load` keep it.
+
+### Changed
+- `StateTranslator.between` also fits the net, on the destination table's device, and keeps it only if it scores better on the held-out tenth; `hidden=` and `steps=` size it, and `steps=0` or fewer than 4,096 pairs to fit keep the affine map alone. From the Qwen3.5-2B harvest onto the 0.8B one, held-out R² rises from 0.78 to 0.86 in under 4 s on an RTX 3060 Ti, and the Dec 19 student reads the translated table at KL 2.06 instead of 2.15 on the whole tail: 79% of the 0.8B harvest's gain over no table, against 69%. `MemoryPack.merge_into` fits through `between` and gains the same.
+
 ## [4.12.0] — 2026-12-23
 
 A yardstick that no teacher or vocabulary sets.
