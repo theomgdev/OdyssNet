@@ -200,6 +200,13 @@ Tam anlatım: [runs/2026-12-23-bigger-teacher_TR.md](runs/2026-12-23-bigger-teac
 - 2B metni 0.85, 0.8B 0.93 bit/baytla okuyor. Öğrencileri tablosuz 1.845 ve 1.849, sıfırdan eğitilen 8M satırla 1.812 ve 1.806 bit/baytla okuyor: 4M tokenda büyük öğretmen 18M parametrelik bir öğrenciye fazladan bir şey öğretmiyor.
 - En iyi öğrencinin 5.32 natının 0.60'ı, 16.384 kimlikli sözlüğünün düşürdüğü tokenlar.
 
+## 23. Çevirmenin üstünde bir artık ağ (4.13.0, 23 Aralık 2026)
+
+Tam anlatım: [runs/2026-12-23-residual-translator_TR.md](runs/2026-12-23-residual-translator_TR.md). 22 Aralık'ın 2B hasadı `between` ile 0.8B hasadının tabanına taşınıyor; afin dönüşümün üstüne, onun bıraktığına uydurulmuş 1.024 GELU birimlik bir ağ var; 19 Aralık öğrencisi kuyruğun tamamında okuyor.
+
+- Dönüşüm çoğunlukla afin: 65K'dan 1M çifte dışarıda tutulan R² 0.78, ağla 0.85-0.86. Öğrenci çevrilmiş tabloyu 2.15 yerine KL 2.06'da okuyor; 0.8B hasadının tablosuza göre verdiğinin %79'u, %69'a karşı. `between` ağı yalnız ayrılmış onda birde afin dönüşümü geçtiğinde tutuyor.
+- Başka bir tabanda bırakılmış hasat boş bir tablodan kötü (6.93'e karşı KL 8.14).
+
 ## Açık sorular
 
 - Eğitim metninin hasadı öğrenciye satırlara güvenmeyi öğretiyor; oysa yeni metinde o satırları başka bağlamlar yazmış. Kat dışı (out-of-fold) bir hasat belleğini zararsız korur mu, okumadığı metinde bir hasat hangi külliyat boyutundan itibaren sıfırdan eğitilen satırları geçer?
