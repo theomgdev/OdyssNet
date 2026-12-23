@@ -110,6 +110,20 @@ class VocabMap:
         ids = torch.as_tensor(ids)
         return self.lut.to(ids.device)[ids.long()]
 
+    def unknown_cost(self, counts):
+        """
+        Per teacher id, the nats a target of it costs beyond the unknown id's
+        own: `-log` of its add-one share of the dropped ids' `counts`, zero for
+        a kept id. The shares are a distribution over the dropped ids.
+        """
+        counts = np.asarray(counts, dtype=np.float64)
+        dropped = (self.lut == self.unk).numpy()
+        cost = np.zeros(self.teacher_vocab)
+        if dropped.any():
+            cost[dropped] = -np.log((counts[dropped] + 1) /
+                                    (counts[dropped].sum() + dropped.sum()))
+        return cost
+
     def to_teacher(self, ids):
         """Student ids back to teacher ids; the unknown id maps to -1."""
         ids = torch.as_tensor(ids).long()

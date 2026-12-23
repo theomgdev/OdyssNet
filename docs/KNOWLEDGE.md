@@ -159,7 +159,11 @@ TeacherCache ──► Distiller ──► student core + reader + table rows
    prefetches its rows. The loss is `SparseKDLoss`: cross-entropy to the
    teacher's renormalised top-k, plus `hard_weight` of the corpus's next token.
    `evaluate()` reports held-out KL, perplexity and top-1 agreement with the
-   teacher; `generate()` samples (never the unknown id unless
+   teacher, and `nll_full`, the NLL over the teacher's whole vocabulary with
+   each id the student drops priced at its share of the unknown id; given the
+   text's bytes per token, which `--mode teach` stores, also bits per byte.
+   Those two compare students of any teacher or vocabulary, and the teachers
+   themselves; `generate()` samples (never the unknown id unless
    `allow_unknown=True`) and reads rows without counting them, as `evaluate()`
    does; `save()`/`load()` resume.
 

@@ -4,6 +4,14 @@ All notable changes to OdyssNet will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.12.0] — 2026-12-23
+
+A yardstick that no teacher or vocabulary sets.
+
+### Added
+- `Distiller.evaluate` reports `nll_full`, the held-out NLL over the teacher's whole vocabulary: an id the student's vocabulary drops costs the unknown id's probability times its add-one share of the dropped ids in the training stretch (`VocabMap.unknown_cost`). With `bytes_per_token=` it also reports `bpb`. Students of any teacher, vocabulary or tokenizer compare on these, and so do the teachers. The Dec 19 student with rows trained from zero has NLL 4.72 over its 16,384 ids and 5.32 over the teacher's, because 5.4% of the held-out tokens are ids it drops: 1.81 bits per byte, against 0.93 for Qwen3.5-0.8B on the same text.
+- `experiment_distill.py --mode teach` stores the held-out text's bytes per teacher token in `config.json`, so the run's evaluations report bits per byte.
+
 ## [4.11.0] — 2026-12-23
 
 A run to talk to that keeps what it is told, distillation in one line, and a compiled training step.

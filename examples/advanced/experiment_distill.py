@@ -201,7 +201,8 @@ def open_run(run, device, table_mode='r', weights=None, args=None):
     d = Distiller(model, cache, vocab=vocab, seq_len=cfg['seq_len'], batch_size=cfg['batch'],
                   think_gap=cfg['think_gap'], temperature=cfg['temperature'],
                   hard_weight=cfg['hard_weight'], eval_tokens=cfg['eval_tokens'],
-                  cold_start_every=cfg['cold_start_every'])
+                  cold_start_every=cfg['cold_start_every'],
+                  bytes_per_token=cfg.get('bytes_per_token'))
     if os.path.exists(os.path.join(out, 'student.pt')):
         d.load(out)
         print(f"resumed at step {d.step:,} ({d.tokens_seen:,} tokens)")
@@ -234,6 +235,8 @@ def mode_teach(args, teacher=None, tokens=None, tokenizer_name=None):
             tokens = tokenize(tok, args, parse_bytes(args.tokens))
             np.save(tokens_path, tokens)
         print(f"corpus: {len(tokens):,} teacher tokens")
+        tail = tokens[-min(cfg['eval_tokens'], len(tokens) // 2):].tolist()
+        cfg['bytes_per_token'] = len(tok.decode(tail).encode('utf-8')) / len(tail)
         teacher = HFTeacher(args.teacher, device=args.device,
                             dtype=torch.bfloat16 if 'cuda' in args.device else torch.float32)
     with open(os.path.join(args.run, 'config.json'), 'w') as f:
