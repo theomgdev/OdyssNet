@@ -19,6 +19,7 @@ This folder is the research record of OdyssNet: what the project is trying to bu
 | [runs/2026-12-23-state-gate.md](runs/2026-12-23-state-gate.md) | a table read gated by the core's state |
 | [runs/2026-12-23-generation-prefetch.md](runs/2026-12-23-generation-prefetch.md) | guessing the next token's table rows during generation |
 | [runs/2026-12-23-core-table-budget.md](runs/2026-12-23-core-table-budget.md) | memory in the core or in the table, at 4M tokens |
+| [runs/2026-12-23-bigger-teacher.md](runs/2026-12-23-bigger-teacher.md) | a teacher 2.5 times larger, in bits per byte |
 
 ## Vision
 
@@ -68,6 +69,7 @@ The long-range hypothesis is in the main README: a model that thinks for more st
 | Steps per token at LLM scale | measured: at equal tokens one extra step per token is best (KL 2.74; 3.78 with none, 3.42 with three), and seven diverge |
 | A table read gated by the state | measured and left out: 0.08 nats on harvested tables, nothing on rows trained from zero |
 | Guessing rows during generation | measured and left out: on a CPU and NVMe the guesses cost what they hide; generation reads rows uncounted instead (4.11.0) |
+| A bigger teacher, and a yardstick no teacher sets | measured in 4.12.0: Qwen3.5-2B reads the text 0.08 bits per byte better than 0.8B and teaches the 18M student nothing more (1.81 bits per byte from either) |
 | P2P state sharing | later |
 
 See [FINDINGS.md](FINDINGS.md) for the numbers behind each line.

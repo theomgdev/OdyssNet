@@ -19,6 +19,7 @@ Bu klasör OdyssNet'in araştırma kaydıdır: projenin neyi neden kurmaya çal�
 | [runs/2026-12-23-state-gate_TR.md](runs/2026-12-23-state-gate_TR.md) | çekirdeğin durumuna bağlı bir tablo okuması |
 | [runs/2026-12-23-generation-prefetch_TR.md](runs/2026-12-23-generation-prefetch_TR.md) | üretim sırasında sonraki tokenın tablo satırlarını tahmin etmek |
 | [runs/2026-12-23-core-table-budget_TR.md](runs/2026-12-23-core-table-budget_TR.md) | 4M tokenda bellek çekirdekte mi, tabloda mı |
+| [runs/2026-12-23-bigger-teacher_TR.md](runs/2026-12-23-bigger-teacher_TR.md) | bit/baytla, 2.5 kat büyük bir öğretmen |
 
 ## Vizyon
 
@@ -68,6 +69,7 @@ Uzun vadeli hipotez ana README'de: daha fazla adım düşünen bir model, kendis
 | LLM ölçeğinde token başına adım | ölçüldü: eşit tokenda en iyisi token başına bir fazladan adım (KL 2.74; adımsız 3.78, üç adımla 3.42), yedi adım ıraksıyor |
 | Duruma bağlı tablo okuması | ölçüldü ve dışarıda bırakıldı: hasat tablolarında 0.08 nat, sıfırdan eğitilen satırlarda hiçbir şey |
 | Üretim sırasında satır tahmini | ölçüldü ve dışarıda bırakıldı: CPU ve NVMe'de tahminler gizledikleri kadarına mal oluyor; üretim bunun yerine satırları saymadan okuyor (4.11.0) |
+| Daha büyük bir öğretmen ve hiçbir öğretmenin belirlemediği bir ölçüt | 4.12.0'da ölçüldü: Qwen3.5-2B metni 0.8B'den 0.08 bit/bayt daha iyi okuyor ve 18M'lik öğrenciye fazladan bir şey öğretmiyor (ikisinden de 1.81 bit/bayt) |
 | P2P durum paylaşımı | daha sonra |
 
 Her satırın arkasındaki sayılar için [FINDINGS_TR.md](FINDINGS_TR.md) dosyasına bakın.

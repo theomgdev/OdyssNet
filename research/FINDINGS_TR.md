@@ -193,12 +193,19 @@ Tam anlatım: [runs/2026-12-23-core-table-budget_TR.md](runs/2026-12-23-core-tab
 - Satırlar 8M'de tükenmedi: 128K'dan 1M'ye her ikiye katlama 0.009 nat, 1M'den 8M'ye 0.020 kazandırdı. İlk 32.5 MiB 0.036 değerinde.
 - Tablo 2.048 nöronluk bir çekirdeğe 1.024 nöronluğa göre daha çok yardım ediyor (0.13'e karşı 0.19), ama onun yetişmesine yetmiyor (2.62'ye karşı 2.67).
 
+## 22. Daha büyük bir öğretmen (23 Aralık 2026)
+
+Tam anlatım: [runs/2026-12-23-bigger-teacher_TR.md](runs/2026-12-23-bigger-teacher_TR.md). 19 Aralık öğrencisi 0.8B yerine Qwen3.5-2B'den öğreniyor; her model dışarıda tutulan metin üzerinde, öğretmenin bütün sözlüğü üzerinden bit/baytla ölçülüyor (4.12.0).
+
+- 2B metni 0.85, 0.8B 0.93 bit/baytla okuyor. Öğrencileri tablosuz 1.845 ve 1.849, sıfırdan eğitilen 8M satırla 1.812 ve 1.806 bit/baytla okuyor: 4M tokenda büyük öğretmen 18M parametrelik bir öğrenciye fazladan bir şey öğretmiyor.
+- En iyi öğrencinin 5.32 natının 0.60'ı, 16.384 kimlikli sözlüğünün düşürdüğü tokenlar.
+
 ## Açık sorular
 
 - Eğitim metninin hasadı öğrenciye satırlara güvenmeyi öğretiyor; oysa yeni metinde o satırları başka bağlamlar yazmış. Kat dışı (out-of-fold) bir hasat belleğini zararsız korur mu, okumadığı metinde bir hasat hangi külliyat boyutundan itibaren sıfırdan eğitilen satırları geçer?
 - CPU'da soğuk diskten okunan, RAM'den büyük bir tablo aramalarda sayfa önbelleğindekinin 20 katına mal oluyor, önden getirme de bunun yarısından fazlasını 20 ms'lik hesabın arkasına saklıyor. Adımı daha kısa olan bir GPU koşusuna maliyeti ne, paralel disk okumaları bunu düşürür mü?
 - Kalite ve hız derlem boyutuyla nasıl ölçekleniyor? 4M tokenda en iyi çekirdek 1.024 nöronlu, satırlar 8M'de hâlâ karşılığını veriyor ve token başına bir fazladan adım, hiç adımı da üç adımı da geçiyor. Daha uzun bir derlem bunları kaydırır mı, derin açılımları eğitilebilir kılan ne?
-- Büyük bir öğretmenin çevrilmiş tablosu, iki hasadın da okuduğu metinde, yeniden eğitmeden okunabiliyor. Öğrencinin kendi tablosunda olmayan bilgi taşıyor mu, öğrencinin öğretmeni dışında bir ölçüte karşı?
+- 2.5 kat büyük bir öğretmen metni 0.08 bit/bayt daha iyi okuyor ve 4M tokenda 18M'lik bir öğrenciye fazladan bir şey öğretmiyor; çevrilmiş tablosu da derlem NLL'sini kıpırdatmadı. Öğrenci büyüyünce ya da daha çok okuyunca karşılığını verir mi?
 - Eşit parametre bütçesinde, nöron sıkıntısı olan yerde daha geniş ve seyrek bir çekirdek kazanıyor. Bu rekor yapılandırmalarında, ölçekte ve %10'un altında hareketli bir maskeyle (budayıp yeniden büyüterek) geçerli mi?
 - Okumak, küçük bir öğrencinin sentetik bir dünya hakkında başka sözcüklerle cevap vermesini sağlıyor. Damıtılmış bir öğrencinin gerçek metin hakkında cevap vermesini sağlıyor mu?
 - Tablonun yanındaki kasa 2.000 adımlık damıtmada bir şey katmadı. Daha uzun koşularda ya da önceki bağlamın tekrar ettiği metinde katıyor mu? Ortak bütçedeki tabanı her katmanın bir payı yerine tuttuğu şeye göre mi belirlenmeli?

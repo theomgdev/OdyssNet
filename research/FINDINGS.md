@@ -193,12 +193,19 @@ Full account: [runs/2026-12-23-core-table-budget.md](runs/2026-12-23-core-table-
 - Rows have not run out at 8M: from 128K to 1M each doubling gained 0.009 nats, from 1M to 8M 0.020. The first 32.5 MiB are worth 0.036.
 - A table helps a 2,048-neuron core more than a 1,024-neuron one (0.19 against 0.13), not enough for it to catch up (2.67 against 2.62).
 
+## 22. A bigger teacher (Dec 23, 2026)
+
+Full account: [runs/2026-12-23-bigger-teacher.md](runs/2026-12-23-bigger-teacher.md). The Dec 19 student taught by Qwen3.5-2B instead of 0.8B, every model measured on the held-out text in bits per byte over the teacher's whole vocabulary (4.12.0).
+
+- The 2B reads the text at 0.85 bits per byte, the 0.8B at 0.93. Their students read it at 1.845 and 1.849 without a table, and 1.812 and 1.806 with 8M rows trained from zero: at 4M tokens the larger teacher teaches an 18M-parameter student nothing more.
+- 0.60 of the best student's 5.32 nats are tokens its 16,384-id vocabulary drops.
+
 ## Open questions
 
 - A harvest of the training text teaches the student to trust rows that new text finds written by other contexts. Does an out-of-fold harvest keep its memory without the harm, and from what corpus size does a harvest beat rows trained from zero on text it has not read?
 - On the CPU a table larger than RAM, read cold, costs 20 times the lookups of one in the page cache, and the prefetch hides more than half of it behind 20 ms of compute. What does it cost a GPU run, whose step is shorter, and do parallel disk reads cut it?
 - How do quality and speed scale with corpus size? At 4M tokens the best core has 1,024 neurons, rows still pay at 8M, and one extra step per token beats none and three. Does a longer corpus move those, and what makes deeper unrolls train?
-- A bigger teacher's translated table is readable without retraining, on text both harvests read. Does it carry knowledge the student's own lacks, measured against something other than the student's teacher?
+- A teacher 2.5 times larger reads the text 0.08 bits per byte better and teaches an 18M student at 4M tokens nothing more; its translated table did not move corpus NLL either. Does it pay once the student is larger or has read more?
 - A wider, sparser core wins at an equal parameter budget where neurons are short. Does it hold on the record configurations, at scale, and with a mask that moves (pruning and regrowing) below 10% density?
 - Reading lets a small student answer about a synthetic world in other words. Does it let a distilled student answer about real text?
 - A vault beside the table added nothing in 2,000 steps of distillation. Does it over longer runs, or on text whose earlier context recurs? And should its floor in the shared budget follow what it holds rather than a share of each tier?
