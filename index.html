@@ -83,7 +83,7 @@
 </section>
 <section id="research" class="wrap">
 <div class="eyebrow mono" data-tr="02 / Araştırma">02 / Research</div>
-<h2 data-tr="Deney defteri">Three experiments</h2>
+<h2 data-tr="Deney defteri">Four experiments</h2>
 <article id="digits">
 <div><h3 data-tr="634 parametreye ne sığar?">What fits in 634 parameters?</h3>
 <p data-tr="Küçük model görüntüyü spiral sırayla 16 parça halinde okur. Dört dikkat başlığıyla önceki adımlara bakar. Tam boy model ise bütün pikselleri tek seferde alır.">The compact model reads 16 patches in a spiral and looks back through four attention heads. The full model takes in every pixel at once.</p>
@@ -104,13 +104,25 @@
 </article>
 <article id="memory">
 <div><h3 data-tr="Bilgi GPU’ya sığmazsa?">What if knowledge outgrows the GPU?</h3>
-<p data-tr="Qwen3.5-0.8B’den 18 milyon parametreli öğrenciye damıtmada tabloyu GPU, RAM ve diske dağıtmak tepe VRAM kullanımını azalttı. Test KL değeri her iki yerleşimde de 1,8536 oldu.">Distilling Qwen3.5-0.8B into an 18M-parameter student, spreading the table across GPU, RAM and disk cut peak VRAM. Held-out KL stayed at 1.8536 in both placements.</p>
-<p data-tr="Disk verisi önbellekteydi. D düzeninde tepe değer 1,34 GiB, D2’de 1,49 GiB oldu.">The disk reads were cached. Peak usage was 1.34 GiB in run D and 1.49 GiB in D2.</p>
-<a class="link" href="https://github.com/theomgdev/OdyssNet/blob/main/research/runs/2026-12-19-memory-arms.md"><span data-tr="Hız ve kaliteyi karşılaştır">Compare speed and quality</span> ↗</a></div>
+<p data-tr="Qwen3.5-0.8B’den 18 milyon parametreli öğrenciye damıtmada tabloyu GPU, RAM ve diske dağıtınca tepe VRAM tüketimi düştü. 2.000 adım boyunca disk okumaları önbellekten yapıldı.">Distilling Qwen3.5-0.8B into an 18M-parameter student, spreading the table across GPU, RAM and disk cut peak VRAM. Disk reads were cached during the 2,000 steps.</p>
+<p data-tr="Bu deneyde tabloya test metni de girmişti. Bu yüzden burada yalnızca bellek ölçümlerini gösteriyorum.">The table included test text in this experiment. Only the memory measurements are shown here.</p>
+<a class="link" href="https://github.com/theomgdev/OdyssNet/blob/main/research/runs/2026-12-19-memory-arms.md"><span data-tr="Bellek ve hız ölçümleri">Memory and speed measurements</span> ↗</a></div>
 <div class="plot"><h4 class="mono" data-tr="RTX 3060 Ti / Tepe VRAM">RTX 3060 Ti / Peak VRAM</h4>
 <div data-tr="Tablo GPU’da">GPU table</div><b>3.00 GiB</b><i style="--w:100%"></i>
 <div data-tr="Kademeli · D">Tiered · D</div><b>1.34 GiB</b><i style="--w:44.67%"></i>
 <div data-tr="Kademeli · D2">Tiered · D2</div><b>1.49 GiB</b><i style="--w:49.67%"></i></div>
+</article>
+<article id="table">
+<div><h3 data-tr="Tabloyu boş bırakırsak ne öğrenir?">What if the table starts empty?</h3>
+<p data-tr="Bu kez test metnini hem eğitimden hem tablo hazırlığından ayırdım. 20,48 milyon token sonunda sıfırdan öğrenen 16 milyon satırlık tablo, beş koşu içinde öğretmen modele en çok yaklaşan oldu. Eğitim süresi tablosuz koşuda 5,3 dakika, bu tabloda 12,2 dakikaydı.">This time I excluded the test text from both training and table construction. After 20.48 million tokens, a 16M-row table learned from scratch came closest to the teacher across five runs. Training took 12.2 minutes, up from 5.3 without a table.</p>
+<p data-tr="32.768 test tokenında daha düşük KL, öğretmenin tahminlerine daha yakın olmak demek. Yanıt kalitesini ayrıca sınamak gerek.">Lower KL on 32,768 held-out tokens means closer agreement with the teacher’s predictions. Answer quality needs a separate test.</p>
+<a class="link" href="https://github.com/theomgdev/OdyssNet/blob/main/research/runs/2026-12-23-scale-20m.md" data-tr-path="/theomgdev/OdyssNet/blob/main/research/runs/2026-12-23-scale-20m_TR.md"><span data-tr="Deney düzeni ve beş koşu">Setup and all five runs</span> ↗</a></div>
+<div class="plot"><h4 class="mono" data-tr="10.000 adım / Test KL ↓">10,000 steps / Held-out KL ↓</h4>
+<div data-tr="3 ek adım">3 extra steps</div><b data-tr="1,552">1.552</b><i style="--w:97.00%"></i>
+<div data-tr="Önceden dolu">Pre-filled</div><b data-tr="1,377">1.377</b><i style="--w:86.06%"></i>
+<div data-tr="2.048 nöron">2,048 neurons</div><b data-tr="1,266">1.266</b><i style="--w:79.13%"></i>
+<div data-tr="Tablosuz">No table</div><b data-tr="1,247">1.247</b><i style="--w:77.94%"></i>
+<div data-tr="Sıfırdan">From zero</div><b data-tr="1,078">1.078</b><i style="--w:67.38%"></i></div>
 </article>
 </section>
 <section class="wrap split" id="start">
