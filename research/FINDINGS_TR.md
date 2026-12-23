@@ -185,11 +185,19 @@ Tam anlatım: [runs/2026-12-23-generation-prefetch_TR.md](runs/2026-12-23-genera
 - Üretimin okuduğu satırları saymak, tahminlerin kazandırdığından fazlasına mal oluyordu; üretim artık onları saymadan okuyor, token başına 0.8-1.4 ms daha hızlı.
 - Tahmin kütüphanenin dışında kalıyor.
 
+## 21. Çekirdeğe karşı tablo (23 Aralık 2026)
+
+Tam anlatım: [runs/2026-12-23-core-table-budget_TR.md](runs/2026-12-23-core-table-budget_TR.md). 19 Aralık öğrencisi 2.000 adımda (4.096.000 token); çekirdeği 768 ile 4.096 nöron arasında, tablosu yoktan sıfırdan eğitilen 8M satıra kadar.
+
+- Bu kadar tokenda bellek tabloya ait: 1.024 nörondan büyük her çekirdek daha kötü yaptı (dışarıda tutulan KL 2.048'de 2.86, 4.096'da 3.03; 2.74'e karşı) ve her tablo yardım etti.
+- Satırlar 8M'de tükenmedi: 128K'dan 1M'ye her ikiye katlama 0.009 nat, 1M'den 8M'ye 0.020 kazandırdı. İlk 32.5 MiB 0.036 değerinde.
+- Tablo 2.048 nöronluk bir çekirdeğe 1.024 nöronluğa göre daha çok yardım ediyor (0.13'e karşı 0.19), ama onun yetişmesine yetmiyor (2.62'ye karşı 2.67).
+
 ## Açık sorular
 
 - Eğitim metninin hasadı öğrenciye satırlara güvenmeyi öğretiyor; oysa yeni metinde o satırları başka bağlamlar yazmış. Kat dışı (out-of-fold) bir hasat belleğini zararsız korur mu, okumadığı metinde bir hasat hangi külliyat boyutundan itibaren sıfırdan eğitilen satırları geçer?
 - CPU'da soğuk diskten okunan, RAM'den büyük bir tablo aramalarda sayfa önbelleğindekinin 20 katına mal oluyor, önden getirme de bunun yarısından fazlasını 20 ms'lik hesabın arkasına saklıyor. Adımı daha kısa olan bir GPU koşusuna maliyeti ne, paralel disk okumaları bunu düşürür mü?
-- Kalite ve hız çekirdek boyutuyla (10M ile 1B arası) ve derlem boyutuyla nasıl ölçekleniyor? Eşit tokenda token başına bir fazladan adım, hiç adımı da üç adımı da geçiyor; derin açılımları eğitilebilir kılan ne?
+- Kalite ve hız derlem boyutuyla nasıl ölçekleniyor? 4M tokenda en iyi çekirdek 1.024 nöronlu, satırlar 8M'de hâlâ karşılığını veriyor ve token başına bir fazladan adım, hiç adımı da üç adımı da geçiyor. Daha uzun bir derlem bunları kaydırır mı, derin açılımları eğitilebilir kılan ne?
 - Büyük bir öğretmenin çevrilmiş tablosu, iki hasadın da okuduğu metinde, yeniden eğitmeden okunabiliyor. Öğrencinin kendi tablosunda olmayan bilgi taşıyor mu, öğrencinin öğretmeni dışında bir ölçüte karşı?
 - Eşit parametre bütçesinde, nöron sıkıntısı olan yerde daha geniş ve seyrek bir çekirdek kazanıyor. Bu rekor yapılandırmalarında, ölçekte ve %10'un altında hareketli bir maskeyle (budayıp yeniden büyüterek) geçerli mi?
 - Okumak, küçük bir öğrencinin sentetik bir dünya hakkında başka sözcüklerle cevap vermesini sağlıyor. Damıtılmış bir öğrencinin gerçek metin hakkında cevap vermesini sağlıyor mu?

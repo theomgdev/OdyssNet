@@ -185,11 +185,19 @@ Full account: [runs/2026-12-23-generation-prefetch.md](runs/2026-12-23-generatio
 - Counting the rows generation reads cost more than the guesses saved; generation now reads them uncounted, 0.8-1.4 ms per token faster.
 - The guessing stays out of the library.
 
+## 21. Core against table (Dec 23, 2026)
+
+Full account: [runs/2026-12-23-core-table-budget.md](runs/2026-12-23-core-table-budget.md). The Dec 19 student at 2,000 steps (4,096,000 tokens), its core from 768 to 4,096 neurons and its table from none to 8M rows trained from zero.
+
+- At this many tokens memory belongs in the table: every core larger than 1,024 neurons did worse (held-out KL 2.86 at 2,048 and 3.03 at 4,096, against 2.74), and every table helped.
+- Rows have not run out at 8M: from 128K to 1M each doubling gained 0.009 nats, from 1M to 8M 0.020. The first 32.5 MiB are worth 0.036.
+- A table helps a 2,048-neuron core more than a 1,024-neuron one (0.19 against 0.13), not enough for it to catch up (2.67 against 2.62).
+
 ## Open questions
 
 - A harvest of the training text teaches the student to trust rows that new text finds written by other contexts. Does an out-of-fold harvest keep its memory without the harm, and from what corpus size does a harvest beat rows trained from zero on text it has not read?
 - On the CPU a table larger than RAM, read cold, costs 20 times the lookups of one in the page cache, and the prefetch hides more than half of it behind 20 ms of compute. What does it cost a GPU run, whose step is shorter, and do parallel disk reads cut it?
-- How do quality and speed scale with core size (10M to 1B) and corpus size? At equal tokens one extra step per token beats none and three; what makes deeper unrolls train?
+- How do quality and speed scale with corpus size? At 4M tokens the best core has 1,024 neurons, rows still pay at 8M, and one extra step per token beats none and three. Does a longer corpus move those, and what makes deeper unrolls train?
 - A bigger teacher's translated table is readable without retraining, on text both harvests read. Does it carry knowledge the student's own lacks, measured against something other than the student's teacher?
 - A wider, sparser core wins at an equal parameter budget where neurons are short. Does it hold on the record configurations, at scale, and with a mask that moves (pruning and regrowing) below 10% density?
 - Reading lets a small student answer about a synthetic world in other words. Does it let a distilled student answer about real text?
