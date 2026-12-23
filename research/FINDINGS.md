@@ -207,11 +207,19 @@ Full account: [runs/2026-12-23-residual-translator.md](runs/2026-12-23-residual-
 - The map is mostly affine: held-out R² 0.78, and 0.85-0.86 with the net, from 65K to 1M pairs. The student reads the translated table at KL 2.06 instead of 2.15, 79% of what the 0.8B harvest gives over no table against 69%. `between` keeps the net only when it beats the affine map on the held-out tenth.
 - A harvest left in another basis is worse than an empty table (KL 8.14 against 6.93).
 
+## 24. Five times the text (Dec 23, 2026)
+
+Full account: [runs/2026-12-23-scale-20m.md](runs/2026-12-23-scale-20m.md). 20M tokens of a random sample of wikisent2 from Qwen3.5-0.8B, the Dec 19 student shape, one variable per arm, 10,000 compiled steps (about one pass).
+
+- Rows trained from zero still pay the most: held-out KL 1.078 against 1.247 without a table, a lead that held from 0.157 at 2,500 steps to 0.169 at 10,000 (0.06 bits per byte).
+- A 2,048-neuron core closes in on the 1,024 one and has not passed it (1.266 against 1.247, from 0.134 behind at 2,500 steps).
+- A harvest of the training text still hurts, by 0.13 against 0.91 at 4M tokens; three extra steps per token still lose, by 0.31.
+
 ## Open questions
 
 - A harvest of the training text teaches the student to trust rows that new text finds written by other contexts. Does an out-of-fold harvest keep its memory without the harm, and from what corpus size does a harvest beat rows trained from zero on text it has not read?
 - On the CPU a table larger than RAM, read cold, costs 20 times the lookups of one in the page cache, and the prefetch hides more than half of it behind 20 ms of compute. What does it cost a GPU run, whose step is shorter, and do parallel disk reads cut it?
-- How do quality and speed scale with corpus size? At 4M tokens the best core has 1,024 neurons, rows still pay at 8M, and one extra step per token beats none and three. Does a longer corpus move those, and what makes deeper unrolls train?
+- How do quality and speed scale with corpus size? At 20M tokens the 1,024-neuron core still leads the 2,048 one by a shrinking margin, rows trained from zero still pay most, and three extra steps per token still lose. Where does the larger core pass, and what makes deeper unrolls train?
 - A teacher 2.5 times larger reads the text 0.08 bits per byte better and teaches an 18M student at 4M tokens nothing more; its translated table did not move corpus NLL either. Does it pay once the student is larger or has read more?
 - A wider, sparser core wins at an equal parameter budget where neurons are short. Does it hold on the record configurations, at scale, and with a mask that moves (pruning and regrowing) below 10% density?
 - Reading lets a small student answer about a synthetic world in other words. Does it let a distilled student answer about real text?

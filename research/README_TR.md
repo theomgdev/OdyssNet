@@ -21,6 +21,7 @@ Bu klasör OdyssNet'in araştırma kaydıdır: projenin neyi neden kurmaya çal�
 | [runs/2026-12-23-core-table-budget_TR.md](runs/2026-12-23-core-table-budget_TR.md) | 4M tokenda bellek çekirdekte mi, tabloda mı |
 | [runs/2026-12-23-bigger-teacher_TR.md](runs/2026-12-23-bigger-teacher_TR.md) | bit/baytla, 2.5 kat büyük bir öğretmen |
 | [runs/2026-12-23-residual-translator_TR.md](runs/2026-12-23-residual-translator_TR.md) | iki öğretmenin tabloları arasındaki çevirmenin üstünde bir artık ağ |
+| [runs/2026-12-23-scale-20m_TR.md](runs/2026-12-23-scale-20m_TR.md) | beş kat metin: 20M token, beş kol |
 
 ## Vizyon
 
@@ -59,7 +60,7 @@ Uzun vadeli hipotez ana README'de: daha fazla adım düşünen bir model, kendis
 | Hizalama (SFT, DPO, GRPO) | tamam; tercihler görülmemiş promptlara ulaşıyor (CPU deneyi) |
 | İlk gerçek LLM koşusu | 19 Aralık 2026'da yapıldı: Qwen3.5-0.8B, 8 GB'ta 18M parametreli bir çekirdeğe |
 | GPU'da tabloların RAM ve diskten akması | ölçüldü: bit bit aynı, %1 yavaş, yarı VRAM; soğuk disk yalnızca CPU'da ölçüldü (4.8.0) |
-| Daha büyük çekirdekler, daha uzun derlemler, LLM ölçeğinde tablosuz karşılaştırma | 4M tokenda ölçüldü: en iyi çekirdek 1.024 nöronlu ve her tablo yardım ediyor, en çok sıfırdan eğitilen 8M satır (KL 2.74'e karşı 2.62); sırada daha uzun bir derlem var |
+| Daha büyük çekirdekler, daha uzun derlemler, LLM ölçeğinde tablosuz karşılaştırma | 4M tokenda ölçüldü: en iyi çekirdek 1.024 nöronlu ve her tablo yardım ediyor, en çok sıfırdan eğitilen 8M satır (KL 2.74'e karşı 2.62); 20M tokenda da aynısı geçerli (1.25'e karşı 1.08) ve 2.048 nöronluk çekirdek 0.02 geride |
 | Bilgi tabloları ve StateVault için tek bellek planlayıcısı | 4.5.0 ile kuruldu, 4.5.1'de GPU'da ölçüldü: kasa 2.000 adımda bir şey katmadı |
 | Kendini yerleştiren bellek; öğretmenler arası tablolar; çıkarım sırasında okuma | 4.6.0'da tamam: bayraksız kart doluyor; çevrilmiş 2B tablosu, iki hasadın da okuduğu metinde 4.13.0'ın artık ağıyla hasat kazancının %79'unu veriyor (afinle %69); bir metnin tek okuması NLL'sini 0.8, onu okumamış bir tabloda 1.9 düşürüyor (4.10.0) |
 | Taşınabilir bellek paketleri (P2P'nin zemini, ağ yok) | 4.7.0'da tamam: 8.4M satırlık hasat 1.1 GB'lık bir pakete giriyor ve boş bir tabloya 0.9 sn'de katlanıyor |
