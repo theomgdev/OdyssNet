@@ -57,6 +57,36 @@ def test_vocab_map_keeps_the_frequent_ids():
     assert v.to_teacher(torch.tensor([0, 1, 2, 3])).tolist() == [5, 9, 50, -1]
 
 
+def test_unknown_cost_is_a_share_of_the_dropped_ids():
+    counts = np.zeros(100)
+    counts[[5, 9, 50, 70]] = [10, 3, 7, 1]
+    v = VocabMap.from_counts(counts, 4)
+    cost = v.unknown_cost(counts)
+    assert cost[[5, 9, 50]].tolist() == [0, 0, 0]
+    assert np.exp(-cost[(v.lut == v.unk).numpy()]).sum() == pytest.approx(1)
+    assert cost[70] == pytest.approx(np.log(98 / 2))
+
+
+def test_full_nll_prices_the_ids_the_student_drops(tmp_path):
+    """Every held-out target is teacher id 7, which the student drops: the
+    full NLL adds id 7's share of the dropped ids in the training stretch."""
+    train = np.random.default_rng(0).integers(0, 10, 600)
+    toks = np.concatenate((train, np.full(200, 7)))
+    cache = TeacherCache(str(tmp_path), k=2, meta={'teacher_vocab': 10})
+    cache.append(toks, np.stack((toks, (toks + 1) % 10), 1), np.full((len(toks), 2), -0.7))
+    set_seed(0)
+    small = OdyssNet(8, input_ids=[0, 1], output_ids=[2, 3], vocab_size=5)
+    rec = Distiller(small, cache, vocab=VocabMap(torch.arange(4), 10), seq_len=8,
+                    batch_size=2, eval_tokens=200, bytes_per_token=4.0, log=None).evaluate()
+    dropped = np.bincount(train, minlength=10)[4:]
+    assert rec['nll_full'] - rec['nll'] == pytest.approx(
+        -np.log((dropped[3] + 1) / (dropped.sum() + 6)))
+    assert rec['bpb'] == pytest.approx(rec['nll_full'] / np.log(2) / 4.0)
+    full = OdyssNet(8, input_ids=[0, 1], output_ids=[2, 3], vocab_size=10)
+    rec = Distiller(full, cache, seq_len=8, batch_size=2, eval_tokens=200, log=None).evaluate()
+    assert rec['nll_full'] == pytest.approx(rec['nll']) and 'bpb' not in rec
+
+
 def test_sparse_kd_matches_dense_cross_entropy_on_the_support():
     g = torch.Generator().manual_seed(0)
     logits = torch.randn(2, 5, 12, generator=g)

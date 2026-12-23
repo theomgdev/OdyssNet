@@ -34,8 +34,9 @@ class CacheStreams:
     `batch` readers over cache rows `[lo, hi)`, each on its own shard.
 
     `next()` returns a dict: `x` (student ids `(B, L)`), `target` (packed,
-    `(B, L, 1 + 2k)`), `hash_tokens` (teacher ids `(B, L)`), `prefix` (the
-    `context` teacher ids before each row, `-1` where none) and `wrapped`.
+    `(B, L, 1 + 2k)`), `hash_tokens` (teacher ids `(B, L)`), `next_tokens`
+    (the teacher ids `target` predicts), `prefix` (the `context` teacher ids
+    before each row, `-1` where none) and `wrapped`.
     """
 
     def __init__(self, arrays, vocab, batch, chunk, lo, hi, context=0):
@@ -75,8 +76,8 @@ class CacheStreams:
         target = pack_targets(self.vocab(tok[:, 1:]), self.vocab(torch.from_numpy(ids)),
                               torch.from_numpy(logp))
         return {'x': self.vocab(tok[:, :-1]), 'target': target,
-                'hash_tokens': tok[:, :-1], 'prefix': torch.from_numpy(prefix),
-                'wrapped': wrapped}
+                'hash_tokens': tok[:, :-1], 'next_tokens': tok[:, 1:],
+                'prefix': torch.from_numpy(prefix), 'wrapped': wrapped}
 
     def state(self):
         return self.pos.tolist()
@@ -109,12 +110,14 @@ class Distiller:
         cold_start_every (int): Reset each row's state with probability
             `1 / cold_start_every` per chunk, so the student also learns to
             start from nothing (0 = never).
+        bytes_per_token (float, optional): UTF-8 bytes per teacher token of
+            the held-out text; given, `evaluate` also reports bits per byte.
     """
 
     def __init__(self, model, cache, vocab=None, trainer=None, seq_len=128,
                  batch_size=16, think_gap=0, temperature=1.0, hard_weight=0.0,
                  lr=None, eval_tokens=1 << 16, eval_batch=8, cold_start_every=0,
-                 prefetch=2, log=print):
+                 prefetch=2, bytes_per_token=None, log=print):
         self.model, self.cache = model, cache
         self.arrays = cache.arrays()
         n = len(self.arrays[0])
@@ -134,6 +137,8 @@ class Distiller:
         self.trainer.loss_fn = self.loss_fn
         self.eval_tokens = min(int(eval_tokens), n // 2)
         self.eval_batch = int(eval_batch)
+        self.bytes_per_token = bytes_per_token
+        self._unknown = None
         context = self.kw.hasher.context if self.knowledge else 0
         if self.knowledge and self.kw.token_map is None:
             # The table is keyed on teacher ids; the student reads student ids.
@@ -259,7 +264,8 @@ class Distiller:
                     rec = dict(self.evaluate(), step=self.step, tokens=self.tokens_seen)
                     self.history.append(rec)
                     self.log(f"eval  step {self.step}  kl {rec['kl']:.4f}  "
-                             f"ppl {rec['ppl']:.2f}  agree {rec['agree']:.3f}")
+                             f"ppl {rec['ppl']:.2f}  agree {rec['agree']:.3f}"
+                             + (f"  bpb {rec['bpb']:.4f}" if 'bpb' in rec else ''))
                     keep = False   # evaluation ran on its own state
                     if checkpoint:
                         self.save(checkpoint)
@@ -277,6 +283,13 @@ class Distiller:
         Held-out KL to the teacher (top-k support), next-token NLL and
         perplexity, and top-1 agreement with the teacher, from a cold start
         per row. Table rows are read, never trained or counted.
+
+        `nll` is over the student's vocabulary, where every dropped id is the
+        one unknown id. `nll_full` is over the teacher's: a dropped id costs
+        the unknown id's probability times its share of the dropped ids in
+        the training stretch (`VocabMap.unknown_cost`), so students of any
+        vocabulary and the teacher itself compare on it; `bpb` is the same in
+        bits per byte, which compares across tokenizers.
         """
         n = len(self.arrays[0])
         lo = n - self.eval_tokens
@@ -292,7 +305,11 @@ class Distiller:
         was = self.model.training
         self.model.eval()
         self.model.reset_state(b)
-        tot = {'kl': 0.0, 'nll': 0.0, 'agree': 0.0, 'n': 0}
+        if self._unknown is None or self._unknown[0] != lo:
+            counts = np.bincount(self.arrays[0][:lo], minlength=self.vocab.teacher_vocab)
+            self._unknown = (lo, self.vocab.unknown_cost(counts))
+        unknown = self._unknown[1]
+        tot = {'kl': 0.0, 'nll': 0.0, 'agree': 0.0, 'n': 0, 'unknown': 0.0}
         # Held-out text is read, not remembered: the vault recalls but does
         # not commit what it sees here.
         commit = self._commit(False)
@@ -306,13 +323,18 @@ class Distiller:
                                        steps=self.steps_per_chunk)
                 for k, v in kd_metrics(logits, batch['target'].to(logits.device)).items():
                     tot[k] += v
+                tot['unknown'] += float(unknown[batch['next_tokens'].numpy()].sum())
         finally:
             self._commit(commit)
             self.model.train(was)
         n = max(1, tot['n'])
         nll = tot['nll'] / n
-        return {'kl': tot['kl'] / n, 'nll': nll, 'ppl': math.exp(min(nll, 30.0)),
-                'agree': tot['agree'] / n, 'tokens': tot['n']}
+        rec = {'kl': tot['kl'] / n, 'nll': nll, 'ppl': math.exp(min(nll, 30.0)),
+               'nll_full': (tot['nll'] + tot['unknown']) / n,
+               'agree': tot['agree'] / n, 'tokens': tot['n']}
+        if self.bytes_per_token:
+            rec['bpb'] = rec['nll_full'] / math.log(2) / self.bytes_per_token
+        return rec
 
     def read(self, tokens, learn=True):
         """
